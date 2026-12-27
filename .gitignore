@@ -1,0 +1,16 @@
+# Build outputs stay out of the tree.
+/build/
+.Xil/
+*.jou
+*.log
+*.bit
+*.dcp
+*.vvp
+*.vcd
+*.fst
+a.out
+obj_dir/
+# Editor backups.
+*~
+# Python byte code.
+__pycache__/
