@@ -62,7 +62,6 @@ lint-periph:
 	$(LINT) --top-module mp_jtag_ddr_mux $(RTL)/jtag/mp_jtag_ddr_mux.v
 	$(LINT) --top-module mp_pcie_rp_xcku5p $(call files,$(RTL)/pcierp) $(STUBS)
 
-# mpu-asic is an earlier revision of the core and does not fit sukuna_top.v yet.
 lint-mpu:
 	$(LINT) -DSYNTH_KINTEX_ULTRASCALE -I$(RTL)/mpu/mpu-ultrascale+/include \
 		--top-module sukuna_top $(MPU_FPGA) $(LIB_FPGA) $(STUBS)

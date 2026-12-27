@@ -1,15 +1,16 @@
 # Consolidated Sukuna RISC Regression Suite
-ROOT := $(abspath $(CURDIR)/../../../..)
+ROOT := $(abspath $(CURDIR)/../../../../..)
 MPU  := $(ROOT)/rtl/mp1/mpu/mpu-ultrascale+
 LIB  := $(ROOT)/rtl/mp1/lib/lib-ultrascale+
 LIBY := $(shell find $(LIB) -type d | sed 's/^/-y /')
+DUT_SRCS := $(shell find $(MPU) $(LIB) -type f \( -name '*.v' -o -name '*.vh' \)) $(MPU)/../sukuna_top.v
 WORK := $(ROOT)/build/mp1-mpu-tb
 JOBS ?= 1
 
 GCC  := riscv64-linux-gnu-gcc
 OBJC := riscv64-linux-gnu-objcopy
 
-.PHONY: all clean run retire-test lockstep-mmu lockstep-uncached lockstep-l2-biu lockstep-wb lockstep-csr lockstep-top lockstep-all
+.PHONY: all clean run retire-test retire-rnd lockstep-mmu lockstep-uncached lockstep-l2-biu lockstep-wb lockstep-csr lockstep-top lockstep-all
 
 all: run
 
@@ -85,7 +86,7 @@ run: $(WORK)/obj_audit/Vsukuna_top $(WORK)/obj_plic/Vsukuna_plic $(WORK)/obj_l2_
 clean:
 	rm -rf $(WORK)
 
-BASE_REV ?= HEAD
+BASE_REV ?= 5bcc0e2e
 BASE_SHA := $(shell git -C $(ROOT) rev-parse --short=12 $(BASE_REV)^{commit} 2>/dev/null || echo $(BASE_REV) | tr '/: ' '___')
 BASE_DIR := $(WORK)/base_$(BASE_SHA)
 BASE_MPU := $(BASE_DIR)/rtl/mp1/mpu/mpu-ultrascale+
@@ -297,3 +298,26 @@ retire-test: $(WORK)/obj_retire/Vretire_top $(WORK)/retire_stress.bin $(WORK)/re
 	@echo "=== [retire-test 6/6] 2-Hart coherence/litmus/AMO/LR-SC (+rand_axi=7, +rand_axi=13) ==="
 	$(WORK)/obj_retire/Vretire_top +bin=$(WORK)/retire_2hart.bin +rand_axi=7 +check_harts=3
 	$(WORK)/obj_retire/Vretire_top +bin=$(WORK)/retire_2hart.bin +rand_axi=13 +check_harts=3
+
+RND_FIRST ?= 1
+RND_LAST  ?= 20
+RND_COUNT ?= 400
+retire-rnd: $(WORK)/obj_retire/Vretire_top
+	bash rnd/run_rnd.sh $(RND_FIRST) $(RND_LAST) $(RND_COUNT) $(WORK)/obj_retire/Vretire_top $(WORK)
+
+LIVELOCK_MAX ?= 200000
+retire-livelock: $(WORK)/obj_retire/Vretire_top
+	bash livelock/run_livelock.sh $(WORK)/obj_retire/Vretire_top $(WORK) $(LIVELOCK_MAX)
+
+$(WORK)/retire_cnt.bin: livelock/cnt.S sw/link.ld
+	@mkdir -p $(WORK)
+	$(GCC) -march=rv64g_zicbom -Wa,-mno-relax -mabi=lp64d \
+	  -nostdlib -nostartfiles -static -Wl,--build-id=none -Wl,-Ttext=0x80000000 \
+	  -o $(WORK)/retire_cnt.elf livelock/cnt.S
+	$(OBJC) -O binary $(WORK)/retire_cnt.elf $(WORK)/retire_cnt.bin
+
+LIVE_LIMIT ?= 1000
+retire-live: $(WORK)/obj_retire/Vretire_top $(WORK)/retire_cnt.bin
+	$(WORK)/obj_retire/Vretire_top +bin=$(WORK)/retire_cnt.bin +rdelay=1 +wdelay=1 +max=1000000 +check_harts=3
+	$(WORK)/obj_retire/Vretire_top +bin=$(WORK)/retire_cnt.bin +rdelay=9 +wdelay=5 +max=1000000 +check_harts=3
+	bash livelock/live.sh $(WORK)/obj_retire/Vretire_top $(WORK)/live $(LIVE_LIMIT)

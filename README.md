@@ -59,18 +59,24 @@ fw/
   mp1-bootloader/     stage 1, stage 2 and the device tree
   mp1-sbi/            the machine-mode firmware (SBI)
   mp1-common/         what the loader and the SBI share
+  gpu/images/         the program of the GPU's command processor (built from
+                      fw/gpu-v003 of the Lumiere GPU repository)
 rtl/mp1/
   gpu/                gpu-asic/ and gpu-ultrascale+/
-  mpu/                mpu-asic/ and mpu-ultrascale+/, sukuna_top.v, tb/
+  mpu/                mpu-ultrascale+/, sukuna_top.v, tb/
   lib/                lib-asic/ and lib-ultrascale+/: arithmetic, memories, buses
   include/            headers of the GPU, with the GPU configuration of mp1
   axi/ bootrom/ eth/ jtag/ pcierp/ sdio/ sysregs/ uart/
+boards/soc-mp1-xcku5p/  the top, the constraints and the build of the FPGA board
+mk/                   the Vivado batch build
 sim/lint/             stand-ins for the Xilinx primitives, for lint only
 ```
 
-`gpu-asic`, `mpu-asic` and `lib-asic` are for an ASIC, and the
-`-ultrascale+` trees for the Xilinx UltraScale+ FPGAs.  `mpu-asic` is an
-earlier revision of the CPU core and does not build with `sukuna_top.v` yet.
+`gpu-asic` and `lib-asic` are for an ASIC, and the `-ultrascale+` trees for the
+Xilinx UltraScale+ FPGAs.  `make lint` does not cover `gpu-asic`: Verilator
+stops there on MULTIDRIVEN warnings, for registers whose bits are written in
+separate always blocks.  The CPU has no ASIC tree now; it will be made again
+from the FPGA one after the CPU's next revision.
 
 `rtl/mp1/include/atg_config.vh` is the GPU configuration of mp1: one shader
 unit, sized for an XCKU5P.
@@ -92,9 +98,19 @@ write an SD card and what the machine can boot, and
 [`fw/mp1-sbi/README.md`](fw/mp1-sbi/README.md) describes the firmware.
 
 The board top, the constraints and the Vivado build for the HamGeek XCKU5P
-board are in `boards/soc-mp1-xcku5p/` of the Lumiere GPU repository.  Comments
-in this tree that name files under `boards/`, `spec/` or `docs/` mean the files
-of that repository.
+board are in [`boards/soc-mp1-xcku5p/`](boards/soc-mp1-xcku5p/README.md).  With
+Vivado 2026.1 this makes a bitstream in about an hour:
+
+```sh
+make -C boards/soc-mp1-xcku5p all
+```
+
+The result is `build/vivado/moonphaser_xcku5p_top/moonphaser_xcku5p_top.bit`.
+By default it has the CPU, the SD card, Ethernet and the UART, without the GPU
+and the PCIe root port; the board's README lists the options.
+
+Comments in this tree that name files under `spec/`, `docs/`, `include/` or
+`mk/` and do not exist here mean the files of the Lumiere GPU repository.
 
 ## License
 
