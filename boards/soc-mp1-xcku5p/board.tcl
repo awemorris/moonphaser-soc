@@ -391,21 +391,7 @@ proc board_log_line_allowed {line allowlist} {
 # Never allowlist by message ID alone or by count.
 proc board_synth_reg_allowlist {} {
 	set entries [list]
-	# atg_cpu_core.v (13 named entries)
-	lappend entries [list {Synth 8-6014} {atg_cpu_core.v} {alu_b_sel_imm_e_reg} {KU fanout-replicated scalar original in atg_cpu_core (duplicate regs drive loads)}]
-	lappend entries [list {Synth 8-6014} {atg_cpu_core.v} {d_skid_v_reg} {KU fanout-replicated scalar original in atg_cpu_core (duplicate regs drive loads)}]
-	lappend entries [list {Synth 8-6014} {atg_cpu_core.v} {d_vld_reg} {KU fanout-replicated scalar original in atg_cpu_core (duplicate regs drive loads)}]
-	lappend entries [list {Synth 8-6014} {atg_cpu_core.v} {ea_r_reg} {KU fanout-replicated scalar original in atg_cpu_core (duplicate regs drive loads)}]
-	lappend entries [list {Synth 8-6014} {atg_cpu_core.v} {f2_hold_v_reg} {KU fanout-replicated scalar original in atg_cpu_core (duplicate regs drive loads)}]
-	lappend entries [list {Synth 8-6014} {atg_cpu_core.v} {f2_vld_reg} {KU fanout-replicated scalar original in atg_cpu_core (duplicate regs drive loads)}]
-	lappend entries [list {Synth 8-6014} {atg_cpu_core.v} {has_rd_e_reg} {KU fanout-replicated scalar original in atg_cpu_core (duplicate regs drive loads)}]
-	lappend entries [list {Synth 8-6014} {atg_cpu_core.v} {is_alu_wb_reg} {KU fanout-replicated scalar original in atg_cpu_core (duplicate regs drive loads)}]
-	lappend entries [list {Synth 8-6014} {atg_cpu_core.v} {is_wfi_ctl_reg} {KU fanout-replicated scalar original in atg_cpu_core (duplicate regs drive loads)}]
-	lappend entries [list {Synth 8-6014} {atg_cpu_core.v} {legal_ab_e_reg} {KU fanout-replicated scalar original in atg_cpu_core (duplicate regs drive loads)}]
-	lappend entries [list {Synth 8-6014} {atg_cpu_core.v} {legal_cs_e_reg} {KU fanout-replicated scalar original in atg_cpu_core (duplicate regs drive loads)}]
-	lappend entries [list {Synth 8-6014} {atg_cpu_core.v} {w_wen_hi_reg} {KU fanout-replicated scalar original in atg_cpu_core (duplicate regs drive loads)}]
-	lappend entries [list {Synth 8-6014} {atg_cpu_core.v} {w_wen_lo_reg} {KU fanout-replicated scalar original in atg_cpu_core (duplicate regs drive loads)}]
-	# atg_rop_blend.v (40 named entries)
+	# atg_rop_blend.v (20 named entries)
 	lappend entries [list {Synth 8-6014} {atg_rop_blend.v} {fmt0_reg} {unused blend/MRT/logicop pipeline reg pruned under gfx-min (FBLEND=0, MRT=1, LOGICOP=0)}]
 	lappend entries [list {Synth 8-6014} {atg_rop_blend.v} {fmts_reg} {unused blend/MRT/logicop pipeline reg pruned under gfx-min (FBLEND=0, MRT=1, LOGICOP=0)}]
 	lappend entries [list {Synth 8-6014} {atg_rop_blend.v} {g_pipe11.bl_en1_vec_m_reg[*]} {unused blend/MRT/logicop pipeline reg pruned under gfx-min (FBLEND=0, MRT=1, LOGICOP=0)}]
@@ -426,27 +412,7 @@ proc board_synth_reg_allowlist {} {
 	lappend entries [list {Synth 8-6014} {atg_rop_blend.v} {g_pipe11.op_sub2_reg[*][*]} {unused blend/MRT/logicop pipeline reg pruned under gfx-min (FBLEND=0, MRT=1, LOGICOP=0)}]
 	lappend entries [list {Synth 8-6014} {atg_rop_blend.v} {g_pipe11.use_dq_en2_reg[*][*]} {unused blend/MRT/logicop pipeline reg pruned under gfx-min (FBLEND=0, MRT=1, LOGICOP=0)}]
 	lappend entries [list {Synth 8-6014} {atg_rop_blend.v} {g_pipe11.wm1_m_reg[*]} {unused blend/MRT/logicop pipeline reg pruned under gfx-min (FBLEND=0, MRT=1, LOGICOP=0)}]
-	lappend entries [list {Synth 8-6014} {atg_rop_blend.v} {kcf3_k_r_reg} {unused blend/MRT/logicop pipeline reg pruned under gfx-min (FBLEND=0, MRT=1, LOGICOP=0)}]
-	lappend entries [list {Synth 8-6014} {atg_rop_blend.v} {st_wdata_r_reg[*]} {unused blend/MRT/logicop pipeline reg pruned under gfx-min (FBLEND=0, MRT=1, LOGICOP=0)}]
-	lappend entries [list {Synth 8-6014} {atg_rop_blend.v} {w_bls03_rt_r_reg[*]} {unused blend/MRT/logicop pipeline reg pruned under gfx-min (FBLEND=0, MRT=1, LOGICOP=0)}]
-	lappend entries [list {Synth 8-6014} {atg_rop_blend.v} {w_bls47_r_reg} {unused blend/MRT/logicop pipeline reg pruned under gfx-min (FBLEND=0, MRT=1, LOGICOP=0)}]
-	lappend entries [list {Synth 8-6014} {atg_rop_blend.v} {w_bls47_rt_r_reg[*]} {unused blend/MRT/logicop pipeline reg pruned under gfx-min (FBLEND=0, MRT=1, LOGICOP=0)}]
-	lappend entries [list {Synth 8-6014} {atg_rop_blend.v} {w_fcode0_r_reg} {unused blend/MRT/logicop pipeline reg pruned under gfx-min (FBLEND=0, MRT=1, LOGICOP=0)}]
-	lappend entries [list {Synth 8-6014} {atg_rop_blend.v} {w_fcode1a_r_reg} {unused blend/MRT/logicop pipeline reg pruned under gfx-min (FBLEND=0, MRT=1, LOGICOP=0)}]
-	lappend entries [list {Synth 8-6014} {atg_rop_blend.v} {w_fcode1b_r_reg} {unused blend/MRT/logicop pipeline reg pruned under gfx-min (FBLEND=0, MRT=1, LOGICOP=0)}]
-	lappend entries [list {Synth 8-6014} {atg_rop_blend.v} {w_fcode2a_r_reg} {unused blend/MRT/logicop pipeline reg pruned under gfx-min (FBLEND=0, MRT=1, LOGICOP=0)}]
-	lappend entries [list {Synth 8-6014} {atg_rop_blend.v} {w_fcode2b_r_reg} {unused blend/MRT/logicop pipeline reg pruned under gfx-min (FBLEND=0, MRT=1, LOGICOP=0)}]
-	lappend entries [list {Synth 8-6014} {atg_rop_blend.v} {w_fmt0_r_reg} {unused blend/MRT/logicop pipeline reg pruned under gfx-min (FBLEND=0, MRT=1, LOGICOP=0)}]
-	lappend entries [list {Synth 8-6014} {atg_rop_blend.v} {w_fmts_r_reg} {unused blend/MRT/logicop pipeline reg pruned under gfx-min (FBLEND=0, MRT=1, LOGICOP=0)}]
-	lappend entries [list {Synth 8-6014} {atg_rop_blend.v} {w_kcf3_r_reg} {unused blend/MRT/logicop pipeline reg pruned under gfx-min (FBLEND=0, MRT=1, LOGICOP=0)}]
-	lappend entries [list {Synth 8-6014} {atg_rop_blend.v} {w_lop_bc_r_reg} {unused blend/MRT/logicop pipeline reg pruned under gfx-min (FBLEND=0, MRT=1, LOGICOP=0)}]
-	lappend entries [list {Synth 8-6014} {atg_rop_blend.v} {w_lop_reg_r_reg} {unused blend/MRT/logicop pipeline reg pruned under gfx-min (FBLEND=0, MRT=1, LOGICOP=0)}]
-	lappend entries [list {Synth 8-6014} {atg_rop_blend.v} {w_ropc0_r_reg} {unused blend/MRT/logicop pipeline reg pruned under gfx-min (FBLEND=0, MRT=1, LOGICOP=0)}]
-	lappend entries [list {Synth 8-6014} {atg_rop_blend.v} {w_ropc1_r_reg} {unused blend/MRT/logicop pipeline reg pruned under gfx-min (FBLEND=0, MRT=1, LOGICOP=0)}]
-	lappend entries [list {Synth 8-6014} {atg_rop_blend.v} {w_wm1_r_reg} {unused blend/MRT/logicop pipeline reg pruned under gfx-min (FBLEND=0, MRT=1, LOGICOP=0)}]
-	lappend entries [list {Synth 8-6014} {atg_rop_blend.v} {w_wm_hi_r_reg} {unused blend/MRT/logicop pipeline reg pruned under gfx-min (FBLEND=0, MRT=1, LOGICOP=0)}]
-	lappend entries [list {Synth 8-6014} {atg_rop_blend.v} {w_wm_r_reg} {unused blend/MRT/logicop pipeline reg pruned under gfx-min (FBLEND=0, MRT=1, LOGICOP=0)}]
-	# atg_rop_ds.v (32 named entries)
+	# atg_rop_ds.v (33 named entries)
 	lappend entries [list {Synth 8-6014} {atg_rop_ds.v} {d_valid_sm_rep_reg} {unused depth/stencil/layer/fanout-replica reg pruned under gfx-min (MSAA=0, MAX_FB_LAYERS=1)}]
 	lappend entries [list {Synth 8-6014} {atg_rop_ds.v} {ds_layer_stride_reg} {unused depth/stencil/layer/fanout-replica reg pruned under gfx-min (MSAA=0, MAX_FB_LAYERS=1)}]
 	lappend entries [list {Synth 8-6014} {atg_rop_ds.v} {e_bo_rep_reg[*]} {unused depth/stencil/layer/fanout-replica reg pruned under gfx-min (MSAA=0, MAX_FB_LAYERS=1)}]
@@ -479,6 +445,7 @@ proc board_synth_reg_allowlist {} {
 	lappend entries [list {Synth 8-6014} {atg_rop_ds.v} {test_zl_p_reg} {unused depth/stencil/layer/fanout-replica reg pruned under gfx-min (MSAA=0, MAX_FB_LAYERS=1)}]
 	lappend entries [list {Synth 8-6014} {atg_rop_ds.v} {test_zsign_rep_reg} {unused depth/stencil/layer/fanout-replica reg pruned under gfx-min (MSAA=0, MAX_FB_LAYERS=1)}]
 	lappend entries [list {Synth 8-6014} {atg_rop_ds.v} {wr_any_rep_reg} {unused depth/stencil/layer/fanout-replica reg pruned under gfx-min (MSAA=0, MAX_FB_LAYERS=1)}]
+	lappend entries [list {Synth 8-6014} {atg_rop_ds.v} {depth_d24_rep_reg} {no reader: only the depth bounds test reads it (DEPTH_BOUNDS=0)}]
 	# atg_rop_fadd.v (25 named entries)
 	lappend entries [list {Synth 8-6014} {atg_rop_fadd.v} {r_d1_coarse_oh_a_reg} {unused FP blend adder pipeline reg pruned under gfx-min (FBLEND=0)}]
 	lappend entries [list {Synth 8-6014} {atg_rop_fadd.v} {r_d1_coarse_oh_b_reg} {unused FP blend adder pipeline reg pruned under gfx-min (FBLEND=0)}]
@@ -505,13 +472,11 @@ proc board_synth_reg_allowlist {} {
 	lappend entries [list {Synth 8-6014} {atg_rop_fadd.v} {r_sub2_ci2a_reg} {unused FP blend adder pipeline reg pruned under gfx-min (FBLEND=0)}]
 	lappend entries [list {Synth 8-6014} {atg_rop_fadd.v} {r_sub2_ci2b_reg} {unused FP blend adder pipeline reg pruned under gfx-min (FBLEND=0)}]
 	lappend entries [list {Synth 8-6014} {atg_rop_fadd.v} {r_sub2_ci3_reg} {unused FP blend adder pipeline reg pruned under gfx-min (FBLEND=0)}]
-	# atg_rop_hazard.v (3 named entries)
-	lappend entries [list {Synth 8-6014} {atg_rop_hazard.v} {g_ent[*].valid_s1_reg} {unused hazard-tracker/replica reg pruned under gfx-min (MRT=1)}]
-	lappend entries [list {Synth 8-6014} {atg_rop_hazard.v} {g_ent[*].valid_s2_reg} {unused hazard-tracker/replica reg pruned under gfx-min (MRT=1)}]
-	lappend entries [list {Synth 8-6014} {atg_rop_hazard.v} {r_vhit_a_n_rep_reg} {unused hazard-tracker/replica reg pruned under gfx-min (MRT=1)}]
-	# atg_rop_ms.v (2 named entries)
+	# atg_rop_ms.v (4 named entries)
 	lappend entries [list {Synth 8-6014} {atg_rop_ms.v} {a2one_rep_reg} {unused MSAA sample-mask replica reg pruned under gfx-min (MSAA=0)}]
 	lappend entries [list {Synth 8-6014} {atg_rop_ms.v} {dc1_rep_reg} {unused MSAA sample-mask replica reg pruned under gfx-min (MSAA=0)}]
+	lappend entries [list {Synth 8-6014} {atg_rop_ms.v} {multiview_en_reg} {no reader: one layer (MAX_FB_LAYERS=1, MULTIVIEW=0)}]
+	lappend entries [list {Synth 8-6014} {atg_rop_ms.v} {view_idx_reg} {no reader: one layer (MAX_FB_LAYERS=1, MULTIVIEW=0)}]
 	# atg_rop_wb.v (19 named entries)
 	lappend entries [list {Synth 8-6014} {atg_rop_wb.v} {cached_drop_reg} {unused multi-RT/layer writeback state reg pruned under gfx-min (MRT=1, MAX_FB_LAYERS=1)}]
 	lappend entries [list {Synth 8-6014} {atg_rop_wb.v} {cached_multi_reg} {unused multi-RT/layer writeback state reg pruned under gfx-min (MRT=1, MAX_FB_LAYERS=1)}]
@@ -532,12 +497,10 @@ proc board_synth_reg_allowlist {} {
 	lappend entries [list {Synth 8-6014} {atg_rop_wb.v} {rt_wpix_s_reg} {unused multi-RT/layer writeback state reg pruned under gfx-min (MRT=1, MAX_FB_LAYERS=1)}]
 	lappend entries [list {Synth 8-6014} {atg_rop_wb.v} {s1_layer_reg} {unused multi-RT/layer writeback state reg pruned under gfx-min (MRT=1, MAX_FB_LAYERS=1)}]
 	lappend entries [list {Synth 8-6014} {atg_rop_wb.v} {stream_cfg_ok_reg} {unused multi-RT/layer writeback state reg pruned under gfx-min (MRT=1, MAX_FB_LAYERS=1)}]
-	# atg_rop_wpix.v (61 named entries)
+	# atg_rop_wpix.v (98 named entries)
 	lappend entries [list {Synth 8-6014} {atg_rop_wpix.v} {base_hi_reg[*]} {unused pack/FP32/MRT/layer wpix reg pruned under gfx-min (PACK=0, FBLEND=0, MRT=1)}]
 	lappend entries [list {Synth 8-6014} {atg_rop_wpix.v} {bl_reg} {unused pack/FP32/MRT/layer wpix reg pruned under gfx-min (PACK=0, FBLEND=0, MRT=1)}]
 	lappend entries [list {Synth 8-6014} {atg_rop_wpix.v} {el_oh_r_b_reg} {unused pack/FP32/MRT/layer wpix reg pruned under gfx-min (PACK=0, FBLEND=0, MRT=1)}]
-	lappend entries [list {Synth 8-6014} {atg_rop_wpix.v} {el_oh_slot_b_reg[*]} {unused pack/FP32/MRT/layer wpix reg pruned under gfx-min (PACK=0, FBLEND=0, MRT=1)}]
-	lappend entries [list {Synth 8-6014} {atg_rop_wpix.v} {el_oh_slot_reg[*]} {unused pack/FP32/MRT/layer wpix reg pruned under gfx-min (PACK=0, FBLEND=0, MRT=1)}]
 	lappend entries [list {Synth 8-6014} {atg_rop_wpix.v} {el_reg} {unused pack/FP32/MRT/layer wpix reg pruned under gfx-min (PACK=0, FBLEND=0, MRT=1)}]
 	lappend entries [list {Synth 8-6014} {atg_rop_wpix.v} {eo_ln_m_reg[*]} {unused pack/FP32/MRT/layer wpix reg pruned under gfx-min (PACK=0, FBLEND=0, MRT=1)}]
 	lappend entries [list {Synth 8-6014} {atg_rop_wpix.v} {eo_ln_reg[*][*]} {unused pack/FP32/MRT/layer wpix reg pruned under gfx-min (PACK=0, FBLEND=0, MRT=1)}]
@@ -551,8 +514,6 @@ proc board_synth_reg_allowlist {} {
 	lappend entries [list {Synth 8-6014} {atg_rop_wpix.v} {g_cfg[*].r_wm_reg} {unused pack/FP32/MRT/layer wpix reg pruned under gfx-min (PACK=0, FBLEND=0, MRT=1)}]
 	lappend entries [list {Synth 8-6014} {atg_rop_wpix.v} {g_kcv_dis.kc8_unorm_r_reg} {unused pack/FP32/MRT/layer wpix reg pruned under gfx-min (PACK=0, FBLEND=0, MRT=1)}]
 	lappend entries [list {Synth 8-6014} {atg_rop_wpix.v} {g_kcv_dis.kcv_r_reg} {unused pack/FP32/MRT/layer wpix reg pruned under gfx-min (PACK=0, FBLEND=0, MRT=1)}]
-	lappend entries [list {Synth 8-6014} {atg_rop_wpix.v} {g_res[*].g_no_pk.pk_merged_r_reg} {unused pack/FP32/MRT/layer wpix reg pruned under gfx-min (PACK=0, FBLEND=0, MRT=1)}]
-	lappend entries [list {Synth 8-6014} {atg_rop_wpix.v} {g_res[*].g_no_pk.pk_raw_r_reg} {unused pack/FP32/MRT/layer wpix reg pruned under gfx-min (PACK=0, FBLEND=0, MRT=1)}]
 	lappend entries [list {Synth 8-6014} {atg_rop_wpix.v} {g_slot[*].slot_dst128_r_reg[*]} {unused pack/FP32/MRT/layer wpix reg pruned under gfx-min (PACK=0, FBLEND=0, MRT=1)}]
 	lappend entries [list {Synth 8-6014} {atg_rop_wpix.v} {g_slot[*].slot_dst_en64_hi_reg[*]} {unused pack/FP32/MRT/layer wpix reg pruned under gfx-min (PACK=0, FBLEND=0, MRT=1)}]
 	lappend entries [list {Synth 8-6014} {atg_rop_wpix.v} {g_slot[*].slot_dst_en64_lo_reg[*]} {unused pack/FP32/MRT/layer wpix reg pruned under gfx-min (PACK=0, FBLEND=0, MRT=1)}]
@@ -576,8 +537,6 @@ proc board_synth_reg_allowlist {} {
 	lappend entries [list {Synth 8-6014} {atg_rop_wpix.v} {rt_layer_stride_reg[*]} {unused pack/FP32/MRT/layer wpix reg pruned under gfx-min (PACK=0, FBLEND=0, MRT=1)}]
 	lappend entries [list {Synth 8-6014} {atg_rop_wpix.v} {rt_ls_idx_reg} {unused pack/FP32/MRT/layer wpix reg pruned under gfx-min (PACK=0, FBLEND=0, MRT=1)}]
 	lappend entries [list {Synth 8-6014} {atg_rop_wpix.v} {sel_layer_stride_reg} {unused pack/FP32/MRT/layer wpix reg pruned under gfx-min (PACK=0, FBLEND=0, MRT=1)}]
-	lappend entries [list {Synth 8-6014} {atg_rop_wpix.v} {sel_stride_b_reg} {unused pack/FP32/MRT/layer wpix reg pruned under gfx-min (PACK=0, FBLEND=0, MRT=1)}]
-	lappend entries [list {Synth 8-6014} {atg_rop_wpix.v} {sel_stride_pp8_reg} {unused pack/FP32/MRT/layer wpix reg pruned under gfx-min (PACK=0, FBLEND=0, MRT=1)}]
 	lappend entries [list {Synth 8-6014} {atg_rop_wpix.v} {vk_pack_a_reg} {unused pack/FP32/MRT/layer wpix reg pruned under gfx-min (PACK=0, FBLEND=0, MRT=1)}]
 	lappend entries [list {Synth 8-6014} {atg_rop_wpix.v} {vk_pack_b_reg} {unused pack/FP32/MRT/layer wpix reg pruned under gfx-min (PACK=0, FBLEND=0, MRT=1)}]
 	lappend entries [list {Synth 8-6014} {atg_rop_wpix.v} {vk_reg} {unused pack/FP32/MRT/layer wpix reg pruned under gfx-min (PACK=0, FBLEND=0, MRT=1)}]
@@ -587,13 +546,18 @@ proc board_synth_reg_allowlist {} {
 	lappend entries [list {Synth 8-6014} {atg_rop_wpix.v} {we_rop_ctrl_r_reg} {unused pack/FP32/MRT/layer wpix reg pruned under gfx-min (PACK=0, FBLEND=0, MRT=1)}]
 	lappend entries [list {Synth 8-6014} {atg_rop_wpix.v} {wm_a_reg} {unused pack/FP32/MRT/layer wpix reg pruned under gfx-min (PACK=0, FBLEND=0, MRT=1)}]
 	lappend entries [list {Synth 8-6014} {atg_rop_wpix.v} {wm_b_reg} {unused pack/FP32/MRT/layer wpix reg pruned under gfx-min (PACK=0, FBLEND=0, MRT=1)}]
-	lappend entries [list {Synth 8-6014} {atg_rop_wpix.v} {yr_r_b_reg} {unused pack/FP32/MRT/layer wpix reg pruned under gfx-min (PACK=0, FBLEND=0, MRT=1)}]
-	lappend entries [list {Synth 8-6014} {atg_rop_wpix.v} {yr_r_c0_reg} {unused pack/FP32/MRT/layer wpix reg pruned under gfx-min (PACK=0, FBLEND=0, MRT=1)}]
-	lappend entries [list {Synth 8-6014} {atg_rop_wpix.v} {yr_r_c1_reg} {unused pack/FP32/MRT/layer wpix reg pruned under gfx-min (PACK=0, FBLEND=0, MRT=1)}]
-	lappend entries [list {Synth 8-6014} {atg_rop_wpix.v} {yr_r_c2_reg} {unused pack/FP32/MRT/layer wpix reg pruned under gfx-min (PACK=0, FBLEND=0, MRT=1)}]
-	lappend entries [list {Synth 8-6014} {atg_rop_wpix.v} {yr_r_d0_reg} {unused pack/FP32/MRT/layer wpix reg pruned under gfx-min (PACK=0, FBLEND=0, MRT=1)}]
-	lappend entries [list {Synth 8-6014} {atg_rop_wpix.v} {yr_r_d1_reg} {unused pack/FP32/MRT/layer wpix reg pruned under gfx-min (PACK=0, FBLEND=0, MRT=1)}]
-	lappend entries [list {Synth 8-6014} {atg_rop_wpix.v} {yr_r_d2_reg} {unused pack/FP32/MRT/layer wpix reg pruned under gfx-min (PACK=0, FBLEND=0, MRT=1)}]
+	lappend entries [list {Synth 8-6014} {atg_rop_wpix.v} {g_cfg[*].r_vk_s0_b_reg} {copy of g_cfg[*].r_vk_s0_a, which stays}]
+	lappend entries [list {Synth 8-6014} {atg_rop_wpix.v} {g_slot[*].slot_o_rep_reg[*][*]} {copy of g_slot[*].slot_o_r, which stays}]
+	lappend entries [list {Synth 8-6014} {atg_rop_wpix.v} {ms_o_reg[*][*]} {always 0 without MSAA (MSAA=0)}]
+	lappend entries [list {Synth 8-6014} {atg_rop_wpix.v} {psl_om_o_reg[*][*]} {no reader without MSAA (MSAA=0)}]
+	lappend entries [list {Synth 8-6014} {atg_rop_wpix.v} {xsh_int_hi_reg} {same value as the pixel size select ps for 1, 2 and 4 byte pixels (PACK=0, MRT=1)}]
+	lappend entries [list {Synth 8-6014} {atg_rop_wpix.v} {xsh_int_lo_reg} {same value as the pixel size select ps for 1, 2 and 4 byte pixels (PACK=0, MRT=1)}]
+	# The copies 1 to 11 of slot_o_dst merge into copy 0, which must stay and is not listed.
+	for {set slot 0} {$slot < 4} {incr slot} {
+		for {set copy 1} {$copy < 12} {incr copy} {
+			lappend entries [list {Synth 8-6014} {atg_rop_wpix.v} "g_slot\[$slot\].slot_o_dst_reg\[$slot\]\[$copy\]" {copy of slot_o_dst[*][0], which stays}]
+		}
+	}
 	return $entries
 }
 
@@ -773,6 +737,27 @@ proc _mp1_reset_collect_loads {regs} {
 	return [list $total $items]
 }
 
+# Q pins of the registers in ITEMS with more than LIMIT loads that phys_opt_design
+# may replicate. A register marked DONT_TOUCH stays the one register of its
+# block, so it is counted and left out. Returns {pins skipped}.
+proc _mp1_reset_high_q_pins {items limit} {
+	set pins [list]
+	set skipped 0
+	foreach item $items {
+		lassign $item cnt _q_net reg q_pin
+		if {$cnt <= $limit} {
+			continue
+		}
+		set dt [string toupper [get_property -quiet DONT_TOUCH $reg]]
+		if {$dt eq "1" || $dt eq "TRUE"} {
+			incr skipped
+			continue
+		}
+		lappend pins $q_pin
+	}
+	return [list $pins $skipped]
+}
+
 proc _mp1_reset_top3_str {items} {
 	set sorted [lsort -integer -decreasing -index 0 $items]
 	set top [lrange $sorted 0 2]
@@ -841,14 +826,14 @@ proc _mp1_check_cpu_reset_tree {stage expected_total_loads check_count_and_total
 	set common_clk [lindex $s2_c_nets 0]
 
 	set l1_regs [get_cells -quiet -hier -filter {NAME =~ *u_cpu/core_rst_l1_q_reg* && IS_SEQUENTIAL}]
-	set replicas [get_cells -quiet -hier -filter {NAME =~ *u_cpu/core_rst_pipe_q_reg* && IS_SEQUENTIAL}]
+	set replicas [get_cells -quiet -hier -filter {NAME =~ *u_cpu/core_rst_pipe_*q_reg* && IS_SEQUENTIAL}]
 	if {[llength $replicas] == 0} {
-		error "vivado-build: ERROR: cpu reset check ($stage): no *u_cpu/core_rst_pipe_q_reg* registers found"
+		error "vivado-build: ERROR: cpu reset check ($stage): no *u_cpu/core_rst_pipe_*q_reg* registers found"
 	}
 	array set rep_set {}
 	set common_clr_drv ""
 	if {[llength $l1_regs] > 0} {
-		# Strict 2-level reset tree check: s2 -> core_rst_l1_q_reg* -> core_rst_pipe_q_reg*
+		# Strict 2-level reset tree check: s2 -> core_rst_l1_q_reg* -> core_rst_pipe_*q_reg*
 		array set l1_set {}
 		array set l1_q_pins_map {}
 		set l1_q_pins_list [list]
@@ -1464,9 +1449,9 @@ proc board_wns_note {} {
 # Replicate high-fanout CPU reset pipeline nets after phys_opt_design and verify.
 proc board_post_phys_opt {root topdir top out} {
 	set params [board_get_params]
-	set regs_before [get_cells -quiet -hier -filter {NAME =~ *u_cpu/core_rst_pipe_q_reg* && IS_SEQUENTIAL}]
+	set regs_before [get_cells -quiet -hier -filter {NAME =~ *u_cpu/core_rst_pipe_*q_reg* && IS_SEQUENTIAL}]
 	if {[llength $regs_before] == 0} {
-		error "vivado-build: ERROR: cpu reset: no *u_cpu/core_rst_pipe_q_reg* registers found"
+		error "vivado-build: ERROR: cpu reset: no *u_cpu/core_rst_pipe_*q_reg* registers found"
 	}
 	lassign [_mp1_reset_collect_loads $regs_before] total_before items_before
 	set ::mp1_reset_replicas_before [llength $regs_before]
@@ -1479,14 +1464,13 @@ proc board_post_phys_opt {root topdir top out} {
 		return
 	}
 
-	set high_q_pins [list]
-	foreach item $items_before {
-		lassign $item cnt _q_net _reg q_pin
-		if {$cnt > $::MP1_RESET_FANOUT_LIMIT} {
-			lappend high_q_pins $q_pin
-		}
+	lassign [_mp1_reset_high_q_pins $items_before $::MP1_RESET_FANOUT_LIMIT] high_q_pins kept
+	if {$kept > 0} {
+		puts "vivado-build: cpu reset replication: $kept DONT_TOUCH register(s) exceed fanout limit $::MP1_RESET_FANOUT_LIMIT and are kept whole"
 	}
-	if {[llength $high_q_pins] == 0} {
+	if {[llength $high_q_pins] == 0 && $kept > 0} {
+		puts "vivado-build: cpu reset replication: no other nets to replicate (replicas=$::mp1_reset_replicas_before)"
+	} elseif {[llength $high_q_pins] == 0} {
 		puts "vivado-build: cpu reset replication: no nets exceed fanout limit $::MP1_RESET_FANOUT_LIMIT; no replication performed (replicas=$::mp1_reset_replicas_before)"
 	} else {
 		set high_net_objs [get_nets -quiet -of_objects $high_q_pins]
@@ -1501,13 +1485,7 @@ proc board_post_phys_opt {root topdir top out} {
 	set l1_regs [get_cells -quiet -hier -filter {NAME =~ *u_cpu/core_rst_l1_q_reg* && IS_SEQUENTIAL}]
 	if {[llength $l1_regs] > 0} {
 		lassign [_mp1_reset_collect_loads $l1_regs] _l1_tot l1_items
-		set l1_high_q [list]
-		foreach item $l1_items {
-			lassign $item cnt _q_net _reg q_pin
-			if {$cnt > 64} {
-				lappend l1_high_q $q_pin
-			}
-		}
+		lassign [_mp1_reset_high_q_pins $l1_items 64] l1_high_q _l1_kept
 		if {[llength $l1_high_q] > 0} {
 			set l1_high_nets [get_nets -quiet -of_objects $l1_high_q]
 			puts "vivado-build: cpu reset L1 replication: forcing replication on [llength $l1_high_nets] L1 net(s) exceeding fanout 64"
@@ -1532,7 +1510,7 @@ proc board_post_route_check {root topdir top out} {
 	}
 	lassign [_mp1_check_cpu_reset_tree post_route $exp_total $check_ct] _s2 replicas total_after items_after
 	set s2_objs  [get_cells -quiet -hier -filter {NAME =~ *u_cpu/u_rst_sync/s2_reg* && IS_SEQUENTIAL}]
-	set rep_objs [get_cells -quiet -hier -filter {NAME =~ *u_cpu/core_rst_pipe_q_reg* && IS_SEQUENTIAL}]
+	set rep_objs [get_cells -quiet -hier -filter {NAME =~ *u_cpu/core_rst_pipe_*q_reg* && IS_SEQUENTIAL}]
 	set p_s2_rep [get_timing_paths -quiet -max_paths 1 -nworst 1 -setup -from $s2_objs -to $rep_objs]
 	set slk_s2_rep [expr {[llength $p_s2_rep] > 0 ? [get_property -quiet SLACK [lindex $p_s2_rep 0]] : "NA"}]
 	set p_rep_load [get_timing_paths -quiet -max_paths 1 -nworst 1 -setup -from $rep_objs]
