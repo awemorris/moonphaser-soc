@@ -11,3 +11,9 @@ repository.
 | Patch | What it adds | Linux code its shape follows |
 | :--- | :--- | :--- |
 | `0001` | the SD host controller, `drivers/mmc/host/mp1-sdio.c` | `drivers/mmc/host/mmc_spi.c`, a request run to its end in `->request` |
+| `0002` | non-cacheable memory through the uncached alias of the RAM (`CONFIG_RISCV_UNCACHED_ALIAS`), the changes to the page table headers of `arch/riscv` and `arch/riscv/mm/uncached-alias.c` | the Svpbmt memory types in `arch/riscv/include/asm/pgtable-64.h` |
+| `0003` | a test of that alias, `lib/test_riscv_uncached_alias.c` | `lib/test_free_pages.c`, a test run while the module is loaded |
+
+`mp1.config` is the configuration of the kernel.  `test.config` is added to it
+by `make test-modules`, which builds the test of `0003`; the kernel on the card
+does not hold the test.

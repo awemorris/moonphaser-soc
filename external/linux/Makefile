@@ -13,6 +13,8 @@
 #                                             build/linux/src/linux
 #     make -C external/linux kernel           builds the kernel and its modules
 #     make -C external/linux modules          the same
+#     make -C external/linux test-modules     builds the module that tests the
+#                                             uncached alias on the board
 #     make -C external/linux musl             builds musl
 #     make -C external/linux runtime          builds the compiler runtime and
 #                                             build/linux/bin/mp1-linux-cc
@@ -65,6 +67,7 @@ OUTDIR := $(abspath $(OUT))
 SOURCES := $(LINUX_DIR)/sources.sh
 CROSS ?= riscv64-linux-gnu-
 PYTHON ?= /usr/bin/python3
+HOSTCC ?= cc
 
 # The harts are RV64G: no compressed instructions, and misaligned accesses
 # trap.  The kernel chooses its own flags; these are for the userland.
@@ -82,6 +85,17 @@ KERNEL_LOG := $(OUTDIR)/log/linux.log
 KBUILD_ARGS = -C $(KSRC) O=$(KOBJ) ARCH=riscv CROSS_COMPILE=$(CROSS) LOCALVERSION= \
 	KBUILD_BUILD_USER=mp1 KBUILD_BUILD_HOST=mp1 KBUILD_BUILD_VERSION=1 \
 	KBUILD_BUILD_TIMESTAMP="$$(cat $(KOBJ)/.timestamp)"
+
+# Two other kernels, each in its own directory: the same configuration with the
+# test of the uncached alias added, and without the alias for QEMU, whose
+# machine has none.
+TEST_CONFIG := $(LINUX_DIR)/linux-patches/test.config
+TEST_KOBJ := $(OUTDIR)/linux-test
+TEST_FRAGMENT := $(OUTDIR)/linux-test.config
+TEST_MODULE := $(TEST_KOBJ)/lib/test_riscv_uncached_alias.ko
+QEMU_KOBJ := $(OUTDIR)/linux-qemu
+QEMU_FRAGMENT := $(OUTDIR)/linux-qemu.config
+QEMU_IMAGE := $(QEMU_KOBJ)/arch/riscv/boot/Image
 
 # musl, and the compiler runtime from the sources of zedBSD.
 MUSL_SRC := $(LINUX_DIR)/musl
@@ -204,8 +218,8 @@ logged = { $(2) 2>&1; echo $$? > $(1).status; } | tee -a $(1); exit $$(cat $(1).
 # depends on FILE is made again only then.
 keep = cmp -s $(1).new $(1) || cp $(1).new $(1)
 
-.PHONY: all fetch linux-tree kernel modules musl runtime busybox rootfs fw dtb card rootfs-ext4 \
-	card-ext4 refresh-patches check qemu-check source-bundle check-source-bundle FORCE
+.PHONY: all fetch linux-tree kernel modules test-modules qemu-kernel musl runtime busybox rootfs fw \
+	dtb card rootfs-ext4 card-ext4 refresh-patches check qemu-check source-bundle check-source-bundle FORCE
 
 all: fw kernel runtime busybox rootfs card
 
@@ -241,6 +255,29 @@ kernel: $(KOBJ)/.configured
 	@$(call logged,$(KERNEL_LOG),$(MAKE) $(KBUILD_ARGS) Image modules)
 
 modules: kernel
+
+# The other two kernels are built after the main one, which has made the tree.
+$(TEST_FRAGMENT): FORCE $(KERNEL_CONFIG) $(TEST_CONFIG)
+	@mkdir -p $(@D)
+	@cat $(KERNEL_CONFIG) $(TEST_CONFIG) > $@.new
+	@$(call keep,$@)
+
+test-modules: kernel $(TEST_FRAGMENT)
+	$(MAKE) kernel OUT=$(OUTDIR) KOBJ=$(TEST_KOBJ) KERNEL_CONFIG=$(TEST_FRAGMENT) \
+		KERNEL_LOG=$(OUTDIR)/log/linux-test.log
+	$(PYTHON) $(NO_COMPRESSED) $(TEST_MODULE)
+	grep -i 'warning:' $(OUTDIR)/log/linux-test.log; test $$? -eq 1
+
+$(QEMU_FRAGMENT): FORCE $(KERNEL_CONFIG)
+	@mkdir -p $(@D)
+	@{ grep -v 'CONFIG_RISCV_UNCACHED_ALIAS[= ]' $(KERNEL_CONFIG); \
+		echo '# CONFIG_RISCV_UNCACHED_ALIAS is not set'; } > $@.new
+	@$(call keep,$@)
+
+qemu-kernel: kernel $(QEMU_FRAGMENT)
+	$(MAKE) kernel OUT=$(OUTDIR) KOBJ=$(QEMU_KOBJ) KERNEL_CONFIG=$(QEMU_FRAGMENT) \
+		KERNEL_LOG=$(OUTDIR)/log/linux-qemu.log
+	grep -i 'warning:' $(OUTDIR)/log/linux-qemu.log; test $$? -eq 1
 
 # What the build of the kernel also makes.
 $(IMAGE) $(GEN_INIT_CPIO): kernel ;
@@ -455,9 +492,9 @@ $(COMPRESSED): $(LINUX_DIR)/tests/qemu/compressed.S
 	$(CROSS)gcc -nostdlib -static $< -o $@
 
 # Not a part of check: it needs QEMU.
-qemu-check: fw kernel rootfs $(UNALIGNED) $(SWITCH) $(COMPRESSED)
-	$(PYTHON) $(LINUX_DIR)/tests/qemu-check.py --sbi $(FW_OUT)/sbi.bin --image $(IMAGE) --ramdisk $(ROOTFS) \
-		--cpio-tool $(GEN_INIT_CPIO) --work $(OUTDIR)/qemu --release "$$(cat $(KOBJ)/include/config/kernel.release)" \
+qemu-check: fw qemu-kernel rootfs $(UNALIGNED) $(SWITCH) $(COMPRESSED)
+	$(PYTHON) $(LINUX_DIR)/tests/qemu-check.py --sbi $(FW_OUT)/sbi.bin --image $(QEMU_IMAGE) --ramdisk $(ROOTFS) \
+		--cpio-tool $(GEN_INIT_CPIO) --work $(OUTDIR)/qemu --release "$$(cat $(QEMU_KOBJ)/include/config/kernel.release)" \
 		--compressed $(COMPRESSED) --unaligned $(UNALIGNED) --switch $(SWITCH)
 
 # The build of busybox warns in its own sources, so its log is not looked at.
@@ -465,6 +502,8 @@ check: kernel runtime $(SAMPLE) $(UNALIGNED) $(SWITCH) busybox rootfs card card-
 	$(LINUX_DIR)/tests/test-sources.sh $(OUTDIR)/tests
 	PYTHON=$(PYTHON) $(LINUX_DIR)/tests/test-checks.sh $(OUTDIR)/tests $(CROSS) $(KERNEL_CONFIG) $(KOBJ)/.config
 	$(LINUX_DIR)/check-config.sh $(KERNEL_CONFIG) $(KOBJ)/.config
+	$(PYTHON) $(LINUX_DIR)/tests/test-alias.py --tree $(KSRC) --autoconf $(KOBJ)/include/generated/autoconf.h \
+		--work $(OUTDIR)/tests --cc $(HOSTCC)
 	$(PYTHON) $(NO_COMPRESSED) $(addprefix --data ,$(VMLINUX_DATA)) $(KOBJ)/vmlinux
 	$(CHECK_OBJECTS) --tree $(KOBJ) $(addprefix --section ,$(VMLINUX_DATA))
 	$(PYTHON) $(NO_COMPRESSED) $(KOBJ)/arch/riscv/kernel/vdso/vdso.so $(SAMPLE) $(UNALIGNED) $(SWITCH) $(BUSYBOX)

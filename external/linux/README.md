@@ -37,6 +37,7 @@ make -C external/linux -j4 check   # the same, then the tests on the host
 | :--- | :--- |
 | `fw` | the loader's stages, the SBI firmware and the device tree in `fw/`, and the boot ROM in `fw/bootrom/` |
 | `kernel`, `modules` | `linux/arch/riscv/boot/Image`, `linux/vmlinux` and the modules |
+| `test-modules` | `linux-test/lib/test_riscv_uncached_alias.ko`, from a kernel built with `linux-patches/test.config` too |
 | `musl` | musl in `musl/` |
 | `runtime` | the compiler runtime, `runtime/libmp1rt.a`, and `bin/mp1-linux-cc` |
 | `busybox` | `busybox/busybox` |
@@ -66,6 +67,30 @@ what is chosen: the build makes `.config` from it with `allnoconfig` and stops
 if a line of it did not take effect.  busybox is configured with its
 `defconfig` and the lines of `busybox-patches/mp1.config`, checked the same
 way.
+
+## Coherent memory for DMA
+
+The harts have no Svpbmt, so their page tables cannot make a page
+non-cacheable.  `mp1` shows its 1 GiB of RAM, at `0x80000000`, a second time at
+`0x840000000`, where no cache holds it.  With `CONFIG_RISCV_UNCACHED_ALIAS`
+(`linux-patches/`), the kernel maps coherent DMA memory and write-combining
+memory in the RAM at those addresses.  It stops while it starts, with
+`the uncached alias of RAM is missing`, on a machine whose system registers do
+not report the alias.  Atomic instructions, and LR and SC, fault on the alias,
+so memory mapped this way holds no locks or atomic variables.
+
+To test the alias on the board, copy the module that `make test-modules` builds
+to the machine and load it:
+
+```sh
+insmod test_riscv_uncached_alias.ko
+```
+
+It writes 1 MiB of coherent memory on each side and reads it on the other,
+prints how many words or pages differ in each step, and then `PASS` or `FAIL`.
+The last step is a control: what is written through the caches and not flushed
+must differ, or the memory is cached after all.  `insmod` fails when the test
+does.
 
 ## The initial ramdisk
 
@@ -202,6 +227,8 @@ Publish the archive of the same build at the same place as the image.
 - tries the submodule check, the patching and the checks below on small files
   of its own;
 - compares the `.config` of the kernel and of busybox with their fragments;
+- tries the addresses and memory types of page table entries with the uncached
+  alias, with the functions of the patched headers compiled for the host;
 - looks for compressed instructions in the kernel, its vdso and modules,
   busybox, musl, the compiler runtime and the sample program;
 - reads both card images back and compares every file of them with what it was
@@ -224,8 +251,11 @@ them and the check does not look at it: with gcc 14.2.0 there are 43, of which
 `make -C fw/mp1-bootloader check` tests the card tool.
 
 `make -C external/linux qemu-check` needs `qemu-system-riscv64` and
-`qemu-riscv64`, and takes about three minutes.  It boots the kernel, the ramdisk
-and the SBI firmware on two harts without compressed instructions, compares
-programs of busybox with those of the host, keeps both harts busy for a
-minute, switches between many processes for another and powers the machine off.  QEMU has none of the devices of `mp1`, so this
-says nothing of the card, the network or the bus.
+`qemu-riscv64`.  It builds a second kernel, in `linux-qemu/`, whose
+configuration differs only in that it does not use the uncached alias, which
+QEMU does not have.  It then takes about three minutes: it boots that kernel,
+the ramdisk and the SBI firmware on two harts without compressed instructions,
+compares programs of busybox with those of the host, keeps both harts busy for
+a minute, switches between many processes for another and powers the machine
+off.  QEMU has none of the devices of `mp1`, so this says nothing of the card,
+the network, the bus or the alias.
