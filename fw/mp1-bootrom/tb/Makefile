@@ -2,10 +2,10 @@
 # Copyright (C) 2026 Awe Morris; SPDX-License-Identifier: Zlib
 
 ROOT := $(abspath $(CURDIR)/../../..)
-MPU  := $(ROOT)/rtl/mp1/mpu/mpu-ultrascale+
+MPU  := $(ROOT)/external/sukuna-risc/rtl/mpu-ultrascale+
 UART := $(ROOT)/rtl/mp1/uart
 SDIO := $(ROOT)/rtl/mp1/sdio
-LIB  := $(ROOT)/rtl/mp1/lib/lib-ultrascale+
+LIB  := $(ROOT)/external/lumiere-gpu/rtl/lib/lib-v003-ultrascale+
 LIBY := $(shell find $(LIB) -type d | sed 's/^/-y /')
 WORK := $(ROOT)/build/tmp/bootrom-blk64-tb
 HEX  := $(ROOT)/fw/mp1-bootrom/bootrom.hex

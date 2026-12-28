@@ -12,6 +12,7 @@
 #   VIVADO_RTL_ONLY                  1 = run synth_design -rtl only; no checkpoint written.
 #   VIVADO_SYNTH_ONLY                1 = stop after synth_design (+ reports), before P&R.
 #   VIVADO_REPORT_OPT                with VIVADO_SYNTH_ONLY=1, 1 = also run opt_design (default 0).
+#   VIVADO_GENERICS                  "NAME=VALUE ..." parameters of the top module.
 #   VIVADO_SYNTH_DIRECTIVE           synth_design -directive (unset = Default).
 #   VIVADO_CONTROL_SET_OPT_THRESHOLD synth_design -control_set_opt_threshold (unset = Default).
 #   VIVADO_FROM_SYNTH                path to _synth.dcp to skip synthesis and run P&R only.
@@ -73,11 +74,12 @@ set ::VIVADO_CP_IMAGE_NAMES {
 	atg1-cp-kc705.dmem.b3.hex
 }
 
-proc vivado_copy_cp_images {root out {expected_names ""}} {
+# image_dir is the directory of the firmware images, from root.
+proc vivado_copy_cp_images {root image_dir out {expected_names ""}} {
 	if {$expected_names eq ""} {
 		set expected_names $::VIVADO_CP_IMAGE_NAMES
 	}
-	set img_dir [file join $root fw gpu images]
+	set img_dir [file join $root $image_dir]
 	if {![file isdirectory $img_dir]} {
 		error "vivado-build: ERROR: missing CP firmware image directory '$img_dir' (expected: [join $expected_names {, }])"
 	}
@@ -204,6 +206,10 @@ if {$from_synth ne ""} {
 		lappend synth_cmd $arg
 	}
 	lappend synth_cmd -include_dirs [board_include_dirs $root $topdir]
+	# VIVADO_GENERICS: "NAME=VALUE ..." parameters of the top module.
+	foreach generic [env_or VIVADO_GENERICS ""] {
+		lappend synth_cmd -generic $generic
+	}
 	if {[info exists ::env(VIVADO_SYNTH_DIRECTIVE)] && $::env(VIVADO_SYNTH_DIRECTIVE) ne ""} {
 		lappend synth_cmd -directive $::env(VIVADO_SYNTH_DIRECTIVE)
 	}
@@ -222,7 +228,11 @@ if {$from_synth ne ""} {
 	eval $synth_cmd
 	if {[file exists [file join $topdir verify_constraints.tcl]]} {
 		source [file join $topdir verify_constraints.tcl]
-		mp1_check_constraints post_synth $out
+		if {[catch {mp1_check_constraints post_synth $out} check_error]} {
+			# The netlist is kept, so that a wrong constraint costs no second synthesis.
+			write_checkpoint -force [file join $out ${top}_synth.dcp]
+			error $check_error
+		}
 	}
 	write_checkpoint -force [file join $out ${top}_synth.dcp]
 }

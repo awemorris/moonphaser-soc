@@ -17,8 +17,8 @@ development.
 
 | Part | Generation | Directory |
 | :--- | :--- | :--- |
-| CPU: 64-bit RISC-V (RV64G, Sv39), 2 harts | `SR1` | `rtl/mp1/mpu/` |
-| GPU: Vulkan 1.3 class, GHCI 1.1 | `ATG3` | `rtl/mp1/gpu/` |
+| CPU: 64-bit RISC-V (RV64G, Sv39), 2 harts | `SR1` | `external/sukuna-risc/rtl/` |
+| GPU: Vulkan 1.3 class, GHCI 1.1 | `ATG3` | `external/lumiere-gpu/rtl/gpu/` |
 | Interconnect: AXI4, 256-bit path to the shared memory | | `rtl/mp1/axi/` |
 | Boot ROM and on-chip SRAM | | `rtl/mp1/bootrom/` |
 | SD card controller (4-bit SDIO, SDHC/SDXC) | | `rtl/mp1/sdio/` |
@@ -27,9 +27,6 @@ development.
 | UART (16550) | | `rtl/mp1/uart/` |
 | System registers, fan control, memory error record | | `rtl/mp1/sysregs/` |
 | JTAG debug bridge | | `rtl/mp1/jtag/` |
-
-The GPU generations are `ATG1`, `ATG2` and `ATG3`, which are `v001`, `v002`
-and `v003` of the Lumiere GPU repository.
 
 ### Memory map
 
@@ -54,44 +51,62 @@ and `v003` of the Lumiere GPU repository.
 ## Layout
 
 ```
+external/
+  sukuna-risc/        the CPU, a git subtree of the Sukuna RISC repository
+  lumiere-gpu/        the GPU, a git subtree of the Lumiere GPU repository
 fw/
   mp1-bootrom/        the program of the boot ROM
   mp1-bootloader/     stage 1, stage 2 and the device tree
   mp1-sbi/            the machine-mode firmware (SBI)
   mp1-common/         what the loader and the SBI share
-  gpu/images/         the program of the GPU's command processor (built from
-                      fw/gpu-v003 of the Lumiere GPU repository)
-rtl/mp1/
-  gpu/                gpu-asic/ and gpu-ultrascale+/
-  mpu/                mpu-ultrascale+/, sukuna_top.v, tb/
-  lib/                lib-asic/ and lib-ultrascale+/: arithmetic, memories, buses
-  include/            headers of the GPU, with the GPU configuration of mp1
-  axi/ bootrom/ eth/ jtag/ pcierp/ sdio/ sysregs/ uart/
+rtl/mp1/              the SoC's own blocks:
+                      axi/ bootrom/ eth/ jtag/ pcierp/ sdio/ sysregs/ uart/
 boards/soc-mp1-xcku5p/  the top, the constraints and the build of the FPGA board
-mk/                   the Vivado batch build
-sim/lint/             stand-ins for the Xilinx primitives, for lint only
+sim/                  the SoC's testbenches (sim/run.sh)
+tools/mp1-jtag/       the host program of the JTAG debug bridge
+mk/                   the Vivado batch build and its tests
 ```
 
-`gpu-asic` and `lib-asic` are for an ASIC, and the `-ultrascale+` trees for the
-Xilinx UltraScale+ FPGAs.  `make lint` does not cover `gpu-asic`: Verilator
-stops there on MULTIDRIVEN warnings, for registers whose bits are written in
-separate always blocks.  The CPU has no ASIC tree now; it will be made again
-from the FPGA one after the CPU's next revision.
+The CPU's RTL is `external/sukuna-risc/rtl/mpu-ultrascale+/` and
+`sukuna_top.v`; the GPU's is `external/lumiere-gpu/rtl/gpu/` with the library
+of arithmetic, memories and buses in `external/lumiere-gpu/rtl/lib/`.  The SoC
+reads the library of the GPU; the CPU's own copy of it (in its `lib/`) is only
+compared with it.
 
-`rtl/mp1/include/atg_config.vh` is the GPU configuration of mp1: one shader
-unit, sized for an XCKU5P.
+### The external repositories
+
+Do not change the files under `external/` here: a change belongs to the CPU's
+or the GPU's repository.  To take a newer version from there, with a clean
+working tree:
+
+```sh
+git subtree pull --squash --prefix external/sukuna-risc URL-or-path main
+git subtree pull --squash --prefix external/lumiere-gpu URL-or-path main
+make external-check
+```
+
+`make external-check` checks that `external/` is what the last pull brought and
+that the CPU's copy of the library is the same as the GPU's.
 
 ## Building
 
 The firmware needs `make`, `riscv64-linux-gnu-gcc`, `dtc` and Python 3; its
-tests also need mtools and a C compiler for the host.  Lint needs Verilator 5.
+tests also need mtools and a C compiler for the host.  Lint needs Verilator 5,
+the testbenches Icarus Verilog too, and `board-tcl-check` Tcl.  A clone needs
+no further step: the external repositories are part of it.
 
 ```sh
-make            # boot ROM, boot loader and SBI firmware, into build/mp1/
-make fw-check   # the firmware's tests on the host
-make lint       # the RTL of the UltraScale+ trees (some minutes)
-make -C rtl/mp1/mpu/tb run    # the CPU's test programs, in simulation
+make                  # boot ROM, boot loader and SBI firmware, into build/mp1/
+make fw-check         # the firmware's tests on the host
+make lint             # the RTL: peripherals, CPU, GPU and board top (some minutes)
+make sim              # the SoC's testbenches
+make board-tcl-check  # board.tcl and the Vivado scripts, without Vivado
+make -C external/sukuna-risc/tb run    # the CPU's test programs, in simulation
 ```
+
+`make gpu-config` makes the GPU's configuration header
+(`external/lumiere-gpu/include/atg_config.vh`, not in git) for the GPU on this
+board; the targets that need it do so.
 
 [`fw/mp1-bootloader/README.md`](fw/mp1-bootloader/README.md) tells how to
 write an SD card and what the machine can boot, and
@@ -110,7 +125,7 @@ By default it has the CPU, the SD card, Ethernet and the UART, without the GPU
 and the PCIe root port; the board's README lists the options.
 
 Comments in this tree that name files under `spec/`, `docs/`, `include/` or
-`mk/` and do not exist here mean the files of the Lumiere GPU repository.
+`mk/` and do not exist here mean the files in `external/lumiere-gpu/`.
 
 ## License
 

@@ -34,6 +34,7 @@ BOARD_TIMEOUT=
 BOARD_REQUIRE_EMPTY_OUT=0
 BOARD_STRICT_LOG_CHECK=0
 BOARD_GENERATE_IP=0
+BOARD_GEN_CONFIG_VH=0
 BOARD_IP_NAMES=
 BOARD_INIT_MAKE_DIR=
 BOARD_INIT_MAKE_TARGET=
@@ -105,6 +106,13 @@ if [ "$BOARD_GENERATE_IP" = "1" ]; then
 else
 	if [ -z "${VIVADO_IP:-}" ] && [ -d "$root/build/vivado/${board}_ip" ]; then
 		VIVADO_IP=$root/build/vivado/${board}_ip
+	fi
+fi
+# The GPU's configuration header is generated; a header that is there is kept,
+# so that another configuration can be built (make gpu-config GPU_CFG=...).
+if [ "$BOARD_GEN_CONFIG_VH" = "1" ] && [ -z "${VIVADO_FROM_SYNTH:-}" ]; then
+	if [ ! -f "$root/external/lumiere-gpu/include/atg_config.vh" ]; then
+		make -C "$root" gpu-config >/dev/null
 	fi
 fi
 if [ -n "$BOARD_INIT_SRC" ] && [ -z "${VIVADO_FROM_SYNTH:-}" ]; then

@@ -5,7 +5,7 @@ Standalone RV64G + Lumiere GPU + 1 GiB DDR4 UMA SoC for the **HamGeek XCKU5P** b
 ## 1. Architecture Overview
 
 - **CPU**: `sukuna_top` (Sukuna RV64G + Sv39, `RESET_PC = 0x0000_0000_0001_0000`, internal CLINT + PLIC, `cpu_clk = 200 MHz` default [`CPU_DIVIDE = 6`])
-- **GPU**: `atg_top` (`rtl/mp1/gpu/gpu-ultrascale+`, Unified Memory `HOST_LIMIT = 0xC000_0000`, `gpu_clk = 300 MHz`, HDMI0 640×480@60, JTAG `BSCANE2`)
+- **GPU**: `atg_top` (`external/lumiere-gpu/rtl/gpu/gpu-v003-ultrascale+`, Unified Memory `HOST_LIMIT = 0xC000_0000`, `gpu_clk = 300 MHz` default [`GPU_DIVIDE = 4`], HDMI0 640×480@60, JTAG `BSCANE2`)
 - **Main Memory**: `moonphaser_mig` → `atg_xcku5p_ddr4` (2× MT40A256M16GE-075E, 32-bit, 2666 MT/s, **1 GiB UMA** at `0x8000_0000..0xBFFF_FFFF`, 256-bit AXI4 @ 333.33 MHz `ui_clk`, 30-bit address)
 - **Interconnect**: `mp_soc_xbar` (`periph_clk = 100 MHz`)
   - 36-bit internal AXI address space (`64 GiB`) with `DECERR` guards on NULL (`0x0000_0000`), unmapped gaps, and out-of-range DDR4 master accesses
@@ -27,7 +27,7 @@ Standalone RV64G + Lumiere GPU + 1 GiB DDR4 UMA SoC for the **HamGeek XCKU5P** b
 
 | Source | MMCM | VCO | Output | Freq | Consumer |
 |---|---|---|---|---|---|
-| `sys_clk` (50 MHz, `E18`) | `mmcm_soc` | 1200 MHz (`×24`) | `CLKOUT0 (/4)` | **300 MHz** | `gpu_clk` (`atg_top`) |
+| `sys_clk` (50 MHz, `E18`) | `mmcm_soc` | 1200 MHz (`×24`) | `CLKOUT0 (/GPU_DIVIDE, default /4)` | **300 MHz** (default) | `gpu_clk` (`atg_top`, `1200 / GPU_DIVIDE` MHz) |
 | `sys_clk` | `mmcm_soc` | 1200 MHz | `CLKOUT1 (/CPU_DIVIDE, default /6)` | **200 MHz** (default) | `cpu_clk` (`sukuna_top`, `1200 / CPU_DIVIDE` MHz) |
 | `sys_clk` | `mmcm_soc` | 1200 MHz | `CLKOUT2 (/PER_DIVIDE, default /12)` | **100 MHz** (default) | `periph_clk` (`mp_soc_xbar` + all peripherals, `1200 / PER_DIVIDE` MHz) |
 | `sys_clk` | `mmcm_px_eth` | 1500 MHz (`×30`) | `CLKOUT1 (/60)` | **25 MHz** | `pclk` (HDMI0 640×480@60) |
@@ -93,7 +93,7 @@ Standalone RV64G + Lumiere GPU + 1 GiB DDR4 UMA SoC for the **HamGeek XCKU5P** b
 - `0x14` `RESET_CTRL` (RW): `[0]` `gpu_rst_n`, `[1]` `sdio_rst_n`, `[2]` `eth_rst_n`, `[3]` `pcie_rst_n` (default `4'b1111`)
 - `0x18` `CLK_FREQ_CPU` (RO): `1_200_000_000 / CPU_DIVIDE` (default `200000000` for `CPU_DIVIDE = 6`)
 - `0x1C` `CLK_FREQ_PERIPH` (RO): `1_200_000_000 / PER_DIVIDE` (default `100000000` for `PER_DIVIDE = 12`)
-- `0x20` `CLK_FREQ_GPU` (RO): `300000000`
+- `0x20` `CLK_FREQ_GPU` (RO): `1_200_000_000 / GPU_DIVIDE` (default `300000000` for `GPU_DIVIDE = 4`)
 - `0x24` `MEM_SIZE_MB` (RO): `1024`
 - `0x28` `SCRATCH0` (RW), `0x2C` `SCRATCH1` (RW)
 - `0x30` `UPTIME_LO` (RO), `0x34` `UPTIME_HI` (RO)
@@ -177,7 +177,7 @@ Standalone RV64G + Lumiere GPU + 1 GiB DDR4 UMA SoC for the **HamGeek XCKU5P** b
 3. **UART2 Availability**: Board UART2 (`CP2105` secondary channel) is routed to Bank 67 `G19` (`UART2_FPGA2PC`) and `H17` (`UART2_PC2FPGA`), `LVCMOS18`, available for future expansion.
 4. **Software Reset (`RESET_CTRL`) & Timeout Contract**: `mp_soc_xbar` returns immediate `SLVERR` (`2'b10`) for MMIO accesses to non-PCIe peripherals held in reset (`gpu_sw_rst_n`, `sdio_sw_rst_n`, `eth_sw_rst_n`), returns all-1s (`0xFFFF_FFFF`) + `OKAY` (`2'b00`) on read and `OKAY` on write for PCIe RP CSR (`0x1005_0000`) and ECAM (`0x3000_0000`) on reset or timeout when `PCIE_ERR_SLVERR=0` (default; `SLVERR` when `1`), and likewise returns all-1s + `OKAY` on read and `OKAY` on write for the PCIe outbound memory windows (`0x4000_0000`, `0x4_0000_0000`) during reset (note that unlike `mp_mmio_demux`, the 128-bit PCIe outbound memory windows in `mp_cpu_axi128_split` have no crossbar watchdog timeout and rely on the RP's own completion timeout), while cleanly padding/draining any in-flight DDR4 burst if GPU, ETH, or PCIe Inbound DMA is reset mid-transfer. Any slave that times out in `mp_mmio_demux` latches a sticky fault and returns immediate error on all subsequent accesses until its reset is asserted; software must keep `RP_CPL_TIMEOUT <= 138,832` (`user_clk` cycles) so RP completion timeouts expire before the demux watchdog. As an explicit AXI exception, `mp_mmio_demux` drops downstream `AWVALID`/`WVALID`/`ARVALID` when a timeout or target reset aborts a stalled handshake (no circuit to hold `VALID` until `READY` is implemented, and the timed-out slave remains faulted until reset). As a best practice, drivers should still quiesce peripheral DMA (`ETH CTRL.SW_RESET`, `SDIO CTRL.SW_RESET`, PCIe Bus Master Enable, or GPU command queue drain) before toggling `RESET_CTRL`, and avoid issuing concurrent MMIO accesses to a block while toggling its reset bit.
 5. **Secondary Hart Wakeup Mailbox (`0x0002_7FE0..0x0002_7FFF`)**: The top 32 bytes of `mp_ocm` are flip-flop-backed and asynchronously cleared to `0` on warm/cold reset (`!rst_n`). On boot, Hart 0 clears `0x27FF0`/`0x27FF8`/`0x27FE8`, issues `fence w,w`, and writes the 32-bit seal `"MPWK"` (`0x4D50574B`) to `0x0002_7FE0`. Secondary harts wait for `"MPWK"` before polling `0x0002_7FF0` (`entry_pc != 0`, arg at `0x0002_7FF8`) with a backoff loop. OS/bootloader code releasing Hart 1 writes `arg` (`0x27FF8`), executes `fence w,w`, then writes `entry_pc` (`0x27FF0`) — note `0x0002_7FE0..0x0002_7FFF` is reserved for the mailbox and Hart 0's BootROM stack starts at `0x0002_7FE0` growing downward.
-6. **Sukuna CPU External Uncached MMIO (`rtl/mp1/mpu/`)**: `sukuna_biu_axi4.v` emits exact 1/2/4/8-byte single-beat AXI4 transactions for uncached MMIO (`< 0x8000_0000`), matching `mp_soc_xbar`'s 32-bit MMIO demux cleanly with zero side effects on adjacent registers.
+6. **Sukuna CPU External Uncached MMIO (`external/sukuna-risc/rtl/`)**: `sukuna_biu_axi4.v` emits exact 1/2/4/8-byte single-beat AXI4 transactions for uncached MMIO (`< 0x8000_0000`), matching `mp_soc_xbar`'s 32-bit MMIO demux cleanly with zero side effects on adjacent registers.
 7. **Cooling Fan PWM Polarity (`fan_pwm`, Pin `E15`, Active-Low)**: On the HamGeek XCKU5P board, the fan control stage is **active-low**: `fan_pwm == 0` drives the cooling fan at **full speed**, whereas `fan_pwm == 1` stops/minimizes the fan. `mp_sysregs` outputs positive logical duty (`255 = full speed`, `fan_en == 0 = full speed` fail-safe, minimum duty floor `FAN_MIN_DUTY = 64` so `fan_en == 1, duty == 0` can never stop the fan while register readback returns the written `fan_duty`). `moonphaser_xcku5p_top` instantiates `mp_fan_pwm_out` to invert `sys_fan_pwm` and clamp `fan_pwm = 1'b0` whenever `!periph_rst_n` (reset or unlocked MMCM). The XDC `PULLDOWN TRUE` on `E15` applies post-configuration; pre-configuration full-speed safety is provided by board hardware (`PUDC_B` 2 kΩ to +1.8V, `R249` 20 kΩ to GND on `FAN_PWM`).
 8. **JTAG Debug (`ENABLE_JTAG_DEBUG`, default `0`)**: When enabled (`ENABLE_JTAG_DEBUG=1`), `BSCANE2` Chain 3 (`USER3`, IR `0x22`) provides DDR4 read/write, clean CPU+CDC+XBAR reset-hold (`cpu_hold_rst`, default `1`), a zero-SD RV64 DDR4 boot trampoline (`boot_ddr`, default `1`), UART0 TX capture FIFO, and UART0 RX injection. Note that reading DDR4 after `halt` does **not** flush dirty CPU L1/L2 cache lines; bare-metal/OS test programs should execute `cbo.clean`/`cbo.flush` + `fence` before printing a completion marker on UART.
 9. **Optional Ethernet MAC (`ENABLE_ETH`, default `1`)**: Setting `ENABLE_ETH = 0` omits `mp_eth_gmii`, `eth_rx_clk`'s `IBUF`/`BUFG`, and `ODDRE1 u_eth_gtx_oddr` while keeping all top-level Bank 87 ports and `PACKAGE_PIN`/`IOSTANDARD` constraints intact. Output pins are driven to safe idle/reset states (`eth_rst_n = 0` holding PHY in reset, `eth_tx_en = 0`, `eth_tx_er = 0`, `eth_txd = 8'h00`, `eth_gtx_clk = 0`), ETH DMA master valids and PLIC IRQ 3 are tied `0`, and `u_xbar.eth_in_rst_i` is tied `1` so reads/writes to `0x1004_0000..0x1004_FFFF` complete immediately without hanging (`SLVERR` `2'b10`, read data `32'hDEAD_BEEF`). Ethernet timing constraints in `moonphaser_xcku5p_dyn.tcl` are automatically omitted when `ENABLE_ETH = 0`.
@@ -192,6 +192,8 @@ From an empty output directory (`VIVADO_OUT`), a single command runs DDR4 IP gen
 VIVADO_SYNTH_ONLY=1 VIVADO_OUT=build/vivado/mp1_synth \
     mk/vivado-build.sh soc-mp1-xcku5p moonphaser_xcku5p_top
 ```
+
+The GPU reads its configuration from a generated header, `external/lumiere-gpu/include/atg_config.vh`. `make gpu-config` (at the top of the repository) makes it for the board's configuration, and the `synth` and `all` targets of the board's Makefile do so first. `mk/vivado-build.sh` makes it only when it is missing, so a header made for another `GPU_CFG` stays as it is.
 
 Omit `VIVADO_SYNTH_ONLY=1` to run full place-and-route, post-route verification, and bitstream generation. Equivalent targets `make -C boards/soc-mp1-xcku5p synth` and `make -C boards/soc-mp1-xcku5p all` invoke the same command.
 
@@ -208,9 +210,10 @@ The RTL top (`moonphaser_xcku5p_top.v`) defaults to the full-SoC configuration w
 | `ENABLE_ETH` | `1` | `1` | `ENABLE_ETH=0\|1` |
 | `ENABLE_JTAG_DEBUG` | `0` | `1` | `ENABLE_JTAG_DEBUG=0\|1` |
 | `CPU_DIVIDE` | `6` (200 MHz) | `6` (200 MHz) | `CPU_DIVIDE=<int>` |
+| `GPU_DIVIDE` | `4` (300 MHz) | `4` (300 MHz) | `GPU_DIVIDE=<int>` |
 | `PER_DIVIDE` | `12` (100 MHz) | `12` (100 MHz) | `PER_DIVIDE=<int>` |
 | `MP1_NO_PCIERP_PORTS` | undefined | defined (`1` when `ENABLE_PCIERP=0`, `0` otherwise) | `MP1_NO_PCIERP_PORTS=0\|1` |
-| GPU configuration | `rtl/mp1/include/atg_config.vh` | n/a (`ENABLE_GPU=0`) | — |
+| `GPU_CFG` (GPU configuration) | n/a | `atg3-gfx-vk10-fpga-xcku5p` of the GPU's `config/`; `boards/soc-mp1-xcku5p/disp-only.mk` for a display-only GPU (`NSU=0`, `HAS_DISP=1`, `CP_USE_RV32_CORE=0`, no CP firmware images required) | `make gpu-config GPU_CFG=$PWD/boards/soc-mp1-xcku5p/disp-only.mk` |
 
 ### Output Directory Protection and Stop Conditions
 

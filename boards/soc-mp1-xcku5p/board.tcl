@@ -63,18 +63,36 @@ proc _mp1_get_route_margin_ps {} {
 	return $val
 }
 
+# The .v files below dir.  A subdirectory named lib is not entered: the CPU's
+# tree carries its own copy of the library, and the GPU's tree may carry the one
+# that is listed separately (_mp1_lib_rtl_dir).
 proc _mp1_rtl_files {dir} {
 	set files [glob -nocomplain -directory $dir *.v]
 	foreach sub [glob -nocomplain -type d -directory $dir *] {
+		if {[file tail $sub] eq "lib"} {
+			continue
+		}
 		set files [concat $files [_mp1_rtl_files $sub]]
 	}
 	return [lsort $files]
 }
 
+# Stops the build when one file is listed twice.
+proc _mp1_check_duplicate_files {files} {
+	array set seen {}
+	foreach f $files {
+		set key [file normalize $f]
+		if {[info exists seen($key)]} {
+			error "soc-mp1-xcku5p/board.tcl: file listed twice: $key"
+		}
+		set seen($key) 1
+	}
+}
+
 # Resolve build parameters.
 # Default build configuration targets Bitstream #1:
 #   ENABLE_GPU=0, ENABLE_PCIERP=0, ENABLE_ETH=1, ENABLE_JTAG_DEBUG=1,
-#   CPU_DIVIDE=6 (200 MHz), PER_DIVIDE=12 (100 MHz), MP1_NO_PCIERP_PORTS=1.
+#   CPU_DIVIDE=6 (200 MHz), GPU_DIVIDE=4 (300 MHz), PER_DIVIDE=12 (100 MHz), MP1_NO_PCIERP_PORTS=1.
 # All parameters can be overridden via environment variables of the same name.
 proc board_get_params {} {
 	set enable_gpu        [_mp1_require_int ENABLE_GPU        [_mp1_env_or ENABLE_GPU 0]]
@@ -82,6 +100,7 @@ proc board_get_params {} {
 	set enable_eth        [_mp1_require_int ENABLE_ETH        [_mp1_env_or ENABLE_ETH 1]]
 	set enable_jtag_debug [_mp1_require_int ENABLE_JTAG_DEBUG [_mp1_env_or ENABLE_JTAG_DEBUG 1]]
 	set cpu_divide        [_mp1_require_int CPU_DIVIDE        [_mp1_env_or CPU_DIVIDE 6]]
+	set gpu_divide        [_mp1_require_int GPU_DIVIDE        [_mp1_env_or GPU_DIVIDE 4]]
 	set per_divide        [_mp1_require_int PER_DIVIDE        [_mp1_env_or PER_DIVIDE 12]]
 	set default_no_pcie_ports [expr {$enable_pcierp == 0 ? 1 : 0}]
 	set no_pcierp_ports   [_mp1_require_int MP1_NO_PCIERP_PORTS [_mp1_env_or MP1_NO_PCIERP_PORTS $default_no_pcie_ports]]
@@ -93,21 +112,40 @@ proc board_get_params {} {
 		ENABLE_ETH             $enable_eth \
 		ENABLE_JTAG_DEBUG      $enable_jtag_debug \
 		CPU_DIVIDE             $cpu_divide \
+		GPU_DIVIDE             $gpu_divide \
 		PER_DIVIDE             $per_divide \
 		MP1_NO_PCIERP_PORTS    $no_pcierp_ports \
 		VIVADO_RESET_REPLICATE $reset_replicate \
 		VIVADO_ROUTE_MARGIN_PS $route_margin_ps]
 }
 
+# Where the CPU and the GPU are, from the repository root.  external/ holds
+# them as git subtrees; do not edit the files there.
+proc _mp1_cpu_rtl_dir {} {
+	return [file join external sukuna-risc rtl]
+}
+
+proc _mp1_gpu_dir {} {
+	return [file join external lumiere-gpu]
+}
+
 proc _mp1_gpu_rtl_dir {} {
-	return [file join rtl mp1 gpu gpu-ultrascale+]
+	return [file join [_mp1_gpu_dir] rtl gpu gpu-v003-ultrascale+]
+}
+
+proc _mp1_lib_rtl_dir {} {
+	return [file join [_mp1_gpu_dir] rtl lib lib-v003-ultrascale+]
+}
+
+proc _mp1_gpu_fw_images_dir {} {
+	return [file join [_mp1_gpu_dir] fw gpu-v003 images]
 }
 
 proc board_rtl_files {root topdir top} {
 	set params [board_get_params]
 	set gpu_dir    [file join $root [_mp1_gpu_rtl_dir]]
-	set mpu_dir    [file join $root rtl mp1 mpu mpu-ultrascale+]
-	set lib_dir    [file join $root rtl mp1 lib lib-ultrascale+]
+	set mpu_dir    [file join $root [_mp1_cpu_rtl_dir] mpu-ultrascale+]
+	set lib_dir    [file join $root [_mp1_lib_rtl_dir]]
 	set periph_dir [file join $root rtl mp1]
 
 	set board_srcs [list \
@@ -137,10 +175,10 @@ proc board_rtl_files {root topdir top} {
 	set all_rtl [concat \
 		$board_srcs \
 		$periph_srcs \
-		[list [file join $root rtl mp1 mpu sukuna_top.v]] \
+		[list [file join $root [_mp1_cpu_rtl_dir] sukuna_top.v]] \
 		[_mp1_rtl_files $mpu_dir] \
 		[_mp1_rtl_files $lib_dir] \
-		[list [file join $root boards bsp generic am_jtag_regs.v]]]
+		[list [file join $root [_mp1_gpu_dir] boards bsp generic am_jtag_regs.v]]]
 
 	if {[dict get $params ENABLE_GPU] != 0} {
 		set all_rtl [concat $all_rtl [_mp1_rtl_files $gpu_dir]]
@@ -157,6 +195,7 @@ proc board_rtl_files {root topdir top} {
 			[file join $periph_dir pcierp mp_pcie_rp_xcku5p.v]]
 		set all_rtl [concat $all_rtl $pcierp_srcs]
 	}
+	_mp1_check_duplicate_files $all_rtl
 	return $all_rtl
 }
 
@@ -183,9 +222,9 @@ proc board_xdc_files {root topdir top} {
 
 proc board_include_dirs {root topdir} {
 	return [list \
-		[file join $root rtl mp1 include] \
+		[file join $root [_mp1_gpu_dir] include] \
 		[file join $root [_mp1_gpu_rtl_dir] rop] \
-		[file join $root rtl mp1 mpu mpu-ultrascale+ include]]
+		[file join $root [_mp1_cpu_rtl_dir] mpu-ultrascale+ include]]
 }
 
 proc board_synth_extra_args {root topdir top part} {
@@ -194,7 +233,7 @@ proc board_synth_extra_args {root topdir top part} {
 	if {[dict get $params MP1_NO_PCIERP_PORTS] != 0} {
 		lappend args -verilog_define MP1_NO_PCIERP_PORTS
 	}
-	foreach k {ENABLE_GPU ENABLE_PCIERP ENABLE_ETH ENABLE_JTAG_DEBUG CPU_DIVIDE PER_DIVIDE} {
+	foreach k {ENABLE_GPU ENABLE_PCIERP ENABLE_ETH ENABLE_JTAG_DEBUG CPU_DIVIDE GPU_DIVIDE PER_DIVIDE} {
 		lappend args -generic "${k}=[dict get $params $k]"
 	}
 	return $args
@@ -210,7 +249,7 @@ proc _mp1_read_gpu_config {root} {
 		HAS_BLT          0 \
 		HAS_DISP         1 \
 		CP_USE_RV32_CORE 1]
-	set vh [file join $root rtl mp1 include atg_config.vh]
+	set vh [file join $root [_mp1_gpu_dir] include atg_config.vh]
 	if {![file exists $vh]} {
 		return $cfg
 	}
@@ -248,7 +287,7 @@ proc board_prepare_init_files {root topdir out} {
 		}
 		set gcfg [_mp1_read_gpu_config $root]
 		if {[dict get $gcfg CP_USE_RV32_CORE] != 0} {
-			vivado_copy_cp_images $root $out
+			vivado_copy_cp_images $root [_mp1_gpu_fw_images_dir] $out
 		} else {
 			puts "vivado-build: skipping CP firmware images (CFG_CP_USE_RV32_CORE=0)"
 		}
@@ -263,12 +302,13 @@ proc board_print_log_header {root topdir top part rtl_count} {
 	set ip_sha      [_mp1_env_or VIVADO_META_IP_SHA256 "none"]
 
 	puts "vivado-build: header board=soc-mp1-xcku5p top=$top part=$part"
-	puts [format "vivado-build: header params ENABLE_GPU=%d ENABLE_PCIERP=%d ENABLE_ETH=%d ENABLE_JTAG_DEBUG=%d CPU_DIVIDE=%d PER_DIVIDE=%d MP1_NO_PCIERP_PORTS=%d VIVADO_RESET_REPLICATE=%d VIVADO_ROUTE_MARGIN_PS=%d" \
+	puts [format "vivado-build: header params ENABLE_GPU=%d ENABLE_PCIERP=%d ENABLE_ETH=%d ENABLE_JTAG_DEBUG=%d CPU_DIVIDE=%d GPU_DIVIDE=%d PER_DIVIDE=%d MP1_NO_PCIERP_PORTS=%d VIVADO_RESET_REPLICATE=%d VIVADO_ROUTE_MARGIN_PS=%d" \
 		[dict get $params ENABLE_GPU] \
 		[dict get $params ENABLE_PCIERP] \
 		[dict get $params ENABLE_ETH] \
 		[dict get $params ENABLE_JTAG_DEBUG] \
 		[dict get $params CPU_DIVIDE] \
+		[dict get $params GPU_DIVIDE] \
 		[dict get $params PER_DIVIDE] \
 		[dict get $params MP1_NO_PCIERP_PORTS] \
 		[dict get $params VIVADO_RESET_REPLICATE] \
@@ -1595,6 +1635,7 @@ if {![info exists ::vivado_build_board_sourcing]} {
 			puts "BOARD_INIT_MAKE_TARGET='bootrom.hex'"
 			puts "BOARD_INIT_SRC='fw/mp1-bootrom/bootrom.hex'"
 			puts "BOARD_INIT_DEST='bootrom.hex'"
+			puts "BOARD_GEN_CONFIG_VH=1"
 		}
 		gen_ip {
 			if {[llength $argv] < 2} {

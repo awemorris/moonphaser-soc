@@ -162,7 +162,7 @@
 			 * ones.
 			 *
 			 * Values referenced:
-			 * rtl/mp1/mpu/mpu-ultrascale+/interrupt/sukuna_plic.v (the
+			 * external/sukuna-risc/rtl/mpu-ultrascale+/interrupt/sukuna_plic.v (the
 			 * enable registers and the context numbers)
 			 */
 			riscv,ndev = <31>;
