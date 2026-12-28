@@ -15,9 +15,9 @@ changes for `mp1` to them.
 ## Getting the sources
 
 The three submodules are optional: a clone of the repository, with or without
-`--recurse-submodules`, does not get them.  `make` gets the ones it needs
-(about 300 MB to download; about 4.5 GB of disk with a build), and
-`external/zedBSD` too if it is missing.
+`--recurse-submodules`, does not get them.  `make` gets the ones it needs, and
+`external/zedBSD` too if it is missing.  Linux is the large one: about 600 MB
+to download and 4 GB of disk, with the patched tree, before a build.
 
 ```sh
 make -C external/linux fetch       # the sources only

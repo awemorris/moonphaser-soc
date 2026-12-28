@@ -49,7 +49,7 @@ fetch() {
 		fi
 	done
 	if [ -n "$missing" ]; then
-		echo "sources: fetching$missing (about 300 MB to download, about 4.5 GB of disk with a build)"
+		echo "sources: fetching$missing (Linux is about 600 MB to download and 4 GB of disk before a build)"
 		for path in $missing; do
 			git -C "$root" submodule update --init --checkout --depth 1 "$path" ||
 				die "cannot fetch $path"
@@ -207,7 +207,7 @@ refresh() {
 	done
 	series=$(series_hash)
 	write_stamp "$from" "$series" "$head"
-	echo "sources: $count patches in $patches; the ones before are in $work/old"
+	echo "sources: patches written to $patches: $count; the ones before are in $work/old"
 }
 
 case "${1:-}" in
