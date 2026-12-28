@@ -32,6 +32,7 @@
 #     make -C external/linux check-source-bundle
 #                                             the same, then compares the files
 #                                             of the archive with the trees
+#     make -C external/linux qemu-check       boots the kernel in QEMU
 #
 # Everything made goes into OUT=DIR, build/linux of the repository by default.
 # CROSS= is the prefix of the gcc cross tools, riscv64-linux-gnu- by default.
@@ -90,6 +91,8 @@ RT_SOURCES := $(addprefix $(ZEDBSD)/src/libc/,softfloat.c softfloat128.c \
 	rt/rt-complex-tf.c rt/rt-powi-tf.c)
 CC_MP1 := $(OUTDIR)/bin/mp1-linux-cc
 SAMPLE := $(OUTDIR)/sample/sample
+UNALIGNED := $(OUTDIR)/sample/unaligned
+COMPRESSED := $(OUTDIR)/sample/compressed
 
 # busybox, and the headers of the kernel it is compiled with.
 BB_SRC := $(LINUX_DIR)/busybox
@@ -172,7 +175,7 @@ logged = { $(2) 2>&1; echo $$? > $(1).status; } | tee -a $(1); exit $$(cat $(1).
 keep = cmp -s $(1).new $(1) || cp $(1).new $(1)
 
 .PHONY: all fetch linux-tree kernel modules musl runtime busybox rootfs fw dtb card refresh-patches \
-	check source-bundle check-source-bundle FORCE
+	check qemu-check source-bundle check-source-bundle FORCE
 
 all: fw kernel runtime busybox rootfs card
 
@@ -370,14 +373,28 @@ $(SAMPLE): $(LINUX_DIR)/tests/sample.c $(CC_MP1)
 	@$(call logged,$(@D)/build.log,$(CC_MP1) -O2 -Wall -Wextra -pthread $< -o $@)
 
 # The last line fails on a warning of the builds above, and on a missing log.
+$(UNALIGNED): $(LINUX_DIR)/tests/qemu/unaligned.c $(CC_MP1)
+	@mkdir -p $(@D)
+	$(CC_MP1) -O2 -Wall -Wextra -Werror $< -o $@
+
+$(COMPRESSED): $(LINUX_DIR)/tests/qemu/compressed.S
+	@mkdir -p $(@D)
+	$(CROSS)gcc -nostdlib -static $< -o $@
+
+# Not a part of check: it needs QEMU.
+qemu-check: fw kernel rootfs $(UNALIGNED) $(COMPRESSED)
+	$(PYTHON) $(LINUX_DIR)/tests/qemu-check.py --sbi $(FW_OUT)/sbi.bin --image $(IMAGE) --ramdisk $(ROOTFS) \
+		--cpio-tool $(GEN_INIT_CPIO) --work $(OUTDIR)/qemu --release "$$(cat $(KOBJ)/include/config/kernel.release)" \
+		--compressed $(COMPRESSED) --unaligned $(UNALIGNED)
+
 # The build of busybox warns in its own sources, so its log is not looked at.
-check: kernel runtime $(SAMPLE) busybox rootfs card
+check: kernel runtime $(SAMPLE) $(UNALIGNED) busybox rootfs card
 	$(LINUX_DIR)/tests/test-sources.sh $(OUTDIR)/tests
 	PYTHON=$(PYTHON) $(LINUX_DIR)/tests/test-checks.sh $(OUTDIR)/tests $(CROSS) $(KERNEL_CONFIG) $(KOBJ)/.config
 	$(LINUX_DIR)/check-config.sh $(KERNEL_CONFIG) $(KOBJ)/.config
 	$(PYTHON) $(NO_COMPRESSED) $(addprefix --data ,$(VMLINUX_DATA)) $(KOBJ)/vmlinux
 	$(CHECK_OBJECTS) --tree $(KOBJ) $(addprefix --section ,$(VMLINUX_DATA))
-	$(PYTHON) $(NO_COMPRESSED) $(KOBJ)/arch/riscv/kernel/vdso/vdso.so $(SAMPLE) $(BUSYBOX)
+	$(PYTHON) $(NO_COMPRESSED) $(KOBJ)/arch/riscv/kernel/vdso/vdso.so $(SAMPLE) $(UNALIGNED) $(BUSYBOX)
 	find $(KOBJ) -name '*.ko' -print0 | xargs -0 -r $(PYTHON) $(NO_COMPRESSED)
 	$(CHECK_OBJECTS) $(MUSL)/lib/libc.a $(MUSL)/lib/crt1.o $(MUSL)/lib/crti.o $(MUSL)/lib/crtn.o $(RT_LIB)
 	$(LINUX_DIR)/check-config.sh $(BB_FRAGMENT) $(BB_OBJ)/.config

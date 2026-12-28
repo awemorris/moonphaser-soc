@@ -6,7 +6,8 @@
 # The specs of gcc for mp1-linux-cc: the headers and the libraries of musl, the
 # compiler runtime in place of libgcc, and static links only.  The host's
 # libgcc, crtbegin.o and crtend.o have compressed instructions and are not
-# used.  The form is that of the specs of the musl-gcc wrapper of musl.
+# used.  The runtime and musl need each other, so the linker goes through both
+# until nothing is missing.  The form is that of the specs of the musl-gcc wrapper of musl.
 
 %rename cpp_options old_cpp_options
 
@@ -20,7 +21,7 @@
 -L@MUSL@/lib
 
 *libgcc:
-@RTLIB@
+--start-group @RTLIB@ -lc --end-group
 
 *startfile:
 @MUSL@/lib/crt1.o @MUSL@/lib/crti.o
