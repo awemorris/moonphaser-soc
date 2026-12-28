@@ -1,0 +1,17 @@
+# Moonphaser SoC
+# Copyright (C) 2026 Awe Morris
+#
+# SPDX-License-Identifier: Zlib
+
+# What busybox init does with the root file system on the SD card.
+
+# Mounts the file systems of the kernel.
+::sysinit:/etc/init.d/rcS
+
+# A shell on the console, a new one when that one ends.
+::respawn:/bin/cttyhack /bin/sh
+
+::ctrlaltdel:/sbin/reboot
+
+# Leaves the card clean: the root file system is remounted read-only.
+::shutdown:/bin/umount -a -r

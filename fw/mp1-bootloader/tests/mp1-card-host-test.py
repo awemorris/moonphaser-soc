@@ -926,6 +926,125 @@ def test_tools(work, place, image, reference):
         check_same_load(files, place, card, reference, "place-%s" % name)
 
 
+def make_image(path, image_size, file_size=4096):
+    """Writes the header of a RISC-V Linux Image, which gives image_size as the
+    size of the loaded kernel, in a file of file_size bytes, sparse after it."""
+    header = struct.pack("<IIQQQIIQQ4sI", 0x0400006f, 0, 0x200000, image_size, 0, 2, 0, 0,
+                         0x0000005643534952, b"RSC\x05", 0)
+    check(len(header) == 64, "linux image: a header of 64 bytes")
+    with path.open("wb") as stream:
+        stream.write(header)
+        stream.truncate(file_size)
+    return path
+
+
+def test_linux(work, program, inputs):
+    """A card with a Linux Image, under a name of its own."""
+    files = work / "linux-image"
+    files.mkdir()
+    # 0x80200000 to 0x88000000 is 0x7e00000 bytes.
+    room = 0x7E00000
+    image = make_image(files / "Image", 0x1000000, 1500000)
+    config = write(files / "linux.cfg", b"kernel=Image\nconsole=ttyS0,115200\n")
+
+    def arguments(kernel=image, config=config, name="Image"):
+        values = card_arguments(inputs, None, False, config=config, kernel=kernel)
+        return values + ([] if name is None else ["--kernel-name", name])
+
+    card = files / "card.img"
+    expect_status(tool("disk", *arguments(), card), 0, "disk with a Linux Image")
+    result = tool("check", *arguments(), card)
+    expect_status(result, 0, "check with a Linux Image")
+    check("ok Image" in result.stdout.decode(), "linux image: %s" % result.stdout.decode())
+    check(extract(card, "Image", files / "Image.read") == image.read_bytes(), "linux image: the file on the card")
+    check(extract(card, "zedbsd.cfg", files / "cfg.read") == config.read_bytes(), "linux image: zedbsd.cfg")
+
+    # Without --config the configuration names the kernel.
+    plain = files / "plain.img"
+    plain_arguments = ["--" + option for option in ("stage1", "stage2", "sbi", "dtb")]
+    plain_arguments = [value for option in plain_arguments for value in (option, inputs[option[2:]])]
+    plain_arguments += ["--kernel", image, "--kernel-name", "Image", "--boot-mib", 129]
+    expect_status(tool("disk", *plain_arguments, plain), 0, "disk of a Linux Image without --config")
+    check(extract(plain, "zedbsd.cfg", files / "default.read") == b"kernel=Image\n", "linux image: the default line")
+
+    # A name is taken without regard to case, as the loader does.
+    lower = write(files / "lower.cfg", b"kernel=/image\n")
+    expect_status(tool("disk", *arguments(config=lower), files / "lower.img"), 0, "disk with kernel=/image")
+
+    # The loader finds the file by the name: an ELF kernel under it.
+    elf = write(files / "elf.cfg", b"kernel=Image\n")
+    named = files / "named.img"
+    expect_status(tool("disk", *arguments(inputs["kernel"], elf), named), 0, "disk of an ELF kernel as Image")
+    test_place(files, program, inputs, named, None, b"boot0=UUID=4D50-3146", "place-named")
+
+    def refused(what, message, given):
+        output = write(files / "refused.img", b"untouched")
+        result = tool("disk", *given, output)
+        expect_status(result, 1, "disk with %s" % what)
+        check(message in result.stderr.decode(), "linux image, %s: %s" % (what, result.stderr.decode()))
+        check(len(result.stderr.decode().splitlines()) == 1, "linux image: one line with %s" % what)
+        check(output.read_bytes() == b"untouched", "linux image: OUT is unchanged with %s" % what)
+        check(not (files / "refused.img.partial").exists(), "linux image: no partial file with %s" % what)
+
+    # The names must agree.
+    other = write(files / "other.cfg", b"kernel=vmunix\n")
+    refused("kernel=vmunix for Image", "kernel= must be Image", arguments(config=other))
+    refused("kernel=Image for vmunix", "kernel= must be vmunix", arguments(name=None))
+
+    # The header's size and what the file takes.
+    refused("an image_size of 0", "does not say how large",
+            arguments(make_image(files / "zero", 0)))
+    refused("an image_size one byte too large", "would end at 0x88000001",
+            arguments(make_image(files / "large", room + 1)))
+    refused("a file one byte too large", "would end at 0x88000001",
+            arguments(make_image(files / "long", 0x1000, room + 1)))
+    # The limit itself is allowed, by the header and by the file.
+    for name, size, length in (("exact", room, 4096), ("exact-file", 0x1000, room)):
+        kernel = make_image(files / name, size, length)
+        expect_status(tool("disk", *arguments(kernel), "--boot-mib", 256, files / (name + ".img")), 0,
+                      "disk with an Image at the limit, %s" % name)
+
+    refused("an image_size of all ones", "would end at",
+            arguments(make_image(files / "huge", 0xffffffffffffffff)))
+
+    # The header's text_offset, at byte 8, and its flags, at byte 24, whose bit
+    # 0 says big endian.
+    for name, at, value, message in (
+            ("offset-0", 8, 0, "the text_offset of the Linux Image is 0x0, not 0x200000"),
+            ("offset-4m", 8, 0x400000, "the text_offset of the Linux Image is 0x400000, not 0x200000"),
+            ("big-endian", 24, 1, "the Linux Image is big endian")):
+        data = bytearray(image.read_bytes()[:4096])
+        struct.pack_into("<Q", data, at, value)
+        refused("an Image with %s" % name, message, arguments(write(files / name, bytes(data))))
+    data = bytearray(image.read_bytes()[:4096])
+    struct.pack_into("<Q", data, 24, 0xe)
+    expect_status(tool("disk", *arguments(write(files / "flags", bytes(data))), files / "flags.img"), 0,
+                  "disk with an Image of other flags")
+
+    # Without the second magic, or with less than the header, the file is not an Image.
+    refused("a wrong magic2", "not a little-endian ELF64 file",
+            arguments(write(files / "nomagic", image.read_bytes()[:56] + b"RSC\x06" + bytes(100))))
+    refused("a header of 63 bytes", "not a little-endian ELF64 file",
+            arguments(write(files / "short", image.read_bytes()[:63])))
+
+    # Linux keeps 1023 bytes: boot0=UUID=4D50-3146 (20), a space and 511, a
+    # space and the second line of 490 make 1023.  The loader's own limit stays
+    # for another kernel.
+    long_line = b"a=" + b"b" * 509 + b"\n"
+    at_limit = write(files / "at.cfg", b"kernel=Image\n" + long_line + b"a=" + b"b" * 488 + b"\n")
+    over = write(files / "over.cfg", b"kernel=Image\n" + long_line + b"a=" + b"b" * 489 + b"\n")
+    expect_status(tool("disk", *arguments(config=at_limit), files / "at.img"), 0, "disk of 1023 bytes")
+    refused("a command line of 1024 bytes", "the command line is 1024 bytes, at most 1023", arguments(config=over))
+    expect_status(tool("disk", *arguments(inputs["kernel"], over), files / "elf-over.img"), 0,
+                  "disk of an ELF kernel with 1024 bytes")
+
+    # Names the boot partition does not take.
+    for name, message in (("sbi.bin", "another file"), ("ZEDBSD.CFG", "another file"),
+                          ("toolongname", "not a short name"), ("a b", "not a short name"),
+                          ("Image.tar.gz", "not a short name"), ("a/b", "not a short name")):
+        refused("the kernel name %s" % name, message, arguments(name=name))
+
+
 def main():
     if len(sys.argv) != 2:
         print("usage: %s WORKDIR" % sys.argv[0], file=sys.stderr)
@@ -967,6 +1086,7 @@ def main():
     test_partitions(work, program, images[(True, True)], work / "place-ramdisk")
     test_options(work, program, inputs)
     test_tools(work, program, images[(True, True)], work / "place-ramdisk")
+    test_linux(work, program, inputs)
 
     print("%d checks in %s" % (CHECKS[0], work))
     if FAILURES:

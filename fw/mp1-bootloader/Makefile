@@ -79,7 +79,7 @@ HELLO_OBJS := \
 # A card without a kernel is refused before anything is built.
 ifneq ($(filter card,$(MAKECMDGOALS)),)
 ifeq ($(KERNEL),)
-$(error card needs KERNEL=FILE, the kernel's ELF file)
+$(error card needs KERNEL=FILE, the kernel's ELF file or Linux Image)
 endif
 endif
 

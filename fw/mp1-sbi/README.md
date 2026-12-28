@@ -55,8 +55,8 @@ wins a lottery and boots, the others wait.  A hart whose cpu node has
 firmware writes 0 to the second word there, then its entry to the first, and
 raises the hart's software interrupt.  The address must be on an 8-byte
 boundary and outside the firmware's two megabytes, or the hart is not called.
-Harts 8 and above sleep.  A hart that does not arrive within 100 ms is left
-out.
+Harts 8 and above sleep.  A hart that does not arrive within a second is
+left out, and the firmware says so.
 
 A hart asks another by setting bits in the other's record and raising its
 software interrupt; while a hart waits in the firmware it serves the requests

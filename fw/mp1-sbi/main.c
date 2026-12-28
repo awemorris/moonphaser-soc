@@ -19,7 +19,7 @@
 #include "sbi.h"
 
 /* How long the boot hart waits for the other harts to arrive. */
-#define MAIN_ARRIVAL_US			100000U
+#define MAIN_ARRIVAL_US			1000000U
 
 /*
  * The bounds the linker script gives: .bss, which the boot hart clears, and
@@ -438,6 +438,7 @@ collect_harts(
 	uint32_t expected;
 	uint32_t called;
 	int usable;
+	int closed;
 	int over;
 
 	/* Calls each mailbox hart: its argument, then the entry, then an interrupt to wake it. */
@@ -499,7 +500,14 @@ collect_harts(
 	/* A hart that has not come is closed out; one arriving now loses the race. */
 	for (hart = 0; hart < SBI_HART_MAX; hart++) {
 		expected = SBI_HART_ABSENT;
-		__atomic_compare_exchange_n(&sbi_hart_record(hart)->state, &expected, SBI_HART_CLOSED, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+		closed = __atomic_compare_exchange_n(&sbi_hart_record(hart)->state, &expected, SBI_HART_CLOSED, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+		if (!closed)
+			continue;
+
+		/* Says so, as the kernel only sees a hart that cannot be started. */
+		sbi_uart_puts("SBI: hart ");
+		sbi_uart_puthex(hart);
+		sbi_uart_puts(" did not arrive and is left out\n");
 	}
 
 	/*

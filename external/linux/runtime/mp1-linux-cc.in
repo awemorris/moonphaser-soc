@@ -1,0 +1,10 @@
+#!/bin/sh
+
+# Moonphaser SoC
+# Copyright (C) 2026 Awe Morris
+#
+# SPDX-License-Identifier: Zlib
+
+# Compiles C programs for Linux on mp1: RV64G with no compressed instructions,
+# linked statically with musl and the compiler runtime made beside it.
+exec @CROSS@gcc @FLAGS@ -fno-pie -no-pie -specs="@SPECS@" "$@"

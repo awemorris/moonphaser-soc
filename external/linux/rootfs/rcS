@@ -1,0 +1,17 @@
+#!/bin/sh
+
+# Moonphaser SoC
+# Copyright (C) 2026 Awe Morris
+#
+# SPDX-License-Identifier: Zlib
+
+# The start of the system on the root file system of the SD card.  The kernel
+# mounts that read-only, with devtmpfs on /dev; here it becomes writable, the
+# other file systems of the kernel are mounted, and what the machine is is said.
+mount -t proc proc /proc
+mount -o remount,rw /
+mount -t sysfs sysfs /sys
+
+echo "kernel: $(uname -r)"
+echo "harts: $(nproc)"
+echo "memory: $(awk '/^MemTotal:/ { print $2, $3 }' /proc/meminfo)"

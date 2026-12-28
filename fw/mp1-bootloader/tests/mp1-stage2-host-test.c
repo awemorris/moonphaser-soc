@@ -56,6 +56,13 @@
 #define RAMDISK_LIMIT		922746880ULL
 #define KERNEL_VIRTUAL		0xffffffff80000000ULL
 
+/* The memory a Linux Image may take: from 0x80200000 up to the ramdisk. */
+#define IMAGE_WINDOW		(0x88000000ULL - 0x80200000ULL)
+#define IMAGE_LIMIT		132120576ULL
+
+/* The size of the Linux Images the tests make, above their 64 byte header. */
+#define IMAGE_BYTES		100003U
+
 /* The sizes of the files the script writes. */
 #define SBI_BYTES		30001U
 #define RAMDISK_BYTES		100003U
@@ -138,6 +145,8 @@ static void make_exfat(struct disk *disk, uint64_t first);
 static void remove_configuration(struct disk *disk, uint64_t first);
 static void directory_configuration(struct disk *disk, uint64_t first);
 static uint32_t get32(const uint8_t *bytes);
+static void put64(uint8_t *bytes, uint64_t value);
+static uint8_t *image_make(size_t bytes, uint64_t image_size);
 static void put16(uint8_t *bytes, uint32_t value);
 static void put32(uint8_t *bytes, uint32_t value);
 static uint32_t fat_get(const struct volume *volume, uint32_t cluster);
@@ -153,7 +162,6 @@ static void file_resize(const struct volume *volume, const char *path, size_t by
 
 #ifndef MP1_CONSOLE_TEST
 
-static void put64(uint8_t *bytes, uint64_t value);
 static void run_load(struct run *run, struct disk *disk, unsigned long fail_at);
 static void run_end(struct run *run);
 static void expect_failure(const struct run *run, uint32_t led, const char *what, const char *how, const char *label);
@@ -175,6 +183,9 @@ static void test_limits(void);
 static void test_missing(void);
 static void test_results(void);
 static void test_elf(void);
+static void test_linux_image(void);
+static void image_load(struct run *run, struct disk *disk, const uint8_t *image, size_t bytes);
+static void expect_image(const struct run *run, const uint8_t *image, size_t bytes, uint64_t taken, const char *label);
 static void test_tree(void);
 static void test_tree_ends(void);
 static void test_gpt_copies(void);
@@ -223,6 +234,7 @@ main(
 	test_missing();
 	test_results();
 	test_elf();
+	test_linux_image();
 	test_tree();
 	test_tree_ends();
 	test_gpt_copies();
@@ -782,8 +794,6 @@ file_resize(
 	free(data);
 }
 
-#ifndef MP1_CONSOLE_TEST
-
 /* Writes a little-endian double word. */
 static void
 put64(
@@ -794,6 +804,39 @@ put64(
 	put32(bytes + 4, (uint32_t)(value >> 32));
 }
 
+/*
+ * Makes a Linux Image of a file of bytes bytes: the 64 byte header the RISC-V
+ * kernel documents, with code0 a jump over it, a text_offset of 0x200000, the
+ * image_size given, little endian flags, header version 0.2 and both magics,
+ * and a pattern without zeros behind it.
+ */
+static uint8_t *
+image_make(
+	size_t bytes,
+	uint64_t image_size)
+{
+	uint8_t *data;
+	size_t index;
+
+	data = malloc(bytes < 64U ? 64U : bytes);
+	if (data == NULL) {
+		perror("malloc");
+		exit(2);
+	}
+	for (index = 0; index < bytes; index++)
+		data[index] = (uint8_t)(1U + (index * 7U + (index >> 9)) % 251U);
+	memset(data, 0, 64);
+	put32(data, 0x0400006fU);
+	put64(data + 8, 0x200000ULL);
+	put64(data + 16, image_size);
+	put32(data + 32, 2);
+	put64(data + 48, 0x5643534952ULL);
+	memcpy(data + 56, "RSC\x05", 4);
+	return data;
+}
+
+#ifndef MP1_CONSOLE_TEST
+
 /* Blocks of the card that cannot be read, none when they are all ones. */
 static uint64_t unreadable[2] = {UINT64_MAX, UINT64_MAX};
 
@@ -803,6 +846,9 @@ static int once_read;
 
 /* The Ethernet address a load is given for the tree, none when it is null. */
 static const uint8_t *load_address;
+
+/* The memory the kernel may take: an ELF kernel's window, or an Image's. */
+static uint64_t kernel_window = KERNEL_WINDOW;
 
 /* Takes blocks from the image, fails a chosen read, and notes what was read. */
 static int
@@ -858,10 +904,10 @@ test_memory(
 	uint64_t physical,
 	uint64_t bytes)
 {
-	static const uint64_t allowed[4][2] = {
+	uint64_t allowed[4][2] = {
 		{SBI_AT, SBI_LIMIT},
 		{TREE_AT, TREE_LIMIT},
-		{KERNEL_AT, KERNEL_WINDOW},
+		{KERNEL_AT, 0},
 		{RAMDISK_AT, RAMDISK_LIMIT},
 	};
 	struct run *run;
@@ -874,6 +920,7 @@ test_memory(
 	int inside;
 
 	run = context;
+	allowed[2][1] = kernel_window;
 
 	/* Refuses a range that leaves the ranges of the specification. */
 	inside = 0;
@@ -1577,6 +1624,248 @@ test_results(void)
 		run_end(&run);
 		disk_close(&disk);
 	}
+}
+
+/* Puts a Linux Image in the kernel's place on disk.img and loads the card. */
+static void
+image_load(
+	struct run *run,
+	struct disk *disk,
+	const uint8_t *image,
+	size_t bytes)
+{
+	struct volume volume;
+
+	disk_open(disk, "disk.img");
+	volume_open(&volume, disk);
+	file_replace(&volume, "boot/zed/vmunix", image, bytes);
+	run_load(run, disk, 0);
+}
+
+/*
+ * Checks that an Image of a file of bytes bytes took taken bytes of memory at
+ * 0x80200000: the file, then zeros.
+ */
+static void
+expect_image(
+	const struct run *run,
+	const uint8_t *image,
+	size_t bytes,
+	uint64_t taken,
+	const char *label)
+{
+	const uint8_t *placed;
+	uint64_t index;
+	int zero;
+
+	expect(run->status == MP1_BOOT_OK, label, "the load failed");
+	expect_placed(run, KERNEL_AT, image, bytes, label);
+	placed = run_at(run, KERNEL_AT, taken);
+	zero = placed != NULL;
+	for (index = bytes; zero && index < taken; index++) {
+		if (placed[index] != 0)
+			zero = 0;
+	}
+	expect(zero, label, "the memory behind the file is not zero");
+	expect(run_at(run, KERNEL_AT, taken + 1U) == NULL, label, "more memory was taken than the Image needs");
+}
+
+/* A Linux Image: what is loaded, and where, and what is refused. */
+static void
+test_linux_image(void)
+{
+	/* The image_size of the header for a file of 100003 bytes, and the memory taken. */
+	static const struct {
+		uint64_t image_size;
+		uint64_t taken;
+		const char *label;
+	} good[] = {
+		{200000, 200000, "an Image with bss"},
+		{IMAGE_BYTES, IMAGE_BYTES, "an Image of its file's size"},
+		{4096, IMAGE_BYTES, "an Image smaller than its file"},
+		{IMAGE_LIMIT, IMAGE_LIMIT, "an Image up to the ramdisk"},
+	};
+	/* A change of the header's bytes: where, how wide, the value. */
+	static const struct {
+		size_t offset;
+		unsigned bytes;
+		uint64_t value;
+		const char *how;
+		const char *label;
+	} bad[] = {
+		{16, 8, 0, "Image does not give its size", "an image_size of 0"},
+		{8, 8, 0, "Image text_offset is not 0x200000", "a text_offset of 0"},
+		{8, 8, 0x400000, "Image text_offset is not 0x200000", "a text_offset of 4 MiB"},
+		{8, 8, 0x200001, "Image text_offset is not 0x200000", "a text_offset one byte on"},
+		{8, 8, 0x8000000000200000ULL, "Image text_offset is not 0x200000", "a text_offset with a high bit"},
+		{24, 8, 1, "big-endian Image", "a big-endian Image"},
+		{59, 1, 6, "not a kernel for this machine", "another second magic"},
+	};
+	/* Sizes that reach past the ramdisk, the last two of them past 64 bits from 0x80200000. */
+	static const uint64_t large[] = {
+		IMAGE_LIMIT + 1U, 0x80000000ULL, 0xffffffff7fe00000ULL, 0xffffffffffffffffULL,
+	};
+	struct disk disk;
+	struct volume volume;
+	struct run run;
+	uint8_t *image;
+	uint8_t *kernel;
+	uint8_t *ramdisk;
+	uint8_t *data;
+	char text[1200];
+	size_t kernel_bytes;
+	size_t ramdisk_bytes;
+	size_t length;
+	uint32_t cluster;
+	unsigned index;
+	unsigned byte;
+
+	expect(IMAGE_WINDOW == IMAGE_LIMIT, "Image", "the window of the specification");
+	kernel = file_load("vmunix", &kernel_bytes);
+	ramdisk = file_load("ramdisk.img", &ramdisk_bytes);
+	kernel_window = IMAGE_WINDOW;
+
+	/* Loaded: the file, zeros up to image_size, and the rest as with an ELF kernel. */
+	for (index = 0; index < sizeof(good) / sizeof(good[0]); index++) {
+		image = image_make(IMAGE_BYTES, good[index].image_size);
+		image_load(&run, &disk, image, IMAGE_BYTES);
+		expect_image(&run, image, IMAGE_BYTES, good[index].taken, good[index].label);
+		expect_tree(&run, "expected.dtb", good[index].label);
+		expect_placed(&run, RAMDISK_AT, ramdisk, ramdisk_bytes, good[index].label);
+		expect(run.regions == 4U, good[index].label, "four ranges: sbi, tree, Image, ramdisk");
+		expect(run.notes == 4U && strcmp(run.note_what[2], "/boot/zed/vmunix") == 0 &&
+		       run.note_bytes[2] == IMAGE_BYTES, good[index].label, "the announcements");
+		run_end(&run);
+		disk_close(&disk);
+		free(image);
+	}
+
+	/* Other flags, as the page size's, do not matter. */
+	image = image_make(IMAGE_BYTES, 200000);
+	put64(image + 24, 0xeULL);
+	image_load(&run, &disk, image, IMAGE_BYTES);
+	expect_image(&run, image, IMAGE_BYTES, 200000, "an Image with other flags");
+	run_end(&run);
+	disk_close(&disk);
+	free(image);
+
+	/* Refused headers stop before anything else is read. */
+	for (index = 0; index < sizeof(bad) / sizeof(bad[0]); index++) {
+		image = image_make(IMAGE_BYTES, 200000);
+		for (byte = 0; byte < bad[index].bytes; byte++)
+			image[bad[index].offset + byte] = (uint8_t)(bad[index].value >> (8U * byte));
+		image_load(&run, &disk, image, IMAGE_BYTES);
+		expect_failure(&run, 0xC5, "/boot/zed/vmunix", bad[index].how, bad[index].label);
+		expect(run.notes == 0U && run.regions == 0U, bad[index].label, "something was loaded");
+		run_end(&run);
+		disk_close(&disk);
+		free(image);
+	}
+	for (index = 0; index < sizeof(large) / sizeof(large[0]); index++) {
+		image = image_make(IMAGE_BYTES, large[index]);
+		image_load(&run, &disk, image, IMAGE_BYTES);
+		expect_failure(&run, 0xC5, "/boot/zed/vmunix", "too large", "an Image past the ramdisk");
+		expect_numbers(&run, MP1_BOOT_DETAIL_TOO_LARGE, large[index], IMAGE_LIMIT, "an Image past the ramdisk");
+		expect(run.notes == 0U && run.regions == 0U, "an Image past the ramdisk", "something was loaded");
+		run_end(&run);
+		disk_close(&disk);
+		free(image);
+	}
+
+	/* An ELF file is not taken as an Image for the mark at byte 56. */
+	data = malloc(kernel_bytes);
+	memcpy(data, kernel, kernel_bytes);
+	memcpy(data + 56, "RSC\x05", 4);
+	image_load(&run, &disk, data, kernel_bytes);
+	expect_failure(&run, 0xC5, "/boot/zed/vmunix", "not a kernel for this machine", "an ELF file with the mark");
+	run_end(&run);
+	disk_close(&disk);
+	free(data);
+
+	/* The file itself may fill the window, and one byte more does not fit. */
+	for (index = 0; index < 2U; index++) {
+		length = (size_t)IMAGE_LIMIT + index;
+		image = image_make(length, 4096);
+		disk_open(&disk, "big.img");
+		volume_open(&volume, &disk);
+		file_replace(&volume, "boot/zed/vmunix", image, length);
+		run_load(&run, &disk, 0);
+		if (index == 0U) {
+			expect_image(&run, image, length, IMAGE_LIMIT, "an Image file up to the ramdisk");
+		} else {
+			expect_failure(&run, 0xC5, "/boot/zed/vmunix", "too large", "an Image file past the ramdisk");
+			expect_numbers(&run, MP1_BOOT_DETAIL_TOO_LARGE, IMAGE_LIMIT + 1U, IMAGE_LIMIT, "an Image file past the ramdisk");
+		}
+		run_end(&run);
+		disk_close(&disk);
+		free(image);
+	}
+
+	/* A file cut short: under the 512 bytes of the first read, and a chain that ends early. */
+	image = image_make(IMAGE_BYTES, 200000);
+	image_load(&run, &disk, image, 63);
+	expect_failure(&run, 0xC4, "/boot/zed/vmunix", "too small", "an Image of 63 bytes");
+	expect_numbers(&run, MP1_BOOT_DETAIL_TOO_SMALL, 63, 512, "an Image of 63 bytes");
+	run_end(&run);
+	disk_close(&disk);
+	image_load(&run, &disk, image, 511);
+	expect_failure(&run, 0xC4, "/boot/zed/vmunix", "too small", "an Image of 511 bytes");
+	run_end(&run);
+	disk_close(&disk);
+	image_load(&run, &disk, image, 512);
+	expect_image(&run, image, 512, 200000, "an Image of 512 bytes");
+	run_end(&run);
+	disk_close(&disk);
+	disk_open(&disk, "disk.img");
+	volume_open(&volume, &disk);
+	file_replace(&volume, "boot/zed/vmunix", image, IMAGE_BYTES);
+	cluster = entry_cluster(entry_find(&volume, "boot/zed/vmunix"));
+	fat_set(&volume, cluster, 0x0fffffffU);
+	run_load(&run, &disk, 0);
+	expect_failure(&run, 0xC4, "/boot/zed/vmunix", "bad cluster chain", "an Image whose chain ends early");
+	run_end(&run);
+	disk_close(&disk);
+	free(image);
+
+	/*
+	 * Linux keeps 1023 characters of the command line: boot0=UUID=4D50-3146
+	 * (20), a space, a line of 511, a space and a line of 490.  An ELF kernel
+	 * takes a longer one.
+	 */
+	image = image_make(IMAGE_BYTES, 200000);
+	for (index = 0; index < 3U; index++) {
+		length = (size_t)sprintf(text, "kernel=boot/zed/vmunix\na=");
+		memset(text + length, 'b', 509);
+		length += 509U;
+		length += (size_t)sprintf(text + length, "\nc=");
+		memset(text + length, 'd', index == 0U ? 488U : 489U);
+		length += index == 0U ? 488U : 489U;
+		text[length++] = '\n';
+		text[length] = '\0';
+
+		disk_open(&disk, "disk.img");
+		volume_open(&volume, &disk);
+		file_replace(&volume, "zedbsd.cfg", (const uint8_t *)text, length);
+		if (index != 2U)
+			file_replace(&volume, "boot/zed/vmunix", image, IMAGE_BYTES);
+		run_load(&run, &disk, 0);
+		if (index == 1U) {
+			expect_failure(&run, 0xC3, "/zedbsd.cfg", "command line over 1023 bytes", "an Image's command line of 1024");
+			expect(run.notes == 0U, "an Image's command line of 1024", "something was loaded");
+		} else {
+			expect(run.status == MP1_BOOT_OK, index == 0U ? "an Image's command line of 1023" : "an ELF command line of 1024",
+			       "the load failed");
+			expect(run.state->config.parameter_record.length == (index == 0U ? 1023U : 1024U), "command line", "its length");
+		}
+		run_end(&run);
+		disk_close(&disk);
+	}
+	free(image);
+
+	/* The window of an ELF kernel stays 16 MiB. */
+	kernel_window = KERNEL_WINDOW;
+	free(kernel);
+	free(ramdisk);
 }
 
 /* Test 5: kernels the loader refuses. */
@@ -2702,6 +2991,33 @@ test_console(void)
 	console_expect("loader: record: bad size\n", 0xB2, "console: record size");
 	console_release();
 	record.size = 40;
+
+	/* A Linux Image says the same, and the memory holds it and its zeros. */
+	disk_close(&disk);
+	disk_open(&disk, "disk.img");
+	volume_open(&volume, &disk);
+	data = image_make(IMAGE_BYTES, 200000);
+	file_replace(&volume, "boot/zed/vmunix", data, IMAGE_BYTES);
+	ended = console_run(&disk, &record);
+	tree = file_load("mp1.dtb", &tree_bytes);
+	free(tree);
+	snprintf(expected, sizeof(expected),
+		 "loader: /mp1.dtb: %zu bytes\nloader: /sbi.bin: 30001 bytes\n"
+		 "loader: /boot/zed/vmunix: %u bytes\nloader: /ramdisk.img: 100003 bytes\n%s",
+		 tree_bytes, IMAGE_BYTES, console_tail);
+	expect(ended == 2 && strcmp(console, expected) == 0, "console: Image", console);
+	expect(entered_firmware == SBI_AT && entered_tree == TREE_AT &&
+	       memcmp((const void *)(uintptr_t)KERNEL_AT, data, IMAGE_BYTES) == 0 &&
+	       *(const uint8_t *)(uintptr_t)(KERNEL_AT + 199999U) == 0, "console: Image", "the memory");
+	console_release();
+
+	/* An Image past the ramdisk, with its numbers. */
+	put64(data + 16, IMAGE_LIMIT + 1U);
+	file_replace(&volume, "boot/zed/vmunix", data, IMAGE_BYTES);
+	console_run(&disk, &record);
+	console_expect("loader: /boot/zed/vmunix: 132120577 bytes, at most 132120576\n", 0xC5, "console: Image too large");
+	console_release();
+	free(data);
 
 	/* The forms of the numbers. */
 	file_resize(&volume, "sbi.bin", 1048577U);

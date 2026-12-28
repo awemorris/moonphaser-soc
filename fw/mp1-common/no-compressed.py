@@ -7,13 +7,14 @@
 """Looks in riscv64 ELF files for compressed instructions, which the harts of
 Moonphaser SoC v1 do not have.
 
-    no-compressed.py ELF...
+    no-compressed.py [--data SECTION]... ELF...
 
 A file fails when its e_flags have the RVC bit, or when a word of an
 executable section is not a 32-bit instruction.  A word of zeros is the
 padding the linker puts between its input sections.  The executable sections
-must hold instructions only.  The status is 1 when a file fails or cannot be
-judged.
+must hold instructions only, except those named by --data, whose words are not
+looked at: their code has to be checked in the object files they come from.
+The status is 1 when a file fails or cannot be judged.
 """
 
 import struct
@@ -27,7 +28,19 @@ HEADER_BYTES = 64
 SECTION_BYTES = 64
 
 
-def problem(data):
+def section_name(data, table, entry_size, strings, name_offset):
+    """Returns the name of a section from the section name table, or None."""
+    header = table + strings * entry_size
+    if header + SECTION_BYTES > len(data):
+        return None
+    offset, size = struct.unpack_from("<QQ", data, header + 24)
+    end = data.find(b"\0", offset + name_offset, offset + size)
+    if name_offset >= size or end < 0:
+        return None
+    return data[offset + name_offset:end].decode("ascii", "replace")
+
+
+def problem(data, data_sections=()):
     """Returns what is wrong with an ELF file, or None."""
     if len(data) < HEADER_BYTES or data[:6] != b"\x7fELF\x02\x01":
         return "not a little-endian ELF64 file"
@@ -42,9 +55,13 @@ def problem(data):
 
     words = 0
     for index in range(count):
-        _, kind, flags, address, offset, size = struct.unpack_from("<IIQQQQ", data, table + index * entry_size)
+        name, kind, flags, address, offset, size = struct.unpack_from("<IIQQQQ", data, table + index * entry_size)
         if kind != SHT_PROGBITS or not flags & SHF_EXECINSTR:
             continue
+        if data_sections:
+            strings = struct.unpack_from("<H", data, 62)[0]
+            if section_name(data, table, entry_size, strings, name) in data_sections:
+                continue
         if offset + size > len(data):
             return "a section lies outside the file"
         if address % 4 != 0 or size % 4 != 0:
@@ -59,16 +76,21 @@ def problem(data):
     return None
 
 
-def main(paths):
+def main(arguments):
     """Checks every file and returns the exit status."""
-    if not paths:
-        print("usage: no-compressed.py ELF...", file=sys.stderr)
+    data_sections = set()
+    paths = list(arguments)
+    while len(paths) >= 2 and paths[0] == "--data":
+        data_sections.add(paths[1])
+        del paths[:2]
+    if not paths or paths[0] == "--data":
+        print("usage: no-compressed.py [--data SECTION]... ELF...", file=sys.stderr)
         return 1
     status = 0
     for path in paths:
         try:
             with open(path, "rb") as stream:
-                found = problem(stream.read())
+                found = problem(stream.read(), data_sections)
         except OSError as error:
             found = str(error)
         if found is not None:

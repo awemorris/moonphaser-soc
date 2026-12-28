@@ -1,0 +1,292 @@
+# Linux for mp1
+
+This directory gets the sources of Linux, busybox and musl, applies the changes
+for `mp1` to them, and builds the SD card image of Linux on `mp1`: the boot
+loader, the SBI firmware, the device tree, the kernel and an initial ramdisk
+with busybox.
+
+| Path | What | License |
+| :--- | :--- | :--- |
+| `linux/` | Linux v6.18.71, a submodule | GPL-2.0 |
+| `linux-patches/` | patches and the configuration of that kernel | GPL-2.0-only |
+| `busybox/` | busybox 1.38.0, a submodule | GPL-2.0 |
+| `busybox-patches/` | the configuration of that busybox | GPL-2.0-only |
+| `musl/` | musl 1.2.6, a submodule | MIT |
+| `rootfs/` | the files of the initial ramdisk and of the ext4 root, and how they are listed | Zlib |
+| `Makefile`, `*.sh`, `*.py`, `runtime/`, `tests/` | the scripts and the compiler wrapper | Zlib |
+
+The texts of the licenses are in `LICENSES/`.
+
+## What is needed
+
+The cross compiler of Debian or Ubuntu, `gcc-riscv64-linux-gnu`, which brings
+its binutils; this tree was built with gcc 14.2.0.  `CROSS=` takes another
+prefix.  The kernel and the firmware also need a compiler for the host,
+`make`, `flex`, `bison`, `bc`, `dtc` and `fdtput` (the device tree compiler),
+mtools and `gzip`, the scripts need `/usr/bin/python3`, and `card-ext4` needs
+e2fsprogs.  Nothing needs root.
+
+## Building
+
+```sh
+make -C external/linux -j4         # everything, up to build/linux/card.img
+make -C external/linux -j4 check   # the same, then the tests on the host
+```
+
+| Target | What it makes, in `build/linux/` |
+| :--- | :--- |
+| `fw` | the loader's stages, the SBI firmware and the device tree in `fw/`, and the boot ROM in `fw/bootrom/` |
+| `kernel`, `modules` | `linux/arch/riscv/boot/Image`, `linux/vmlinux` and the modules |
+| `test-modules` | `linux-test/lib/test_riscv_uncached_alias.ko`, from a kernel built with `linux-patches/test.config` too |
+| `musl` | musl in `musl/` |
+| `runtime` | the compiler runtime, `runtime/libmp1rt.a`, and `bin/mp1-linux-cc` |
+| `busybox` | `busybox/busybox` |
+| `rootfs` | `rootfs.cpio.gz` |
+| `dtb` | `card/mp1.dtb` |
+| `card` | `card.img` |
+| `rootfs-ext4` | `rootfs.ext4`, the root file system for the card |
+| `card-ext4` | `card-ext4.img`, the card with that root file system |
+
+`OUT=DIR` puts the outputs in another directory; a relative `DIR`, or a
+relative `CARD=`, is taken from `external/linux`.  Nothing is written in the
+source trees: the boot ROM is built from copies of its sources.
+
+The harts of `mp1` have no compressed instructions, and the libraries of a
+RISC-V host compiler do.  So the userland uses none of them:
+
+```sh
+build/linux/bin/mp1-linux-cc -O2 -o hello hello.c
+```
+
+`mp1-linux-cc` is the cross gcc for `rv64imafd_zicsr_zifencei`, linking
+statically with musl and with a compiler runtime compiled from the sources of
+`external/zedBSD` in place of `libgcc`.  It compiles C only.
+
+The configuration of the kernel is `linux-patches/mp1.config`, the whole of
+what is chosen: the build makes `.config` from it with `allnoconfig` and stops
+if a line of it did not take effect.  busybox is configured with its
+`defconfig` and the lines of `busybox-patches/mp1.config`, checked the same
+way.
+
+## Coherent memory for DMA
+
+The harts have no Svpbmt, so their page tables cannot make a page
+non-cacheable.  `mp1` shows its 1 GiB of RAM, at `0x80000000`, a second time at
+`0x840000000`, where no cache holds it.  With `CONFIG_RISCV_UNCACHED_ALIAS`
+(`linux-patches/`), the kernel maps coherent DMA memory and write-combining
+memory in the RAM at those addresses.  It stops while it starts, with
+`the uncached alias of RAM is missing`, on a machine whose system registers do
+not report the alias.  Atomic instructions, and LR and SC, fault on the alias,
+so memory mapped this way holds no locks or atomic variables.
+
+To test the alias on the board, copy the module that `make test-modules` builds
+to the machine and load it:
+
+```sh
+insmod test_riscv_uncached_alias.ko
+```
+
+It writes 1 MiB of coherent memory on each side and reads it on the other,
+prints how many words or pages differ in each step, and then `PASS` or `FAIL`.
+The last step is a control: what is written through the caches and not flushed
+must differ, or the memory is cached after all.  `insmod` fails when the test
+does.
+
+## The initial ramdisk
+
+`/init` is the shell script `rootfs/init`: it mounts `proc`, `sysfs` and
+`devtmpfs`, prints the version of the kernel, the number of harts and the
+memory, and starts a shell on the console, a new one when that one ends.
+Power the machine off or restart it with `reboot -f`.  The ramdisk holds
+busybox and the links to its programs, `/usr/bin/mp1-sample` (`tests/sample.c`,
+which checks the compiler runtime) and the license texts in
+`/usr/share/licenses/`.
+
+## Ethernet
+
+The Ethernet MAC of `mp1` is built into the kernel, and its interface is
+`eth0`.  The management pins of the PHY are not wired to the chip, so the link
+is taken as always up at 1000 Mbit/s full duplex: a pulled cable is not
+noticed, and a partner that does not run at 1000 Mbit/s does not work.  The MTU
+is 1500, and there are no checksum or segmentation offloads.  The address is
+the one the boot loader writes into the device tree, or a random one if there
+is none.  `udhcpc -i eth0` takes an address by DHCP;
+`/usr/share/udhcpc/default.script` then sets it, the default route and
+`/etc/resolv.conf`.
+
+## PCI Express
+
+The PCI Express root port of `mp1` is built into the kernel, and so are the
+drivers of what may be in its slot: NVMe drives, and USB 3 controllers (xHCI)
+with USB storage devices and with keyboards and pointers (HID), whose events
+the programs read from `/dev/input`.
+
+The device tree leaves the root port off.  `PCIE=1` turns it on in the device
+tree of the card, for a bitstream that has the root port.  The driver then
+reads the system registers first: without a root port, or without a link after
+a second, it says so and leaves the port alone.  A card in the slot is found
+when the kernel starts; one put in or taken out while it runs is not handled.
+The port's counters of errors are in `debugfs`:
+
+```sh
+mount -t debugfs none /sys/kernel/debug
+cat /sys/kernel/debug/30000000.pcie/errors
+```
+
+## The card
+
+`card.img` has a GPT, the loader before the first partition and one FAT32
+partition with these files:
+
+| File | What |
+| :--- | :--- |
+| `sbi.bin` | the SBI firmware |
+| `mp1.dtb` | the device tree |
+| `Image` | the kernel |
+| `ramdisk.img` | the initial ramdisk |
+| `zedbsd.cfg` | the configuration of the loader |
+
+The configuration is the line `kernel=Image` and then one argument of the
+kernel a line, `name=value`; the loader takes no other form.  `CMDLINE=` gives
+the arguments, by default
+
+    console=ttyS0,115200 earlycon=sbi rdinit=/init panic=10
+
+The loader puts `boot0=UUID=...` before them, and the whole command line may be
+1023 bytes at most.  `PCIE=1` and `GPU=1` turn on the PCI Express root port and
+the GPU in the device tree of the card; both are off by default, as not every
+bitstream has them, and the kernel stops at a GPU that is not there.
+
+```sh
+make -C external/linux card CARD="$PWD/my.img" \
+    CMDLINE='console=ttyS0,115200 earlycon=sbi rdinit=/init panic=10 loglevel=4'
+sudo dd if=build/linux/card.img of=/dev/sdX bs=4M conv=fsync
+```
+
+Replace `/dev/sdX` with the card's device, which must not be a disk you want to
+keep.  `fw/mp1-bootloader/README.md` describes the card and the loader.
+
+## The card with an ext4 root
+
+```sh
+make -C external/linux -j4 card-ext4   # build/linux/card-ext4.img
+sudo dd if=build/linux/card-ext4.img of=/dev/sdX bs=4M conv=fsync
+```
+
+`card-ext4.img` has a second partition, `linux-root`, with an ext4 file system
+of `ROOT_MIB=` MiB, 512 by default, and no ramdisk.  The kernel mounts that
+partition itself, through the SD host driver built into it, and runs busybox
+init: `rootfs/inittab` has it run `rootfs/rcS`, which remounts the root
+writable and mounts `proc` and `sysfs`, and then a shell on the console.
+On `reboot`, init remounts the root read-only first; `reboot -f` does not.
+`CARD_EXT4=` names the image and `CMDLINE_EXT4=` gives the kernel's arguments,
+by default
+
+    console=ttyS0,115200 earlycon=sbi root=/dev/mmcblk0p2 rootfstype=ext4 rootwait=30 panic=10
+
+The file system is made with `mke2fs` of e2fsprogs 1.47.1 or newer, from a tar
+archive that `rootfs-tar.py` writes, so that no step needs root.
+
+The counters of the SD host driver are in `debugfs`:
+
+```sh
+mount -t debugfs none /sys/kernel/debug
+cat /sys/kernel/debug/mmc0/rx_full_reads /sys/kernel/debug/mmc0/crc_errors
+```
+
+## Getting the sources
+
+The three submodules are optional: a clone of the repository, with or without
+`--recurse-submodules`, does not get them.  `make` gets the ones it needs, and
+`external/zedBSD` too if it is missing.  Linux is the large one: about 600 MB
+to download and 4 GB of disk, with the patched tree, before a build.
+
+```sh
+make -C external/linux fetch       # the sources only
+make -C external/linux linux-tree  # the sources and the patched kernel tree
+```
+
+If `git.kernel.org` cannot be reached, the same tag and commit are in a mirror
+on GitHub:
+
+```sh
+git config submodule.external/linux/linux.url https://github.com/gregkh/linux.git
+make -C external/linux fetch
+```
+
+## The patched tree
+
+The submodule is not changed.  `make linux-tree` makes a git worktree of it in
+`build/linux/src/linux` and applies the patches there with `git am`.  When the
+patches or the recorded commit change, the next `make` applies them again.
+
+Nothing made by hand in that tree is thrown away: `make` stops at a tree with
+commits of its own, and at a changed tree if it would have to apply the patches
+again.  To work on a patch, commit in `build/linux/src/linux` and run:
+
+```sh
+make -C external/linux refresh-patches
+```
+
+This writes `linux-patches/` again from the commits; the patches from before
+are moved into a `refresh.*` directory of the outputs.
+
+## Licenses and sources
+
+The kernel and busybox are GPL-2.0, and so are the patches and configurations
+for them in `linux-patches/` and `busybox-patches/`; no other file of this
+repository holds code of theirs.  The other files here are under the zlib
+License, musl is MIT, and the compiler runtime comes from zedBSD under the zlib
+License.
+
+To give the card image to others, put its sources beside it:
+
+```sh
+make -C external/linux source-bundle         # build/linux/source-bundle.tar.gz
+make -C external/linux check-source-bundle   # the same, and compares the files
+```
+
+The archive holds the patched Linux tree, busybox, musl, the files of zedBSD
+the compiler runtime is compiled from, the Makefiles and scripts of this
+directory and of `fw/`, the two configurations and a list of the commits.
+Publish the archive of the same build at the same place as the image.
+
+## Tests
+
+`make -C external/linux check` builds, and then:
+
+- tries the submodule check, the patching and the checks below on small files
+  of its own;
+- compares the `.config` of the kernel and of busybox with their fragments;
+- tries the addresses and memory types of page table entries with the uncached
+  alias, with the functions of the patched headers compiled for the host;
+- looks for compressed instructions in the kernel, its vdso and modules,
+  busybox, musl, the compiler runtime and the sample program;
+- reads both card images back and compares every file of them with what it was
+  made from, with the limits of the loader for the kernel and the command line;
+- checks the ext4 root file system with `e2fsck`;
+- fails on a warning of the builds of the kernel, its headers, the runtime and
+  the sample.
+
+`.head.text` and `.init.pi` of `vmlinux` hold data among their code, so the
+object files they are linked from are looked at instead.  The warnings are
+those in the logs under `build/linux/`; the log of the kernel holds every build
+of that directory, so a warning stays in it until a build into a new `OUT=`.
+busybox's own sources give warnings, so its build log, `log/busybox.log`, keeps
+them and the check does not look at it: with gcc 14.2.0 there are 43, of which
+34 discard a `const` in `sysklogd/syslogd_and_logger.c`, 4 may cut a string in
+`miscutils/i2c_tools.c`, and one each is in `miscutils/less.c`,
+`modutils/modutils.c`, `networking/tftp.c`, `procps/powertop.c` and
+`shell/hush.c`.
+
+`make -C fw/mp1-bootloader check` tests the card tool.
+
+`make -C external/linux qemu-check` needs `qemu-system-riscv64` and
+`qemu-riscv64`.  It builds a second kernel, in `linux-qemu/`, whose
+configuration differs only in that it does not use the uncached alias, which
+QEMU does not have.  It then takes about three minutes: it boots that kernel,
+the ramdisk and the SBI firmware on two harts without compressed instructions,
+compares programs of busybox with those of the host, keeps both harts busy for
+a minute, switches between many processes for another and powers the machine
+off.  QEMU has none of the devices of `mp1`, so this says nothing of the card,
+the network, the bus or the alias.

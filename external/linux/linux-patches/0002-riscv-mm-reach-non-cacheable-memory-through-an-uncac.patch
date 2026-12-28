@@ -1,0 +1,314 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Awe Morris <awe@noctvm.io>
+Date: Mon, 28 Dec 2026 21:45:03 +0900
+Subject: [PATCH] riscv: mm: reach non-cacheable memory through an uncached
+ alias of RAM
+
+The Moonphaser SoC (mp1) has no Svpbmt, so its page tables cannot mark a
+page non-cacheable, and coherent DMA memory would be cached.  The SoC maps
+its RAM a second time at addresses that no cache holds.
+
+Add CONFIG_RISCV_UNCACHED_ALIAS.  The memory type bits stay in the pgprot
+and never reach a page table: a leaf entry for non-cacheable memory in the
+RAM holds the page of the alias instead, and reading the page number of an
+entry turns it back into the page of the RAM, so that pte_page(),
+vmalloc_to_page() and the like work as before.  Outside the RAM, where MMIO
+and the PCI windows are not cached anyway, the bits are dropped.
+
+pte_pgprot() reports an entry on the alias as non-cacheable, and
+pte_modify() keeps an entry where it is.  The kernel stops early if the
+system registers of the SoC do not report the alias.
+---
+ arch/riscv/Kconfig                  | 36 +++++++++++++++
+ arch/riscv/include/asm/pgtable-64.h | 68 ++++++++++++++++++++++++++++-
+ arch/riscv/include/asm/pgtable.h    | 30 ++++++++++++-
+ arch/riscv/mm/Makefile              |  1 +
+ arch/riscv/mm/uncached-alias.c      | 48 ++++++++++++++++++++
+ 5 files changed, 179 insertions(+), 4 deletions(-)
+ create mode 100644 arch/riscv/mm/uncached-alias.c
+
+diff --git a/arch/riscv/Kconfig b/arch/riscv/Kconfig
+index fadec20b8..e0a884458 100644
+--- a/arch/riscv/Kconfig
++++ b/arch/riscv/Kconfig
+@@ -610,6 +610,42 @@ config RISCV_ISA_SVPBMT
+ 
+ 	   If you don't know what to do here, say Y.
+ 
++config RISCV_UNCACHED_ALIAS
++	bool "Reach non-cacheable memory through an uncached alias of RAM"
++	depends on 64BIT && MMU && NONPORTABLE
++	depends on !RISCV_ISA_SVPBMT && !ERRATA_THEAD_MAE
++	select RISCV_DMA_NONCOHERENT
++	select DMA_DIRECT_REMAP
++	help
++	  Harts without Svpbmt cannot mark a page non-cacheable in the page
++	  table.  The Moonphaser SoC (mp1) maps its RAM a second time at
++	  addresses that no cache holds.  With this option, an entry for
++	  non-cacheable memory in that RAM holds the address of the alias
++	  instead of the attribute, so that coherent DMA and write-combining
++	  mappings do not go through the caches.
++
++	  The kernel reads the capability bit of the SoC's system registers
++	  while it starts, and stops if the alias is not there.
++
++	  Atomic instructions, and LR and SC, fault on the alias.
++
++	  If unsure, say N.
++
++config RISCV_UNCACHED_ALIAS_RAM
++	hex "Physical address of the RAM"
++	depends on RISCV_UNCACHED_ALIAS
++	default 0x80000000
++
++config RISCV_UNCACHED_ALIAS_SIZE
++	hex "Size of the RAM and of its alias"
++	depends on RISCV_UNCACHED_ALIAS
++	default 0x40000000
++
++config RISCV_UNCACHED_ALIAS_BASE
++	hex "Physical address of the uncached alias"
++	depends on RISCV_UNCACHED_ALIAS
++	default 0x840000000
++
+ config TOOLCHAIN_HAS_V
+ 	bool
+ 	default y
+diff --git a/arch/riscv/include/asm/pgtable-64.h b/arch/riscv/include/asm/pgtable-64.h
+index 72b8c6346..6d8ac2e40 100644
+--- a/arch/riscv/include/asm/pgtable-64.h
++++ b/arch/riscv/include/asm/pgtable-64.h
+@@ -150,6 +150,29 @@ enum napot_cont_order {
+ #define _PAGE_IO_THEAD		((1UL << 63) | (1UL << 60))
+ #define _PAGE_MTMASK_THEAD	(_PAGE_PMA_THEAD | _PAGE_IO_THEAD | (1UL << 59))
+ 
++#ifdef CONFIG_RISCV_UNCACHED_ALIAS
++
++/*
++ * The memory types live only in a pgprot.  An entry has no bits for them:
++ * one for non-cacheable memory in the RAM holds the address of the alias.
++ */
++static inline u64 riscv_page_mtmask(void)
++{
++	return _PAGE_MTMASK_SVPBMT;
++}
++
++static inline u64 riscv_page_nocache(void)
++{
++	return _PAGE_NOCACHE_SVPBMT;
++}
++
++static inline u64 riscv_page_io(void)
++{
++	return _PAGE_IO_SVPBMT;
++}
++
++#else
++
+ static inline u64 riscv_page_mtmask(void)
+ {
+ 	u64 val;
+@@ -174,6 +197,8 @@ static inline u64 riscv_page_io(void)
+ 	return val;
+ }
+ 
++#endif /* CONFIG_RISCV_UNCACHED_ALIAS */
++
+ #define _PAGE_NOCACHE		riscv_page_nocache()
+ #define _PAGE_IO		riscv_page_io()
+ #define _PAGE_MTMASK		riscv_page_mtmask()
+@@ -184,6 +209,45 @@ static inline u64 riscv_page_io(void)
+ 					  _PAGE_USER | _PAGE_GLOBAL |	\
+ 					  _PAGE_MTMASK))
+ 
++#ifdef CONFIG_RISCV_UNCACHED_ALIAS
++
++#define RISCV_ALIAS_RAM_PFN	(CONFIG_RISCV_UNCACHED_ALIAS_RAM >> PAGE_SHIFT)
++#define RISCV_ALIAS_PFN		(CONFIG_RISCV_UNCACHED_ALIAS_BASE >> PAGE_SHIFT)
++#define RISCV_ALIAS_PAGES	(CONFIG_RISCV_UNCACHED_ALIAS_SIZE >> PAGE_SHIFT)
++
++/* The page of the RAM that an entry's page number stands for. */
++static inline unsigned long riscv_alias_to_pfn(unsigned long pfn)
++{
++	if (pfn - RISCV_ALIAS_PFN < RISCV_ALIAS_PAGES)
++		pfn = pfn - RISCV_ALIAS_PFN + RISCV_ALIAS_RAM_PFN;
++	return pfn;
++}
++
++/*
++ * A leaf entry for the page and the protection.  MMIO and the PCI windows are
++ * outside the RAM and are not cached anyway, so only the attribute goes.
++ */
++static inline unsigned long riscv_make_leaf(unsigned long pfn, unsigned long prot)
++{
++	if ((prot & _PAGE_MTMASK_SVPBMT) && pfn - RISCV_ALIAS_RAM_PFN < RISCV_ALIAS_PAGES)
++		pfn = pfn - RISCV_ALIAS_RAM_PFN + RISCV_ALIAS_PFN;
++	return (pfn << _PAGE_PFN_SHIFT) | (prot & ~_PAGE_MTMASK_SVPBMT);
++}
++
++#else
++
++static inline unsigned long riscv_alias_to_pfn(unsigned long pfn)
++{
++	return pfn;
++}
++
++static inline unsigned long riscv_make_leaf(unsigned long pfn, unsigned long prot)
++{
++	return (pfn << _PAGE_PFN_SHIFT) | prot;
++}
++
++#endif /* CONFIG_RISCV_UNCACHED_ALIAS */
++
+ static inline int pud_present(pud_t pud)
+ {
+ 	return (pud_val(pud) & _PAGE_PRESENT);
+@@ -222,7 +286,7 @@ static inline void pud_clear(pud_t *pudp)
+ 
+ static inline pud_t pfn_pud(unsigned long pfn, pgprot_t prot)
+ {
+-	return __pud((pfn << _PAGE_PFN_SHIFT) | pgprot_val(prot));
++	return __pud(riscv_make_leaf(pfn, pgprot_val(prot)));
+ }
+ 
+ static inline unsigned long _pud_pfn(pud_t pud)
+@@ -266,7 +330,7 @@ static inline pmd_t pfn_pmd(unsigned long pfn, pgprot_t prot)
+ 
+ 	ALT_THEAD_PMA(prot_val);
+ 
+-	return __pmd((pfn << _PAGE_PFN_SHIFT) | prot_val);
++	return __pmd(riscv_make_leaf(pfn, prot_val));
+ }
+ 
+ static inline unsigned long _pmd_pfn(pmd_t pmd)
+diff --git a/arch/riscv/include/asm/pgtable.h b/arch/riscv/include/asm/pgtable.h
+index a500c47ec..898ff457a 100644
+--- a/arch/riscv/include/asm/pgtable.h
++++ b/arch/riscv/include/asm/pgtable.h
+@@ -129,7 +129,7 @@
+ #include <asm/compat.h>
+ #include <asm/cpufeature.h>
+ 
+-#define __page_val_to_pfn(_val)  (((_val) & _PAGE_PFN_MASK) >> _PAGE_PFN_SHIFT)
++#define __page_val_to_pfn(_val)  riscv_alias_to_pfn(((_val) & _PAGE_PFN_MASK) >> _PAGE_PFN_SHIFT)
+ 
+ #ifdef CONFIG_64BIT
+ #include <asm/pgtable-64.h>
+@@ -140,6 +140,17 @@
+ #define MMAP_MIN_VA_BITS (is_compat_task() ? VA_BITS_SV32 : MMAP_MIN_VA_BITS_64)
+ #else
+ #include <asm/pgtable-32.h>
++
++/* The uncached alias of RAM is for RV64 only. */
++static inline unsigned long riscv_alias_to_pfn(unsigned long pfn)
++{
++	return pfn;
++}
++
++static inline unsigned long riscv_make_leaf(unsigned long pfn, unsigned long prot)
++{
++	return (pfn << _PAGE_PFN_SHIFT) | prot;
++}
+ #endif /* CONFIG_64BIT */
+ 
+ #include <linux/page_table_check.h>
+@@ -348,13 +359,20 @@ static inline pte_t pfn_pte(unsigned long pfn, pgprot_t prot)
+ 
+ 	ALT_THEAD_PMA(prot_val);
+ 
+-	return __pte((pfn << _PAGE_PFN_SHIFT) | prot_val);
++	return __pte(riscv_make_leaf(pfn, prot_val));
+ }
+ 
+ #define pte_pgprot pte_pgprot
+ static inline pgprot_t pte_pgprot(pte_t pte)
+ {
+ 	unsigned long pfn = pte_pfn(pte);
++#ifdef CONFIG_RISCV_UNCACHED_ALIAS
++	unsigned long raw = (pte_val(pte) & _PAGE_PFN_MASK) >> _PAGE_PFN_SHIFT;
++
++	/* The bits of an entry on the alias do not say that it is not cached. */
++	if (riscv_alias_to_pfn(raw) != raw)
++		return __pgprot((pte_val(pte) & ~_PAGE_PFN_MASK) | _PAGE_NOCACHE);
++#endif
+ 
+ 	return __pgprot(pte_val(pfn_pte(pfn, __pgprot(0))) ^ pte_val(pte));
+ }
+@@ -491,6 +509,14 @@ static inline pte_t pte_modify(pte_t pte, pgprot_t newprot)
+ 
+ 	ALT_THEAD_PMA(newprot_val);
+ 
++#ifdef CONFIG_RISCV_UNCACHED_ALIAS
++	/*
++	 * A change of the protection does not change the memory type of a
++	 * mapping: the entry stays on the alias, or on the RAM, where it is.
++	 */
++	newprot_val &= ~_PAGE_MTMASK;
++#endif
++
+ 	return __pte((pte_val(pte) & _PAGE_CHG_MASK) | newprot_val);
+ }
+ 
+diff --git a/arch/riscv/mm/Makefile b/arch/riscv/mm/Makefile
+index b916a68d3..f15041f41 100644
+--- a/arch/riscv/mm/Makefile
++++ b/arch/riscv/mm/Makefile
+@@ -33,3 +33,4 @@ endif
+ obj-$(CONFIG_DEBUG_VIRTUAL) += physaddr.o
+ obj-$(CONFIG_RISCV_DMA_NONCOHERENT) += dma-noncoherent.o
+ obj-$(CONFIG_RISCV_NONSTANDARD_CACHE_OPS) += cache-ops.o
++obj-$(CONFIG_RISCV_UNCACHED_ALIAS) += uncached-alias.o
+diff --git a/arch/riscv/mm/uncached-alias.c b/arch/riscv/mm/uncached-alias.c
+new file mode 100644
+index 000000000..fe99c59ef
+--- /dev/null
++++ b/arch/riscv/mm/uncached-alias.c
+@@ -0,0 +1,48 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * The uncached alias of RAM of the Moonphaser SoC (mp1)
++ *
++ * Copyright (C) 2026 Awe Morris
++ *
++ * The page tables give non-cacheable memory the addresses of the alias (see
++ * riscv_make_leaf()).  A SoC without it would let memory that is meant to be
++ * coherent be read and written somewhere else, so the kernel looks for the
++ * alias in the capabilities of the system registers before the first such
++ * mapping is made, and stops if it is not there.
++ */
++
++#include <linux/bits.h>
++#include <linux/init.h>
++#include <linux/io.h>
++#include <linux/of.h>
++#include <linux/of_address.h>
++#include <linux/panic.h>
++
++#define MP1_SYSREGS_CAPS			0x40
++#define MP1_SYSREGS_CAPS_UNCACHED_ALIAS		BIT(4)
++
++/*
++ * Runs as an early initcall, so before the pools for atomic DMA allocations,
++ * which a postcore initcall makes.
++ */
++static int __init riscv_uncached_alias_check(void)
++{
++	struct device_node *node;
++	void __iomem *regs = NULL;
++	u32 caps = 0;
++
++	node = of_find_compatible_node(NULL, NULL, "lumiere,mp1-sysregs");
++	if (node) {
++		regs = of_iomap(node, 0);
++		of_node_put(node);
++	}
++	if (regs) {
++		caps = readl(regs + MP1_SYSREGS_CAPS);
++		iounmap(regs);
++	}
++	if (!(caps & MP1_SYSREGS_CAPS_UNCACHED_ALIAS))
++		panic("the uncached alias of RAM is missing");
++
++	return 0;
++}
++early_initcall(riscv_uncached_alias_check);

@@ -1,0 +1,43 @@
+# Moonphaser SoC
+# Copyright (C) 2026 Awe Morris
+#
+# SPDX-License-Identifier: Zlib
+
+# The specs of gcc for mp1-linux-cc: the headers and the libraries of musl, the
+# compiler runtime in place of libgcc, and static links only.  The host's
+# libgcc, crtbegin.o and crtend.o have compressed instructions and are not
+# used.  The runtime and musl need each other, so the linker goes through both
+# until nothing is missing.  The form is that of the specs of the musl-gcc wrapper of musl.
+
+%rename cpp_options old_cpp_options
+
+*cpp_options:
+-nostdinc -isystem @MUSL@/include -isystem include%s %(old_cpp_options)
+
+*cc1:
+%(cc1_cpu) -nostdinc -isystem @MUSL@/include -isystem include%s
+
+*link_libgcc:
+-L@MUSL@/lib
+
+*libgcc:
+--start-group @RTLIB@ -lc --end-group
+
+*startfile:
+@MUSL@/lib/crt1.o @MUSL@/lib/crti.o
+
+*endfile:
+@MUSL@/lib/crtn.o
+
+*link:
+-nostdlib -static -m elf64lriscv --no-relax
+
+*esp_link:
+
+
+*esp_options:
+
+
+*esp_cpp_options:
+
+

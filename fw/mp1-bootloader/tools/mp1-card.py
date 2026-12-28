@@ -9,15 +9,23 @@
 
   mp1-card.py disk --stage1 F --stage2 F --sbi F --dtb F --kernel F
       [--config F] [--ramdisk F] [--partition NAME,TYPE,FILE]...
-      [--volume-label NAME] [--boot-mib N] OUT
+      [--kernel-name NAME] [--volume-label NAME] [--boot-mib N] OUT
       Writes the card image.
   mp1-card.py check (the same options as disk) IMAGE
       Reads IMAGE back in the order the machine starts from it and compares
       every part with the input files.
 
-The kernel is written as vmunix, the SBI firmware as sbi.bin, the device tree
-as mp1.dtb and the configuration as zedbsd.cfg.  Without --config the
-configuration is the one line kernel=vmunix.
+The kernel is written as vmunix, or as the name --kernel-name gives, the SBI
+firmware as sbi.bin, the device tree as mp1.dtb and the configuration as
+zedbsd.cfg.  Without --config the configuration is the one line kernel=NAME.
+The configuration's kernel= must name the kernel on the card.
+
+The kernel is a little-endian ELF64 file for RISC-V, or a Linux Image for
+RISC-V.  An Image must give a size other than zero and a text_offset of
+0x200000 in its header, not be big endian and, placed at 0x80200000 with the
+larger of that size and the file's, end at or before 0x88000000.  Its command
+line, with what the loader adds, is at most 1023 bytes, as Linux keeps no
+more.
 
 --partition adds a partition after the boot partition, in the order given; it
 may be given at most 15 times.  NAME is the partition's GPT name, TYPE a GPT
@@ -32,7 +40,7 @@ The card, in 512-byte blocks:
   blocks 65 to 2015   the loader's stages (mp1-stage.py writes them and the
                       two headers)
   partition 1         mp1-boot, FAT32 from block 2048: sbi.bin, mp1.dtb,
-                      vmunix, zedbsd.cfg and, if there is one, ramdisk.img
+                      the kernel, zedbsd.cfg and, if there is one, ramdisk.img
   partitions 2 on     what --partition gives, each from the MiB after the
                       one before
   the last 33 blocks  the backup GPT, 1 MiB or more after the last partition
@@ -83,11 +91,31 @@ CONFIG_LINES_MAX = 64
 CONFIG_PATH_MAX = 255
 PARAMETERS_MAX = 3071
 
-# The configuration of a card made without --config.
-DEFAULT_CONFIG = b"kernel=vmunix\n"
+# The kernel's name on the card without --kernel-name, the other files of the
+# boot partition, which it may not take, and the names --kernel-name takes: the
+# short names of FAT.
+DEFAULT_KERNEL_NAME = "vmunix"
+OTHER_BOOT_FILES = ("sbi.bin", "mp1.dtb", "zedbsd.cfg", "ramdisk.img")
+KERNEL_NAME = re.compile(r"[A-Za-z0-9_-]{1,8}(\.[A-Za-z0-9_-]{1,3})?")
 
-# The kernel is a little-endian ELF64 file for RISC-V.
+# The kernel is a little-endian ELF64 file for RISC-V ...
 ELF_RISCV = 243
+
+# ... or a Linux Image: its header has this mark at byte 56, how far into the
+# memory it goes at byte 8, the size the loaded kernel takes at byte 16 and
+# its flags at byte 24, whose bit 0 says that it is big endian.
+IMAGE_HEADER_BYTES = 64
+IMAGE_MAGIC2 = b"RSC\x05"
+IMAGE_TEXT_OFFSET = 0x200000
+IMAGE_BIG_ENDIAN = 0x1
+
+# Where the kernel goes, and the address after the last it may use: the
+# ramdisk is above.
+KERNEL_ADDRESS = 0x80200000
+IMAGE_END = 0x88000000
+
+# The most bytes of a command line Linux keeps (COMMAND_LINE_SIZE less one).
+LINUX_PARAMETERS_MAX = 1023
 
 # A device tree starts with this mark.
 DTB_MAGIC = b"\xd0\x0d\xfe\xed"
@@ -276,16 +304,39 @@ def gpt_blocks(total: int, disk_guid: uuid.UUID, first_usable: int,
 # disk and check: the card.
 
 
-def check_kernel(path: Path) -> int:
-    """Returns the kernel's size, refusing a file that is not the machine's ELF."""
+def check_kernel_name(name: str) -> None:
+    """Refuses a name the boot partition cannot hold as the kernel's."""
+    if not KERNEL_NAME.fullmatch(name):
+        raise ToolError("--kernel-name %r is not a short name of FAT: 1 to 8 letters, digits, - or _, "
+                        "and up to 3 more after a dot" % name)
+    if name.lower() in OTHER_BOOT_FILES:
+        raise ToolError("--kernel-name %s is the name of another file of the boot partition" % name)
+
+
+def check_kernel(path: Path) -> tuple[int, bool]:
+    """Returns the kernel's size and whether it is a Linux Image, refusing a file
+    that is neither the machine's ELF nor an Image the loader can place."""
     size = input_size(path, "the kernel")
     with path.open("rb") as stream:
-        head = stream.read(20)
+        head = stream.read(IMAGE_HEADER_BYTES)
+    if len(head) == IMAGE_HEADER_BYTES and head[:4] != b"\x7fELF" and head[56:60] == IMAGE_MAGIC2:
+        text_offset, image_size, flags = struct.unpack_from("<QQQ", head, 8)
+        if flags & IMAGE_BIG_ENDIAN:
+            raise ToolError("%s: the Linux Image is big endian" % path)
+        if text_offset != IMAGE_TEXT_OFFSET:
+            raise ToolError("%s: the text_offset of the Linux Image is %#x, not %#x"
+                            % (path, text_offset, IMAGE_TEXT_OFFSET))
+        if image_size == 0:
+            raise ToolError("%s: the Linux Image does not say how large it is" % path)
+        end = KERNEL_ADDRESS + max(image_size, size)
+        if end > IMAGE_END:
+            raise ToolError("%s: the Linux Image would end at %#x, at most %#x" % (path, end, IMAGE_END))
+        return size, True
     if len(head) < 20 or head[:4] != b"\x7fELF" or head[4] != 2 or head[5] != 1:
         raise ToolError("%s: the kernel is not a little-endian ELF64 file" % path)
     if struct.unpack_from("<H", head, 18)[0] != ELF_RISCV:
         raise ToolError("%s: the kernel is not for RISC-V" % path)
-    return size
+    return size, False
 
 
 def config_path_ok(path: bytes) -> bool:
@@ -296,11 +347,12 @@ def config_path_ok(path: bytes) -> bool:
     return all(part not in (b"", b".", b"..") for part in path.split(b"/"))
 
 
-def check_config(path: Path) -> int:
-    """Returns the configuration's size, refusing what the loader would stop at.
+def check_config(path: Path, kernel_name: str, linux: bool) -> int:
+    """Returns the configuration's size, refusing what the loader would stop at
+    or a Linux kernel would cut.
 
     The rules are those of zedbsd-config.c.  The kernel must also be the one
-    this tool writes, vmunix.
+    this tool writes, kernel_name.
     """
     size = input_size(path, "the configuration", CONFIG_MAX)
     content = b"".join(input_chunks(path, size))
@@ -345,16 +397,17 @@ def check_config(path: Path) -> int:
 
     if len(kernels) != 1:
         raise ToolError("%s: %d kernel= lines, the loader takes one" % (path, len(kernels)))
-    if kernels[0].removeprefix(b"/").lower() != b"vmunix":
-        raise ToolError("%s: kernel= must be vmunix, the kernel on the boot partition" % path)
+    if kernels[0].removeprefix(b"/").lower() != kernel_name.lower().encode():
+        raise ToolError("%s: kernel= must be %s, the kernel on the boot partition" % (path, kernel_name))
 
     # The loader puts boot0= for the card's volume first when no line gives it.
     if not boot0:
         serial = int(FAT_SERIAL, 16)
         parameters.insert(0, b"boot0=UUID=%04X-%04X" % (serial >> 16, serial & 0xFFFF))
     length = len(b" ".join(parameters))
-    if length > PARAMETERS_MAX:
-        raise ToolError("%s: the command line is %d bytes, at most %d" % (path, length, PARAMETERS_MAX))
+    maximum = LINUX_PARAMETERS_MAX if linux else PARAMETERS_MAX
+    if length > maximum:
+        raise ToolError("%s: the command line is %d bytes, at most %d" % (path, length, maximum))
     return size
 
 
@@ -426,11 +479,16 @@ def check_fit(mib: int, sizes: list[int]) -> None:
     raise ToolError("the boot partition is %d MiB, but its files need %d MiB; use --boot-mib" % (mib, fitting))
 
 
+def default_config(kernel_name: str) -> bytes:
+    """Returns the configuration of a card made without --config."""
+    return b"kernel=%s\n" % kernel_name.encode()
+
+
 def boot_files(args: argparse.Namespace) -> list[tuple[str, Path | bytes]]:
     """Returns the files of the boot partition, by their names on it; each is a
     file or the bytes the tool makes."""
-    config = DEFAULT_CONFIG if args.config is None else args.config
-    files = [("sbi.bin", args.sbi), ("mp1.dtb", args.dtb), ("vmunix", args.kernel),
+    config = default_config(args.kernel_name) if args.config is None else args.config
+    files = [("sbi.bin", args.sbi), ("mp1.dtb", args.dtb), (args.kernel_name, args.kernel),
              ("zedbsd.cfg", config)]
     if args.ramdisk is not None:
         files.append(("ramdisk.img", args.ramdisk))
@@ -452,6 +510,7 @@ def plan(args: argparse.Namespace) -> dict:
     if "@@" in str(args.output):
         raise ToolError("%s: mtools cannot take a name with @@ in it" % args.output)
     check_volume_label(args.volume_label)
+    check_kernel_name(args.kernel_name)
     if len(args.partition) > PARTITIONS_MAX - 1:
         raise ToolError("at most %d --partition, as the loader takes %d partitions of a card"
                         % (PARTITIONS_MAX - 1, PARTITIONS_MAX))
@@ -461,10 +520,15 @@ def plan(args: argparse.Namespace) -> dict:
     if stage2_size <= STAGE2_HEADER_BYTES:
         raise ToolError("%s: stage 2 has nothing behind its %d byte header" % (args.stage2, STAGE2_HEADER_BYTES))
     # The size of each file of the boot partition, by its name on it.
-    sizes = {"sbi.bin": input_size(args.sbi, "the SBI firmware", SBI_MAX),
-             "mp1.dtb": check_device_tree(args.dtb),
-             "vmunix": check_kernel(args.kernel),
-             "zedbsd.cfg": len(DEFAULT_CONFIG) if args.config is None else check_config(args.config)}
+    sbi_size = input_size(args.sbi, "the SBI firmware", SBI_MAX)
+    dtb_size = check_device_tree(args.dtb)
+    kernel_size, linux = check_kernel(args.kernel)
+    if args.config is None:
+        config_size = len(default_config(args.kernel_name))
+    else:
+        config_size = check_config(args.config, args.kernel_name, linux)
+    sizes = {"sbi.bin": sbi_size, "mp1.dtb": dtb_size, args.kernel_name: kernel_size,
+             "zedbsd.cfg": config_size}
     if args.ramdisk is not None:
         sizes["ramdisk.img"] = input_size(args.ramdisk, "the ramdisk", RAMDISK_MAX)
     extra_sizes = [whole_sectors(extra.file, "partition %s" % extra.label) for extra in extras]
@@ -790,7 +854,7 @@ def check_disk(args: argparse.Namespace) -> None:
 
     # The files the loader reads, in its order.
     sys.stdout.flush()
-    order = ["zedbsd.cfg", "mp1.dtb", "sbi.bin", "vmunix", "ramdisk.img"]
+    order = ["zedbsd.cfg", "mp1.dtb", "sbi.bin", args.kernel_name, "ramdisk.img"]
     for name in order:
         if name in files:
             check_file(args.output, name, files[name], layout["sizes"][name], environment)
@@ -819,6 +883,7 @@ def main(arguments: list[str]) -> int:
         card.add_argument("--config", type=Path)
         card.add_argument("--ramdisk", type=Path)
         card.add_argument("--partition", action="append", default=[], metavar="NAME,TYPE,FILE")
+        card.add_argument("--kernel-name", default=DEFAULT_KERNEL_NAME, metavar="NAME")
         card.add_argument("--volume-label", default=DEFAULT_VOLUME_LABEL, metavar="NAME")
         card.add_argument("--boot-mib", type=int, default=256)
         card.add_argument("output", type=Path)
