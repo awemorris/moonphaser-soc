@@ -87,6 +87,8 @@ external/
   sukuna-risc/        the CPU, a submodule of the Sukuna RISC repository
   lumiere-gpu/        the GPU, a submodule of the Lumiere GPU repository
   zedBSD/             the operating system, a submodule of the zedBSD repository
+  linux/              Linux, busybox and musl (optional submodules) and the
+                      changes for mp1; see external/linux/README.md
 fw/
   mp1-bootrom/        the program of the boot ROM
   mp1-bootloader/     stage 1, stage 2 and the device tree
@@ -118,6 +120,10 @@ git submodule update --init --depth 1      # in a clone made without them
 
 GitHub's "Download ZIP" does not contain the submodules.
 
+The submodules of Linux, busybox and musl under
+[`external/linux/`](external/linux/README.md) are optional: these commands do
+not get them, and `make -C external/linux` does.
+
 Do not change the files under `external/` here: a change belongs to the
 repository it comes from.  To take another version, check out its commit in
 the submodule and commit the new reference:
@@ -132,6 +138,8 @@ make external-check
 `make external-check` checks that each submodule is at the recorded commit
 without changes, that the commit is in the main branch or a tag of the public
 repository, and that the CPU's copy of the library is the same as the GPU's.
+An optional submodule is checked when it has been fetched, and its commit must
+be the one of a tag.
 
 ## Building
 
