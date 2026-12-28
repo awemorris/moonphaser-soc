@@ -1,0 +1,21 @@
+#!/bin/sh
+
+# Moonphaser SoC
+# Copyright (C) 2026 Awe Morris
+#
+# SPDX-License-Identifier: Zlib
+
+# The first program of the initial ramdisk: mounts the file systems of the
+# kernel, says what the machine is and starts a shell on the console.  A new
+# shell starts when one ends, so that the kernel never loses its init.
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+
+echo "kernel: $(uname -r)"
+echo "harts: $(nproc)"
+echo "memory: $(awk '/^MemTotal:/ { print $2, $3 }' /proc/meminfo)"
+
+while true; do
+	setsid cttyhack sh
+done

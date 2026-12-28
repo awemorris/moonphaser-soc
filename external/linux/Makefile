@@ -6,8 +6,8 @@
 #
 # Linux for mp1.
 #
-#     make -C external/linux                  builds the kernel and the C
-#                                             compiler of the userland
+#     make -C external/linux                  builds everything up to the SD
+#                                             card image, build/linux/card.img
 #     make -C external/linux fetch            gets the sources only
 #     make -C external/linux linux-tree       makes the patched kernel tree,
 #                                             build/linux/src/linux
@@ -16,14 +16,27 @@
 #     make -C external/linux musl             builds musl
 #     make -C external/linux runtime          builds the compiler runtime and
 #                                             build/linux/bin/mp1-linux-cc
+#     make -C external/linux busybox          builds busybox
+#     make -C external/linux rootfs           makes the initial ramdisk,
+#                                             build/linux/rootfs.cpio.gz
+#     make -C external/linux fw               builds the boot ROM, the boot
+#                                             loader and the SBI firmware
+#     make -C external/linux dtb              makes the device tree of the card
+#     make -C external/linux card             writes the SD card image
 #     make -C external/linux refresh-patches  makes linux-patches/ again from
 #                                             the commits of that tree
 #     make -C external/linux check            builds, then runs the tests on
 #                                             the host
+#     make -C external/linux source-bundle    writes the sources of what the
+#                                             image holds into one archive
+#     make -C external/linux check-source-bundle
+#                                             the same, then compares the files
+#                                             of the archive with the trees
 #
 # Everything made goes into OUT=DIR, build/linux of the repository by default.
 # CROSS= is the prefix of the gcc cross tools, riscv64-linux-gnu- by default.
-# See README.md.
+# CARD= names the image, CMDLINE= the arguments of the kernel, and PCIE=1 and
+# GPU=1 turn those devices on in the device tree of the card.  See README.md.
 #
 
 LINUX_DIR := $(CURDIR)
@@ -73,9 +86,76 @@ RT_LIB := $(RT)/libmp1rt.a
 ZEDBSD := $(ROOT)/external/zedBSD
 RT_SOURCES := $(addprefix $(ZEDBSD)/src/libc/,softfloat.c softfloat128.c \
 	compiler-runtime128.c rt/rt-helpers.c rt/rt-conv-helpers.c rt/rt-int32.c \
-	rt/rt-int64.c rt/rt-int128.c rt/rt-conv.c rt/rt-conv-tf.c)
+	rt/rt-int64.c rt/rt-int128.c rt/rt-conv.c rt/rt-conv-tf.c rt/rt-complex.c rt/rt-powi.c)
 CC_MP1 := $(OUTDIR)/bin/mp1-linux-cc
 SAMPLE := $(OUTDIR)/sample/sample
+
+# busybox, and the headers of the kernel it is compiled with.
+BB_SRC := $(LINUX_DIR)/busybox
+BB_FRAGMENT := $(LINUX_DIR)/busybox-patches/mp1.config
+BB_OBJ := $(OUTDIR)/busybox
+BUSYBOX := $(BB_OBJ)/busybox
+BB_BUILT := $(BB_OBJ)/.built
+BB_LOG := $(OUTDIR)/log/busybox.log
+HDRS := $(OUTDIR)/linux-headers
+HDR_OBJ := $(OUTDIR)/linux-headers-obj
+HDR_LOG := $(OUTDIR)/log/headers.log
+
+# busybox takes the date in its banner from SOURCE_DATE_EPOCH.
+BB_ARGS = ARCH=riscv CROSS_COMPILE=$(CROSS) CC='$(CC_MP1) -idirafter $(HDRS)/include'
+BB_ENV = SOURCE_DATE_EPOCH="$$(git -C $(BB_SRC) log -1 --format=%ct)" TZ=UTC0
+
+# The initial ramdisk.  Every file has the time of the commit of the kernel.
+IMAGE := $(KOBJ)/arch/riscv/boot/Image
+GEN_INIT_CPIO := $(KOBJ)/usr/gen_init_cpio
+ROOTFS_DIR := $(OUTDIR)/rootfs
+ROOTFS := $(OUTDIR)/rootfs.cpio.gz
+CPIO_LIST := $(LINUX_DIR)/rootfs/cpio-list.sh
+LICENSE_PATH := /usr/share/licenses
+ROOTFS_LICENSES := \
+	$(LICENSE_PATH)/linux/COPYING=$(LINUX_DIR)/linux/COPYING \
+	$(LICENSE_PATH)/linux/GPL-2.0=$(LINUX_DIR)/linux/LICENSES/preferred/GPL-2.0 \
+	$(LICENSE_PATH)/linux/Linux-syscall-note=$(LINUX_DIR)/linux/LICENSES/exceptions/Linux-syscall-note \
+	$(LICENSE_PATH)/busybox/LICENSE=$(BB_SRC)/LICENSE \
+	$(LICENSE_PATH)/musl/COPYRIGHT=$(MUSL_SRC)/COPYRIGHT \
+	$(LICENSE_PATH)/zedbsd-runtime/LICENSE=$(ZEDBSD)/LICENSE \
+	$(LICENSE_PATH)/moonphaser/LICENSE=$(ROOT)/LICENSE
+
+# The firmware of the card and the boot ROM, built by their own Makefiles.
+FW_OUT := $(OUTDIR)/fw
+FW_FILES := $(addprefix $(FW_OUT)/,stage1.bin stage2.bin sbi.bin mp1.dtb)
+FW_ARGS = CROSS=$(CROSS) PYTHON=$(PYTHON)
+# The Makefile of the boot ROM writes beside its sources, so it gets copies.
+BOOTROM_DIR := $(FW_OUT)/bootrom
+BOOTROM_SOURCES := $(addprefix $(ROOT)/fw/mp1-bootrom/,Makefile boot.S bootrom.c link.ld)
+
+# The card.
+CARD ?= $(OUTDIR)/card.img
+ifneq ($(words x$(CARD)x),1)
+$(error CARD must be one path without spaces)
+endif
+CARD_PATH := $(abspath $(CARD))
+CARD_DIR := $(OUTDIR)/card
+CARD_TOOL := $(ROOT)/fw/mp1-bootloader/tools/mp1-card.py
+STAGE_TOOL := $(ROOT)/fw/mp1-bootloader/tools/mp1-stage.py
+# The arguments of the kernel, name=value only: the loader takes no other.
+CMDLINE ?= console=ttyS0,115200 earlycon=sbi rdinit=/init panic=10
+export CARD_CMDLINE = $(CMDLINE)
+# Devices the device tree of the card turns on.  A device that the bitstream
+# does not have stops the kernel at its first access.
+PCIE ?= 0
+GPU ?= 0
+ifneq ($(filter-out 0 1,$(PCIE) $(GPU)),)
+$(error PCIE and GPU are 0 or 1)
+endif
+CARD_ARGS = --stage1 $(FW_OUT)/stage1.bin --stage2 $(FW_OUT)/stage2.bin --sbi $(FW_OUT)/sbi.bin \
+	--dtb $(CARD_DIR)/mp1.dtb --kernel $(IMAGE) --kernel-name Image --config $(CARD_DIR)/zedbsd.cfg \
+	--ramdisk $(ROOTFS)
+
+# The archive of the sources.
+BUNDLE := $(OUTDIR)/source-bundle.tar.gz
+BUNDLE_ARGS = --root $(ROOT) --kernel-tree $(KSRC) --kernel-config $(KOBJ)/.config \
+	--busybox-config $(BB_OBJ)/.config --runtime-deps $(OUTDIR)/source-bundle.deps --output $(BUNDLE)
 
 NO_COMPRESSED := $(ROOT)/fw/mp1-common/no-compressed.py
 CHECK_OBJECTS = $(PYTHON) $(LINUX_DIR)/check-objects.py --cross $(CROSS)
@@ -90,9 +170,10 @@ logged = { $(2) 2>&1; echo $$? > $(1).status; } | tee -a $(1); exit $$(cat $(1).
 # depends on FILE is made again only then.
 keep = cmp -s $(1).new $(1) || cp $(1).new $(1)
 
-.PHONY: all fetch linux-tree kernel modules musl runtime refresh-patches check FORCE
+.PHONY: all fetch linux-tree kernel modules musl runtime busybox rootfs fw dtb card refresh-patches \
+	check source-bundle check-source-bundle FORCE
 
-all: kernel runtime
+all: fw kernel runtime busybox rootfs card
 
 fetch:
 	$(SOURCES) fetch
@@ -126,6 +207,9 @@ kernel: $(KOBJ)/.configured
 	@$(call logged,$(KERNEL_LOG),$(MAKE) $(KBUILD_ARGS) Image modules)
 
 modules: kernel
+
+# What the build of the kernel also makes.
+$(IMAGE) $(GEN_INIT_CPIO): kernel ;
 
 $(MUSL_OBJ)/.inputs: FORCE | fetch
 	@mkdir -p $(@D)
@@ -170,6 +254,113 @@ $(CC_MP1): $(RT_LIB) $(LINUX_DIR)/runtime/mp1.specs.in $(LINUX_DIR)/runtime/mp1-
 
 runtime: $(CC_MP1)
 
+# The headers of the kernel for the userland, in an output directory of their
+# own: the build of the kernel is not touched by it.
+$(HDRS).inputs: FORCE | linux-tree
+	@mkdir -p $(@D)
+	@{ cat $(OUTDIR)/src/linux.stamp; echo '$(CROSS)'; } > $@.new
+	@$(call keep,$@)
+
+$(HDRS)/.installed: $(HDRS).inputs
+	@mkdir -p $(dir $(HDR_LOG)) $(HDRS)
+	@: > $(HDR_LOG)
+	@$(call logged,$(HDR_LOG),$(MAKE) -C $(KSRC) O=$(HDR_OBJ) ARCH=riscv CROSS_COMPILE=$(CROSS) \
+		INSTALL_HDR_PATH=$(HDRS) headers_install)
+	touch $@
+
+# What busybox is made from: the source, the settings, the compiler and its
+# libraries, and the headers.
+$(BB_OBJ)/.inputs: FORCE $(CC_MP1) $(HDRS)/.installed | fetch
+	@mkdir -p $(@D)
+	@{ git -C $(BB_SRC) rev-parse HEAD; git -C $(BB_SRC) status --porcelain; \
+		sha256sum < $(BB_FRAGMENT); sha256sum < $(RT_LIB); sha256sum < $(RT)/mp1.specs; \
+		sha256sum < $(CC_MP1); cat $(HDRS).inputs; $(CROSS)gcc --version | head -n 1; } > $@.new
+	@$(call keep,$@)
+
+# defconfig reads answers from its standard input, which may be closed.
+$(BB_OBJ)/.configured: $(BB_OBJ)/.inputs
+	@mkdir -p $(dir $(BB_LOG))
+	@: > $(BB_LOG)
+	if [ -f $(BB_OBJ)/Makefile ]; then $(BB_ENV) $(MAKE) -C $(BB_OBJ) $(BB_ARGS) clean; fi
+	yes '' | $(BB_ENV) $(MAKE) -C $(BB_SRC) O=$(BB_OBJ) $(BB_ARGS) defconfig >> $(BB_LOG)
+	$(LINUX_DIR)/merge-config.sh $(BB_FRAGMENT) $(BB_OBJ)/.config
+	yes '' | $(BB_ENV) $(MAKE) -C $(BB_OBJ) $(BB_ARGS) oldconfig >> $(BB_LOG)
+	$(LINUX_DIR)/check-config.sh $(BB_FRAGMENT) $(BB_OBJ)/.config
+	touch $@
+
+$(BB_BUILT): $(BB_OBJ)/.configured
+	@$(call logged,$(BB_LOG),$(BB_ENV) $(MAKE) -C $(BB_OBJ) $(BB_ARGS) busybox)
+	@$(call logged,$(BB_LOG),$(BB_ENV) $(MAKE) -C $(BB_OBJ) $(BB_ARGS) busybox.links)
+	touch $@
+
+busybox: $(BB_BUILT)
+
+# The list of the ramdisk, and what it names: it is made again when they change.
+$(ROOTFS_DIR)/.inputs: FORCE $(BB_BUILT) $(SAMPLE) $(GEN_INIT_CPIO) | fetch
+	@mkdir -p $(@D)
+	@$(CPIO_LIST) $(LINUX_DIR)/rootfs/init $(BUSYBOX) $(BB_OBJ)/busybox.links $(SAMPLE) \
+		$(ROOTFS_LICENSES) > $(@D)/list.new
+	@$(call keep,$(@D)/list)
+	@{ sha256sum < $(@D)/list; awk '$$1 == "file" { print $$3 }' $(@D)/list | xargs sha256sum; \
+		sha256sum < $(GEN_INIT_CPIO); git -C $(LINUX_DIR)/linux log -1 --format=%ct; } > $@.new
+	@$(call keep,$@)
+
+$(ROOTFS): $(ROOTFS_DIR)/.inputs
+	$(GEN_INIT_CPIO) -t "$$(git -C $(LINUX_DIR)/linux log -1 --format=%ct)" $(ROOTFS_DIR)/list > $(ROOTFS_DIR)/rootfs.cpio
+	gzip -n -9 -c $(ROOTFS_DIR)/rootfs.cpio > $@.new
+	mv $@.new $@
+
+rootfs: $(ROOTFS)
+
+fw:
+	$(MAKE) -C $(ROOT)/fw/mp1-bootloader OUT=$(FW_OUT) $(FW_ARGS)
+	$(MAKE) -C $(ROOT)/fw/mp1-sbi OUT=$(FW_OUT) $(FW_ARGS)
+	@mkdir -p $(BOOTROM_DIR)
+	@for f in $(BOOTROM_SOURCES); do \
+		cmp -s $$f $(BOOTROM_DIR)/$$(basename $$f) || cp $$f $(BOOTROM_DIR)/ || exit 1; \
+	done
+	PATH="$(patsubst %/,%,$(dir $(PYTHON))):$$PATH" $(MAKE) -C $(BOOTROM_DIR) CROSS=$(CROSS)
+
+# Made by the rule of fw, and looked at again after it.
+$(FW_FILES): fw ;
+
+$(CARD_DIR)/.options: FORCE
+	@mkdir -p $(@D)
+	@echo 'PCIE=$(PCIE) GPU=$(GPU)' > $@.new
+	@$(call keep,$@)
+
+# The tree of the loader, with the devices of the settings turned on.
+$(CARD_DIR)/mp1.dtb: $(FW_OUT)/mp1.dtb $(CARD_DIR)/.options
+	cp $(FW_OUT)/mp1.dtb $@.new
+	$(if $(filter 1,$(PCIE)),fdtput -t s $@.new /soc/pcie@30000000 status okay)
+	$(if $(filter 1,$(GPU)),fdtput -t s $@.new /soc/gpu@20000000 status okay)
+	mv $@.new $@
+
+dtb: $(CARD_DIR)/mp1.dtb
+
+# The configuration of the loader: the kernel, then one argument a line.
+$(CARD_DIR)/zedbsd.cfg: FORCE
+	@mkdir -p $(@D)
+	@set -f; printf '%s\n' kernel=Image $$CARD_CMDLINE > $@.new
+	@$(call keep,$@)
+
+$(CARD_PATH): $(FW_FILES) $(CARD_DIR)/mp1.dtb $(CARD_DIR)/zedbsd.cfg $(IMAGE) $(ROOTFS) $(CARD_TOOL) $(STAGE_TOOL)
+	$(PYTHON) $(CARD_TOOL) disk $(CARD_ARGS) $@
+
+card: $(CARD_PATH)
+
+# The sources of what the image holds.
+$(OUTDIR)/source-bundle.deps: FORCE $(RT_LIB)
+	@$(CROSS)gcc $(USER_ARCH) -ffreestanding -nostdinc -isystem $(MUSL)/include \
+		-isystem "$$($(CROSS)gcc -print-file-name=include)" -I$(ZEDBSD) -MM $(RT_SOURCES) > $@.new
+	@$(call keep,$@)
+
+source-bundle: $(BB_BUILT) $(KOBJ)/.configured $(OUTDIR)/source-bundle.deps
+	$(PYTHON) $(LINUX_DIR)/source-bundle.py write $(BUNDLE_ARGS)
+
+check-source-bundle: source-bundle
+	$(PYTHON) $(LINUX_DIR)/source-bundle.py check $(BUNDLE_ARGS)
+
 # A program made with the compiler, which calls the runtime.
 $(SAMPLE): $(LINUX_DIR)/tests/sample.c $(CC_MP1)
 	@mkdir -p $(@D)
@@ -178,13 +369,16 @@ $(SAMPLE): $(LINUX_DIR)/tests/sample.c $(CC_MP1)
 	@$(call logged,$(@D)/build.log,$(CC_MP1) -O2 -Wall -Wextra -pthread $< -o $@)
 
 # The last line fails on a warning of the builds above, and on a missing log.
-check: kernel runtime $(SAMPLE)
+# The build of busybox warns in its own sources, so its log is not looked at.
+check: kernel runtime $(SAMPLE) busybox rootfs card
 	$(LINUX_DIR)/tests/test-sources.sh $(OUTDIR)/tests
 	PYTHON=$(PYTHON) $(LINUX_DIR)/tests/test-checks.sh $(OUTDIR)/tests $(CROSS) $(KERNEL_CONFIG) $(KOBJ)/.config
 	$(LINUX_DIR)/check-config.sh $(KERNEL_CONFIG) $(KOBJ)/.config
 	$(PYTHON) $(NO_COMPRESSED) $(addprefix --data ,$(VMLINUX_DATA)) $(KOBJ)/vmlinux
 	$(CHECK_OBJECTS) --tree $(KOBJ) $(addprefix --section ,$(VMLINUX_DATA))
-	$(PYTHON) $(NO_COMPRESSED) $(KOBJ)/arch/riscv/kernel/vdso/vdso.so $(SAMPLE)
+	$(PYTHON) $(NO_COMPRESSED) $(KOBJ)/arch/riscv/kernel/vdso/vdso.so $(SAMPLE) $(BUSYBOX)
 	find $(KOBJ) -name '*.ko' -print0 | xargs -0 -r $(PYTHON) $(NO_COMPRESSED)
 	$(CHECK_OBJECTS) $(MUSL)/lib/libc.a $(MUSL)/lib/crt1.o $(MUSL)/lib/crti.o $(MUSL)/lib/crtn.o $(RT_LIB)
-	grep -i 'warning:' $(KERNEL_LOG) $(RT)/build.log $(dir $(SAMPLE))build.log; test $$? -eq 1
+	$(LINUX_DIR)/check-config.sh $(BB_FRAGMENT) $(BB_OBJ)/.config
+	$(PYTHON) $(CARD_TOOL) check $(CARD_ARGS) $(CARD_PATH)
+	grep -i 'warning:' $(KERNEL_LOG) $(HDR_LOG) $(RT)/build.log $(dir $(SAMPLE))build.log; test $$? -eq 1

@@ -8,11 +8,13 @@
 /*
  * A program that mp1-linux-cc builds and that calls the functions of the
  * compiler runtime: the bit counts, the division of 128-bit integers, the
- * conversions between those and floating point, and the arithmetic of long
+ * conversions between those and floating point, the multiplication and
+ * division of complex numbers, integer powers and the arithmetic of long
  * double.  It runs on mp1, not on the host, and checks every value against
  * one worked out by hand: the status is 0 when all agree.
  */
 
+#include <complex.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -93,6 +95,51 @@ static void conversions(void)
 	expect("long double to unsigned __int128", (unsigned __int128)quad == unsigned_value);
 }
 
+/*
+ * (1+2i)(3+4i) = -5+10i, and dividing that by 3+4i gives 1+2i back; every step
+ * of both is exact.  An infinity times a finite number that is not zero is an
+ * infinity (ISO C Annex G), which the ordinary formulas turn into NaNs that the
+ * multiplication has to repair.
+ */
+static void complex_arithmetic(void)
+{
+	volatile float _Complex single_a = 1.0f + 2.0f * I;
+	volatile float _Complex single_b = 3.0f + 4.0f * I;
+	volatile double _Complex twice_a = 1.0 + 2.0 * I;
+	volatile double _Complex twice_b = 3.0 + 4.0 * I;
+	volatile double _Complex infinite = CMPLX(__builtin_inf(), __builtin_inf());
+	volatile double _Complex one = CMPLX(1.0, 0.0);
+	float _Complex single_product = single_a * single_b;
+	double _Complex twice_product = twice_a * twice_b;
+	float _Complex single_quotient = single_product / single_b;
+	double _Complex twice_quotient = twice_product / twice_b;
+	double _Complex repaired = infinite * one;
+
+	expect("product of float complex", crealf(single_product) == -5.0f && cimagf(single_product) == 10.0f);
+	expect("quotient of float complex", crealf(single_quotient) == 1.0f && cimagf(single_quotient) == 2.0f);
+	expect("product of double complex", creal(twice_product) == -5.0 && cimag(twice_product) == 10.0);
+	expect("quotient of double complex", creal(twice_quotient) == 1.0 && cimag(twice_quotient) == 2.0);
+	expect("an infinite product", __builtin_isinf(creal(repaired)) || __builtin_isinf(cimag(repaired)));
+}
+
+/* 3^5 = 243, 2^-3 = 1/8, (-2)^3 = -8 and 1.5^4 = 81/16 are exact. */
+static void powers(void)
+{
+	volatile double three = 3.0;
+	volatile double two = 2.0;
+	volatile double minus = -2.0;
+	volatile float half_more = 1.5f;
+	volatile int five = 5;
+	volatile int minus_three = -3;
+	volatile int cube = 3;
+	volatile int four = 4;
+
+	expect("3 to the 5th", __builtin_powi(three, five) == 243.0);
+	expect("2 to the -3rd", __builtin_powi(two, minus_three) == 0.125);
+	expect("-2 to the 3rd", __builtin_powi(minus, cube) == -8.0);
+	expect("1.5 to the 4th in float", __builtin_powif(half_more, four) == 5.0625f);
+}
+
 static void *count_in_thread(void *argument)
 {
 	int *count = argument;
@@ -110,6 +157,8 @@ int main(void)
 	bits();
 	division();
 	conversions();
+	complex_arithmetic();
+	powers();
 	expect("long double arithmetic", three * three == 9.0L && three / three == 1.0L);
 
 	if (pthread_create(&thread, NULL, count_in_thread, &count) != 0 || pthread_join(thread, NULL) != 0)
