@@ -102,6 +102,16 @@ busybox and the links to its programs, `/usr/bin/mp1-sample` (`tests/sample.c`,
 which checks the compiler runtime) and the license texts in
 `/usr/share/licenses/`.
 
+## Ethernet
+
+The Ethernet MAC of `mp1` is built into the kernel, and its interface is
+`eth0`.  The management pins of the PHY are not wired to the chip, so the link
+is taken as always up at 1000 Mbit/s full duplex: a pulled cable is not
+noticed, and a partner that does not run at 1000 Mbit/s does not work.  The MTU
+is 1500, and there are no checksum or segmentation offloads.  The address is
+the one the boot loader writes into the device tree, or a random one if there
+is none.
+
 ## The card
 
 `card.img` has a GPT, the loader before the first partition and one FAT32
