@@ -277,6 +277,12 @@ if {[info procs board_post_opt] ne ""} {
 	board_post_opt $root $topdir $top $out
 }
 place_design -directive $d_place
+# Measurement: the state right after the placement
+report_utilization -file [file join $out placed_utilization.rpt]
+report_utilization -hierarchical -hierarchical_depth 6 -file [file join $out placed_utilization_hier.rpt]
+report_control_sets -verbose -file [file join $out placed_control_sets.rpt]
+write_checkpoint -force [file join $out placed.dcp]
+puts "vivado-build: placed reports written"
 
 if {[file exists [file join $topdir verify_constraints.tcl]]} {
 	if {[info procs mp1_check_sdio_iob] eq ""} {
