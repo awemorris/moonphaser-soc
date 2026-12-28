@@ -9,9 +9,10 @@
  * The filling of a device tree without changing its shape.
  *
  * The tree is written with places of the right size already in it: a
- * /chosen/bootargs of zeros, two 8-byte initrd properties and the 4-byte
- * clock rates of the harts, the peripheral clock and the serial port.  Only
- * their values are overwritten, so no offset and no size of the tree changes.
+ * /chosen/bootargs of zeros, two 8-byte initrd properties, the 4-byte clock
+ * rates of the harts, the peripheral clock and the serial port, and a 6-byte
+ * local-mac-address of zeros for the Ethernet address.  Only their values are
+ * overwritten, so no offset and no size of the tree changes.
  * The tree comes from the card, so it is checked before it is read, and all
  * the places are checked before the first byte is written.  The walk that
  * finds one of them stops where it finds it, so the written tree is then
@@ -33,6 +34,7 @@
 #define FDT_CPUS_PATH			"/cpus"
 #define FDT_PERIPHERAL_PATH		"/clock-periph"
 #define FDT_SERIAL_PATH			"/soc/serial@10000000"
+#define FDT_ETHERNET_PATH		"/soc/ethernet@10040000"
 #define FDT_CPUS_NODE			"cpus"
 #define FDT_CPU_NODE			"cpu"
 #define FDT_BOOTARGS			"bootargs"
@@ -40,6 +42,7 @@
 #define FDT_INITRD_END			"linux,initrd-end"
 #define FDT_TIMEBASE			"timebase-frequency"
 #define FDT_CLOCK			"clock-frequency"
+#define FDT_ETHERNET_ADDRESS		"local-mac-address"
 
 /*
  * The nodes open in a walk while it is in /cpus, and while it is in a cpu
@@ -71,19 +74,21 @@ struct fdt_rate_places {
 static int fdt_find(const uint8_t *tree, const char *node, const char *property, struct zbl_fdt_property *found);
 static int fdt_check_value(const struct zbl_fdt_property *found, uint32_t needed, uint32_t bytes, const char *missing, const char *wrong_size, struct mp1_fdt_error *error);
 static int fdt_rate_believed(uint32_t hz);
+static int fdt_takes_address(const struct zbl_fdt_property *found);
 static int fdt_check_rates(const uint8_t *tree, const struct mp1_fdt_values *values, struct fdt_rate_places *places, struct mp1_fdt_error *error);
 static int fdt_write_rates(uint8_t *tree, const struct mp1_fdt_values *values, const struct fdt_rate_places *places, struct mp1_fdt_rates *rates, struct mp1_fdt_error *error);
 static int fdt_walk_cpus(const uint8_t *tree, uint8_t *writable, uint32_t hz, uint32_t *differs, struct mp1_fdt_error *error);
 static void fdt_write_rate(uint8_t *tree, const struct zbl_fdt_property *found, uint32_t hz, uint32_t *differs);
 static void fdt_refuse(struct mp1_fdt_error *error, const char *how);
 static void fdt_write_address(uint8_t *tree, const struct zbl_fdt_property *found, uint64_t address);
+static void fdt_write_ethernet_address(uint8_t *tree, const struct zbl_fdt_property *found, const uint8_t *address);
 static int fdt_readable(const uint8_t *tree, size_t bytes);
 static int fdt_list_apart(const uint8_t *tree);
 static int fdt_overlaps(uint64_t first, uint64_t end, uint32_t offset, uint32_t bytes);
 
 /*
- * Checks a device tree and writes the command line, the ramdisk's range and
- * the clock rates into it.
+ * Checks a device tree and writes the command line, the ramdisk's range, the
+ * clock rates and the Ethernet address into it.
  */
 int
 mp1_fdt_fill(
@@ -91,17 +96,20 @@ mp1_fdt_fill(
 	size_t bytes,
 	const struct mp1_fdt_values *values,
 	struct mp1_fdt_rates *rates,
+	uint32_t *address_written,
 	struct mp1_fdt_error *error)
 {
 	struct fdt_rate_places places;
 	struct zbl_fdt_property arguments;
 	struct zbl_fdt_property start;
 	struct zbl_fdt_property end;
+	struct zbl_fdt_property ethernet;
 	uint8_t *text;
 	uint64_t address;
 	uint32_t index;
 	int status;
 	int sound;
+	int takes_address;
 
 	/* Refuses bytes that are not a tree whose blocks lie inside them. */
 	status = zbl_fdt_check(tree, bytes);
@@ -155,6 +163,18 @@ mp1_fdt_fill(
 	if (status != MP1_FDT_OK)
 		return MP1_FDT_FAILED;
 
+	/* Finds the place of the Ethernet address; a tree may have none. */
+	sound = fdt_find(tree, FDT_ETHERNET_PATH, FDT_ETHERNET_ADDRESS, &ethernet);
+	if (!sound) {
+		fdt_refuse(error, "damaged device tree");
+		return MP1_FDT_FAILED;
+	}
+
+	/* Only a place of zeros takes it, so that an address the tree gives stays. */
+	takes_address = 0;
+	if (values->ethernet_address != NULL)
+		takes_address = fdt_takes_address(&ethernet);
+
 	/* Writes the command line, and zeros over the rest of its room. */
 	text = tree + (arguments.value - tree);
 	for (index = 0U; index < arguments.length; index++) {
@@ -181,6 +201,13 @@ mp1_fdt_fill(
 	if (status != MP1_FDT_OK)
 		return MP1_FDT_FAILED;
 
+	/* Writes the Ethernet address into a place that takes it. */
+	*address_written = 0U;
+	if (takes_address) {
+		fdt_write_ethernet_address(tree, &ethernet, values->ethernet_address);
+		*address_written = 1U;
+	}
+
 	/* Refuses a tree the firmware could not read as it now stands. */
 	sound = fdt_readable(tree, bytes);
 	if (!sound) {
@@ -188,7 +215,7 @@ mp1_fdt_fill(
 		return MP1_FDT_FAILED;
 	}
 
-	/* Succeeded: the tree names the command line, the ramdisk and the clocks. */
+	/* Succeeded: the tree names what there was to write. */
 	return MP1_FDT_OK;
 }
 
@@ -256,6 +283,29 @@ fdt_rate_believed(
 		return 0;
 
 	/* Succeeded: it is a rate. */
+	return 1;
+}
+
+/* Tells whether a tree's property can take an Ethernet address. */
+static int
+fdt_takes_address(
+	const struct zbl_fdt_property *found)
+{
+	uint32_t index;
+
+	/* A tree without the property, or with another size, takes none. */
+	if (found->value == NULL)
+		return 0;
+	if (found->length != MP1_ETHERNET_ADDRESS_BYTES)
+		return 0;
+
+	/* A byte that is not zero is an address the tree already gives. */
+	for (index = 0U; index < MP1_ETHERNET_ADDRESS_BYTES; index++) {
+		if (found->value[index] != 0U)
+			return 0;
+	}
+
+	/* Succeeded: the place is empty. */
 	return 1;
 }
 
@@ -544,6 +594,22 @@ fdt_write_address(
 	/* The property's value inside the tree, which the caller owns. */
 	place = tree + (found->value - tree);
 	zbl_fdt_put_be64(place, address);
+}
+
+/* Writes an Ethernet address into a property that takes one. */
+static void
+fdt_write_ethernet_address(
+	uint8_t *tree,
+	const struct zbl_fdt_property *found,
+	const uint8_t *address)
+{
+	uint8_t *place;
+	uint32_t index;
+
+	/* The property's value inside the tree, which the caller owns. */
+	place = tree + (found->value - tree);
+	for (index = 0U; index < MP1_ETHERNET_ADDRESS_BYTES; index++)
+		place[index] = address[index];
 }
 
 /*

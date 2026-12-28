@@ -13,11 +13,19 @@
  * This file is the part that touches the machine: the reads of the card, the
  * clock rate registers, the memory, the console and the jump.  The console is
  * slow, so it says only one line before each file is read, one when it starts
- * the firmware, why it stopped, and what needs saying of the partition table
- * and of the clock rates.
+ * the firmware, why it stopped, and what needs saying of the partition table,
+ * of the clock rates and of the Ethernet address it gave the tree.
  */
 
 #include "boot-plan.h"
+
+/*
+ * The first two bytes of the Ethernet address the loader makes: 0x02 marks an
+ * address as locally administered and not a group's, and 0x4d ('M') says whose
+ * it is.
+ */
+#define STAGE2_ADDRESS_LOCAL		0x02U
+#define STAGE2_ADDRESS_VENDOR		0x4DU
 
 /* Enters the SBI firmware (stage2.S); it does not return. */
 void mp1_enter_firmware(uint64_t firmware, uint64_t device_tree) __attribute__((noreturn));
@@ -44,6 +52,8 @@ static int stage2_read(void *context, uint64_t lba, uint32_t blocks, void *buffe
 static void *stage2_memory(void *context, uint64_t physical, uint64_t bytes);
 static void stage2_note(void *context, const char *what, uint64_t bytes);
 static void stage2_check_record(const struct mp1_record *record);
+static int stage2_make_address(const uint32_t *cid, uint8_t *address);
+static void stage2_put_address(const uint8_t *address);
 static void stage2_stop(const struct mp1_boot_failure *failure) __attribute__((noreturn));
 static void stage2_put_numbers(const struct mp1_boot_failure *failure, const char *how);
 static void stage2_put_skipped(void);
@@ -59,6 +69,7 @@ mp1_stage2_main(
 	struct mp1_boot_target target;
 	struct mp1_boot_failure failure;
 	int status;
+	int has_address;
 
 	/* Refuses a record that stage 1 did not write, then takes the card over. */
 	stage2_check_record(record);
@@ -76,6 +87,12 @@ mp1_stage2_main(
 	target.cpu_hz = mp1_read32(MP1_SYSREGS_CPU_HZ);
 	target.peripheral_hz = mp1_read32(MP1_SYSREGS_PERIPH_HZ);
 
+	/* Each card has an Ethernet address of its own, made from its CID. */
+	target.has_ethernet_address = 0U;
+	has_address = stage2_make_address(record->cid, target.ethernet_address);
+	if (has_address)
+		target.has_ethernet_address = 1U;
+
 	/* Loads the system from the card. */
 	status = mp1_boot_load(&stage2_state, &target, &failure);
 
@@ -90,6 +107,10 @@ mp1_stage2_main(
 	/* Says which clock rates of the device tree are not the built ones. */
 	stage2_put_rate(stage2_state.rates.cpu, "timebase", target.cpu_hz);
 	stage2_put_rate(stage2_state.rates.peripheral, "peripheral clock", target.peripheral_hz);
+
+	/* Says which Ethernet address the device tree got, if it got one. */
+	if (stage2_state.ethernet_written != 0U)
+		stage2_put_address(target.ethernet_address);
 
 	/* Gives the machine to the firmware. */
 	mp1_uart_puts("loader: starting\n");
@@ -160,6 +181,60 @@ stage2_check_record(
 		mp1_stop(MP1_LED_STAGE2, "record", "unknown version");
 	if (record->size != (uint32_t)sizeof(*record))
 		mp1_stop(MP1_LED_STAGE2, "record", "bad size");
+}
+
+/*
+ * Makes the Ethernet address of the card in the slot from its CID: 02:4d and
+ * the CRC-32 of the CID, from its highest byte down.  Returns 0 when the card
+ * has no serial number to tell it from others, and then there is no address.
+ */
+static int
+stage2_make_address(
+	const uint32_t *cid,
+	uint8_t *address)
+{
+	uint32_t serial;
+	uint32_t crc;
+
+	/* The product serial number is bits 55:24 of the CID. */
+	serial = ((cid[1] & 0x00FFFFFFU) << 8) | (cid[0] >> 24);
+	if (serial == 0U)
+		return 0;
+
+	/*
+	 * The words are checked in little-endian order, the low byte first.  Two
+	 * cards that differ only in their serial numbers, which are 32 bits next
+	 * to each other, get two different checksums.
+	 */
+	crc = mp1_crc32(cid, MP1_CID_WORDS * sizeof(cid[0]));
+	address[0] = STAGE2_ADDRESS_LOCAL;
+	address[1] = STAGE2_ADDRESS_VENDOR;
+	address[2] = (uint8_t)(crc >> 24);
+	address[3] = (uint8_t)(crc >> 16);
+	address[4] = (uint8_t)(crc >> 8);
+	address[5] = (uint8_t)crc;
+
+	/* Succeeded: address holds the card's address. */
+	return 1;
+}
+
+/* Writes "loader: Ethernet address xx:xx:xx:xx:xx:xx". */
+static void
+stage2_put_address(
+	const uint8_t *address)
+{
+	static const char digits[] = "0123456789abcdef";
+	uint32_t index;
+
+	/* Two digits a byte, colons between the bytes. */
+	mp1_uart_puts("loader: Ethernet address ");
+	for (index = 0U; index < MP1_ETHERNET_ADDRESS_BYTES; index++) {
+		if (index != 0U)
+			mp1_uart_putc(':');
+		mp1_uart_putc(digits[address[index] >> 4]);
+		mp1_uart_putc(digits[address[index] & 15U]);
+	}
+	mp1_uart_puts("\n");
 }
 
 /* Writes the lines of a failure, shows its code and waits. */

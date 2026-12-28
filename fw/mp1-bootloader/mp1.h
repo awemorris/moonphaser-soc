@@ -103,9 +103,12 @@
 #define MP1_STAGE2_HEADER_BYTES		64U
 #define MP1_STAGE2_HEADER_CRC_BYTES	60U
 
-/* The record stage 1 hands to stage 2: magic "MPH1", version 1. */
+/* The record stage 1 hands to stage 2: magic "MPH1", version 2. */
 #define MP1_RECORD_MAGIC		0x3148504DU
-#define MP1_RECORD_VERSION		1U
+#define MP1_RECORD_VERSION		2U
+
+/* The 32-bit words of the card's identification register (CID). */
+#define MP1_CID_WORDS			4U
 
 /* The LED codes of the two stages; each names what stopped the boot. */
 #define MP1_LED_STAGE1_SD		0xB1U
@@ -137,7 +140,8 @@ struct mp1_stage2_header {
 
 /*
  * What stage 1 learned about the card and passes to stage 2 in memory, so that
- * stage 2 goes on without initializing the card again.
+ * stage 2 goes on without initializing the card again.  cid is as in struct
+ * mp1_sd_card.
  */
 struct mp1_record {
 	uint32_t magic;
@@ -146,17 +150,21 @@ struct mp1_record {
 	uint32_t block_addressed;
 	uint32_t rca;
 	uint32_t copy;
+	uint32_t cid[MP1_CID_WORDS];
 };
 
 /*
- * A card that has been initialized: how it is addressed, its relative address
- * and what the controller was told last.
+ * A card that has been initialized: how it is addressed, its relative address,
+ * what the controller was told last and the card's identification.  cid[0]
+ * holds bits 31:0 of the CID with its CRC7 and end bit (bits 7:0) cleared, up
+ * to cid[3] with bits 127:96.  Only mp1_sd_init() reads it from the card.
  */
 struct mp1_sd_card {
 	uint32_t block_addressed;
 	uint32_t rca;
 	uint32_t control;
 	uint32_t clock_hz;
+	uint32_t cid[MP1_CID_WORDS];
 };
 
 /* The outcome of an SD call; every value but OK is a failure. */

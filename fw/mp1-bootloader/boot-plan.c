@@ -482,7 +482,7 @@ boot_place_device_tree(
 	if (status != MP1_BOOT_OK)
 		return MP1_BOOT_FAILED;
 
-	/* Takes the command line the parser built, the ramdisk's range and the clock rates. */
+	/* Takes the command line the parser built, the ramdisk's range, the clock rates and the address. */
 	values.command_line = state->config.parameter_record.text;
 	values.command_line_bytes = state->config.parameter_record.length;
 	values.has_ramdisk = state->has_ramdisk;
@@ -494,9 +494,12 @@ boot_place_device_tree(
 	}
 	values.cpu_hz = target->cpu_hz;
 	values.peripheral_hz = target->peripheral_hz;
+	values.ethernet_address = NULL;
+	if (target->has_ethernet_address != 0U)
+		values.ethernet_address = target->ethernet_address;
 
 	/* Fills the tree where it lies. */
-	status = mp1_fdt_fill(tree, state->device_tree.size, &values, &state->rates, &error);
+	status = mp1_fdt_fill(tree, state->device_tree.size, &values, &state->rates, &state->ethernet_written, &error);
 	if (status != MP1_FDT_OK) {
 		if (error.counted == 0U) {
 			boot_fail(failure, MP1_LED_DEVICE_TREE, MP1_DEVICE_TREE_PATH, error.how);

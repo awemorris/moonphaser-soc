@@ -31,6 +31,7 @@ mp1_stage1_main(void)
 	struct mp1_sd_card card;
 	const char *failure;
 	uint32_t copy;
+	uint32_t index;
 	int error;
 
 	/* Nothing may write to memory by itself while it is filled. */
@@ -63,6 +64,8 @@ mp1_stage1_main(void)
 	record->block_addressed = card.block_addressed;
 	record->rca = card.rca;
 	record->copy = copy;
+	for (index = 0U; index < MP1_CID_WORDS; index++)
+		record->cid[index] = card.cid[index];
 
 	/* Enters the image just checked. */
 	header = (const struct mp1_stage2_header *)MP1_STAGE2_LOAD;

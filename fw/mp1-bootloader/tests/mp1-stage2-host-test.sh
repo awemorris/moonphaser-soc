@@ -133,7 +133,15 @@ BUILT = (200000000, 100000000)
 LOADED = (300000000, 150000000)
 
 
-def tree(name, bootargs, initrd, rates=BUILT, timebase=True):
+def address(serial):
+    """The Ethernet address the loader makes for the test's card CID with a serial number."""
+    cid = (((serial & 0xff) << 24) | 0x01a500, 0x80000000 | (serial >> 8), 0x43333247, 0x03534453)
+    return bytes([0x02, 0x4d]) + struct.pack(">I", zlib.crc32(struct.pack("<4I", *cid)))
+
+
+def tree(name, bootargs, initrd, rates=BUILT, timebase=True, ethernet=bytes(6)):
+    # ethernet is the value of the node's local-mac-address, b"" for a node
+    # without one, or None for no node.
     cpu, peripheral = rates
     lines = ["/dts-v1/;", "/ {", "\t#address-cells = <2>;", "\t#size-cells = <2>;", "\tchosen {"]
     if bootargs is not None:
@@ -149,7 +157,14 @@ def tree(name, bootargs, initrd, rates=BUILT, timebase=True):
         lines += ["\t\tcpu@%d {" % hart, "\t\t\treg = <%d>;" % hart, "\t\t\tclock-frequency = <%d>;" % cpu,
                   "\t\t};"]
     lines += ["\t};", "\tclock-periph {", "\t\tclock-frequency = <%d>;" % peripheral, "\t};",
-              "\tsoc {", "\t\tserial@10000000 {", "\t\t\tclock-frequency = <%d>;" % peripheral, "\t\t};", "\t};",
+              "\tsoc {", "\t\tserial@10000000 {", "\t\t\tclock-frequency = <%d>;" % peripheral, "\t\t};"]
+    if ethernet is not None:
+        lines.append("\t\tethernet@10040000 {")
+        lines.append("\t\t\tphy-mode = \"gmii\";")
+        if ethernet:
+            lines.append("\t\t\tlocal-mac-address = [%s];" % " ".join("%02x" % byte for byte in ethernet))
+        lines.append("\t\t};")
+    lines += ["\t};",
               "\tmemory@80000000 {", "\t\tdevice_type = \"memory\";",
               "\t\treg = <0x0 0x80000000 0x0 0x40000000>;", "\t};", "};", ""]
     source = os.path.join(files, name + ".dts")
@@ -176,6 +191,15 @@ tree("expected", room(COMMAND, 3072), used, LOADED)
 tree("expected-kept", room(COMMAND, 3072), used)
 tree("expected-cpu-only", room(COMMAND, 3072), used, (LOADED[0], BUILT[1]))
 tree("expected-noramdisk", room(COMMAND, 3072), empty, LOADED)
+# Cards whose serial numbers differ in one bit get two addresses; a tree gives
+# the address a place, has one already, or has none.
+assert address(0x12345678) != address(0x12345679)
+tree("expected-address-a", room(COMMAND, 3072), used, LOADED, ethernet=address(0x12345678))
+tree("expected-address-b", room(COMMAND, 3072), used, LOADED, ethernet=address(0x12345679))
+for name, ethernet in (("address-set", bytes([0, 0, 0, 0, 0, 1])), ("noethernet", None), ("noaddress", b""),
+                       ("address8", bytes(8))):
+    tree(name, bytes(3072), old, ethernet=ethernet)
+    tree("expected-" + name, room(COMMAND, 3072), used, LOADED, ethernet=ethernet)
 tree("notimebase", bytes(3072), (old[0], old[1]), timebase=False)
 tree("nobootargs", None, empty)
 tree("short", bytes(58), empty)
@@ -273,7 +297,7 @@ done
 out="$work/console"
 mkdir -p "$out" || exit 2
 objects=""
-for source in $core "$loader/stage2.c"; do
+for source in $core "$loader/stage2.c" "$loader/crc32.c"; do
 	object="$out/$(basename "$source" .c).o"
 	timeout 300 gcc $warnings -fsanitize=undefined -fno-sanitize-recover=all -DMP1_CONSOLE_TEST $includes \
 		-c "$source" -o "$object" || fail "console: compile $source"

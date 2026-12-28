@@ -49,7 +49,8 @@
  * physical memory at physical can be written, or NULL when there is no such
  * memory.  note() is told of each file of the system before it is read.
  * cpu_hz and peripheral_hz are the clock rates the SoC reports, which go into
- * the device tree when they are believed.
+ * the device tree when they are believed.  has_ethernet_address says that
+ * ethernet_address is an address to give the tree.
  */
 struct mp1_boot_target {
 	int (*read)(void *context, uint64_t lba, uint32_t blocks, void *buffer);
@@ -60,6 +61,8 @@ struct mp1_boot_target {
 	void *note_context;
 	uint32_t cpu_hz;
 	uint32_t peripheral_hz;
+	uint32_t has_ethernet_address;
+	uint8_t ethernet_address[MP1_ETHERNET_ADDRESS_BYTES];
 };
 
 /*
@@ -108,11 +111,12 @@ struct mp1_boot_skipped {
  * It is about 11 KiB, so the caller keeps it in bss rather than on the stack;
  * it needs no initialization, because mp1_boot_load() fills what it uses.
  *
- * backup_gpt, skipped_count and rates are for the report after the load:
- * whether the backup GPT was used, how many partitions were passed over, of
- * which skipped keeps the first ones, and, after a load that succeeded, what
- * became of the clock rates in the device tree.  skipped_count is 0 when a
- * partition was taken.
+ * backup_gpt, skipped_count, rates and ethernet_written are for the report
+ * after the load: whether the backup GPT was used, how many partitions were
+ * passed over, of which skipped keeps the first ones, and, after a load that
+ * succeeded, what became of the clock rates in the device tree and whether the
+ * Ethernet address was written into it.  skipped_count is 0 when a partition
+ * was taken.
  */
 struct mp1_boot_state {
 	struct zbl_fat32_volume volume;
@@ -133,14 +137,15 @@ struct mp1_boot_state {
 	struct mp1_boot_skipped skipped[MP1_BOOT_SKIPPED_MAX];
 	uint32_t skipped_count;
 	struct mp1_fdt_rates rates;
+	uint32_t ethernet_written;
 };
 
 /*
  * Loads the SBI firmware, the device tree, the kernel and the ramdisk from the
  * boot FAT32 partition of the card into the places of the memory map, and
- * fills the tree's command line, ramdisk range and clock rates.  The partition
- * is the first FAT32 one of an MBR, or of a GPT the first that holds the
- * configuration.
+ * fills the tree's command line, ramdisk range, clock rates and Ethernet
+ * address.  The partition is the first FAT32 one of an MBR, or of a GPT the
+ * first that holds the configuration.
  * On MP1_BOOT_FAILED, failure says why.
  */
 int mp1_boot_load(struct mp1_boot_state *state, const struct mp1_boot_target *target, struct mp1_boot_failure *failure);

@@ -144,9 +144,18 @@ writes into the tree the card carries, without changing its size:
   node's `clock-frequency`, and the peripheral clock into `clock-frequency` of
   `/clock-periph` and of `/soc/serial@10000000`.  A register that reads below
   10 MHz or above 1 GHz is not written and the tree's value stays; the
-  properties must be there, except the serial port's.
+  properties must be there, except the serial port's;
+- an Ethernet address into `/soc/ethernet@10040000` `local-mac-address`, only
+  when the property is there with six bytes of zero.  The address is `02:4d`
+  followed by the CRC-32 of the SD card's identification register (CID), from
+  its highest byte down, so that two boards with cards written from the same
+  image have different ones; it goes with the card to another board.  A card
+  whose CID has serial number 0 gives no address, and the zeros stay.  To set
+  an address of your own, write it, not zero, into the tree.
 
-A tree of your own needs those places.  The peripheral clock has to stay
+A tree of your own needs those places, except the Ethernet address's: without
+it, or with a property of another size, nothing is written and the loader
+goes on.  The peripheral clock has to stay
 100 MHz, which the boot ROM assumes for the serial port and the card.  The
 firmware then adds a memory reservation of the memory it takes.
 
@@ -227,8 +236,8 @@ then reads stage 2: the header first, whose checksum is verified before
 anything in it is used, then the rest, whose CRC-32 is verified.  If the slot
 at block 96 is bad, the copy at block 1056 is tried.  It enters stage 2 with
 the address of a record in `a0`: the magic "MPH1", a version, the size,
-whether the card is addressed by block, the card's relative address, and which
-copy was used.  Stage 2 goes on with the card without initializing it again.
+whether the card is addressed by block, the card's relative address, which
+copy was used, and the card's identification register (CID).  Stage 2 goes on with the card without initializing it again.
 The time limits and the card clock follow the CPU and peripheral clock rates
 that the system registers report.  `stage2-probe.c` is a small stand-in for
 stage 2 that only reports what stage 1 passed to it, for testing stage 1.
@@ -245,7 +254,8 @@ It finds every file and checks every size before the first long read.  The
 tree is checked to its end after it is written, so that a damaged one stops
 the loader here and not the firmware.  Stage 2 says on the console when it
 wrote a clock rate the tree did not have (`timebase 300000000 Hz`,
-`peripheral clock 150000000 Hz`) and when a register is out of range.  Then it
+`peripheral clock 150000000 Hz`) and when a register is out of range, and the
+Ethernet address when it wrote one (`Ethernet address 02:4d:..`).  Then it
 enters the firmware at 0x80000000 with 0 in `a0` and `a2` and the device
 tree's address in `a1`.
 

@@ -16,7 +16,7 @@
  * firmware adds the reservation of the memory it takes.
  *
  * The boot loader writes the clock rates the SoC reports over the
- * frequencies here.
+ * frequencies here, and an Ethernet address into the Ethernet node.
  */
 
 /* dtc cannot repeat a byte, so the zeros of bootargs' room are built up. */
@@ -209,6 +209,11 @@
 			phy-mode = "gmii";
 			/* The PHY's management pins are not wired to the chip. */
 			lumiere,no-mdio;
+			/*
+			 * The loader writes an address made from the SD card's
+			 * identification here; an address other than zero is kept.
+			 */
+			local-mac-address = [00 00 00 00 00 00];
 			status = "okay";
 		};
 

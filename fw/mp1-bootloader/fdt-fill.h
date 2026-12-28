@@ -6,8 +6,9 @@
  */
 
 /*
- * The writing of the command line, the ramdisk's range and the SoC's clock
- * rates into the places a device tree already holds for them.
+ * The writing of the command line, the ramdisk's range, the SoC's clock rates
+ * and an Ethernet address into the places a device tree already holds for
+ * them.
  */
 
 #ifndef KERN_BOOTLOADER_MP1_FDT_FILL_H
@@ -22,13 +23,17 @@
 #define MP1_FDT_OK			0
 #define MP1_FDT_FAILED			(-1)
 
+/* The bytes of an Ethernet address. */
+#define MP1_ETHERNET_ADDRESS_BYTES	6U
+
 /*
  * What goes into the tree: the command line, without its end mark counted in
  * command_line_bytes, the ramdisk's first address and the address after its
  * last byte, which are written as zero when there is no ramdisk, and the CPU
  * and peripheral clock rates in hertz as the SoC reports them.  A rate
  * outside MP1_CLOCK_HZ_MIN to MP1_CLOCK_HZ_MAX is not believed, and the
- * tree's own stays.
+ * tree's own stays.  ethernet_address is MP1_ETHERNET_ADDRESS_BYTES bytes, or
+ * null when there is no address to give.
  */
 struct mp1_fdt_values {
 	const char *command_line;
@@ -38,6 +43,7 @@ struct mp1_fdt_values {
 	uint64_t ramdisk_end;
 	uint32_t cpu_hz;
 	uint32_t peripheral_hz;
+	const uint8_t *ethernet_address;
 };
 
 /*
@@ -72,7 +78,14 @@ struct mp1_fdt_error {
  * command line and the ramdisk's range into /chosen, the CPU clock rate into
  * /cpus/timebase-frequency and every cpu node's clock-frequency, and the
  * peripheral one into the clock-frequency of /clock-periph and, if it has
- * one, of the serial port.  Only the values of those properties change.
+ * one, of the serial port, and the Ethernet address into
+ * /soc/ethernet@10040000 local-mac-address.  Only the values of those
+ * properties change.
+ *
+ * The address is written only when there is one and the property is there with
+ * six bytes that are all zero; a tree without such a property is not refused,
+ * and one with another address keeps it.  *address_written is set to 1 when
+ * the address was written and to 0 otherwise, on success.
  *
  * A tree refused before the first write is unchanged.  One refused later has
  * been written to: the written tree is checked to its end, and where a damaged
@@ -80,6 +93,6 @@ struct mp1_fdt_error {
  * nodes can fail before that.  rates says, on success, what became of each
  * clock rate.
  */
-int mp1_fdt_fill(uint8_t *tree, size_t bytes, const struct mp1_fdt_values *values, struct mp1_fdt_rates *rates, struct mp1_fdt_error *error);
+int mp1_fdt_fill(uint8_t *tree, size_t bytes, const struct mp1_fdt_values *values, struct mp1_fdt_rates *rates, uint32_t *address_written, struct mp1_fdt_error *error);
 
 #endif

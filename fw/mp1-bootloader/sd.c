@@ -28,6 +28,9 @@
 #define SD_IRQ_STAT		(MP1_SDIO_BASE + 0x1CUL)
 #define SD_IRQ_EN		(MP1_SDIO_BASE + 0x20UL)
 #define SD_RESP0		(MP1_SDIO_BASE + 0x24UL)
+#define SD_RESP1		(MP1_SDIO_BASE + 0x28UL)
+#define SD_RESP2		(MP1_SDIO_BASE + 0x2CUL)
+#define SD_RESP3		(MP1_SDIO_BASE + 0x30UL)
 #define SD_DATA			(MP1_SDIO_BASE + 0x34UL)
 #define SD_TIMEOUT		(MP1_SDIO_BASE + 0x38UL)
 
@@ -114,6 +117,9 @@
 #define SD_R1_STATE_MASK	0xFU
 #define SD_R1_STATE_TRANSFER	4U
 
+/* The bits of the CID's low word that hold its CRC7 and end bit. */
+#define SD_CID_CHECK_BITS	0x000000FFU
+
 /*
  * The arguments of the card's identification.
  *
@@ -173,7 +179,8 @@ mp1_sd_init(
 }
 
 /*
- * Takes over a card that an earlier stage initialized.
+ * Takes over a card that an earlier stage initialized.  It does not read the
+ * card's identification again, so card->cid is not filled.
  */
 void
 mp1_sd_resume(
@@ -331,10 +338,18 @@ sd_bring_up(
 	if (error != MP1_SD_OK)
 		return error;
 
-	/* Moves the card to the identification state, and asks for its address. */
+	/* Moves the card to the identification state; its answer is the CID. */
 	error = sd_command(card, 2U | SD_CMD_LONG | SD_CMD_CHECK_CRC, 0U, NULL);
 	if (error != MP1_SD_OK)
 		return error;
+
+	/* Keeps the CID, which the response registers hold until the next command. */
+	card->cid[0] = mp1_read32(SD_RESP0) & ~SD_CID_CHECK_BITS;
+	card->cid[1] = mp1_read32(SD_RESP1);
+	card->cid[2] = mp1_read32(SD_RESP2);
+	card->cid[3] = mp1_read32(SD_RESP3);
+
+	/* Asks the card for its relative address. */
 	error = sd_command(card, 3U | SD_CMD_SHORT | SD_CMD_CHECK_CRC, 0U, &response);
 	if (error != MP1_SD_OK)
 		return error;

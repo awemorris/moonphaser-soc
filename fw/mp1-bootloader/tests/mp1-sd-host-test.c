@@ -26,6 +26,9 @@
 #define REG_ARG		0x0CU
 #define REG_IRQ_STAT	0x1CU
 #define REG_RESP0	0x24U
+#define REG_RESP1	0x28U
+#define REG_RESP2	0x2CU
+#define REG_RESP3	0x30U
 #define REG_DATA	0x34U
 
 /* The status bits the model sets. */
@@ -46,6 +49,16 @@
 
 #define CARD_RCA	0x1234U
 
+/*
+ * The CID the model's card answers CMD2 with, in four words from bits 31:0 up:
+ * the low byte of the first is a CRC7 and end bit, and the byte above it, the
+ * low byte of the serial number, counts the CMD2s it has answered.
+ */
+#define CARD_CID0	0x0001A5C7U
+#define CARD_CID1	0x80123456U
+#define CARD_CID2	0x43333247U
+#define CARD_CID3	0x03534453U
+
 /* The whole model; reset_model() gives it a fresh card between the cases. */
 struct model {
 	uint32_t cpu_hz;
@@ -56,6 +69,8 @@ struct model {
 	uint32_t status;
 	uint32_t irq;
 	uint32_t response;
+	uint32_t response_high[3];
+	uint32_t identifications;
 	uint32_t fifo[128];
 	uint32_t fifo_head;
 	uint32_t fifo_count;
@@ -121,6 +136,12 @@ mp1_read32(
 		return model.irq;
 	case REG_RESP0:
 		return model.response;
+	case REG_RESP1:
+		return model.response_high[0];
+	case REG_RESP2:
+		return model.response_high[1];
+	case REG_RESP3:
+		return model.response_high[2];
 	case REG_DATA:
 		if (model.fifo_count == 0U) {
 			model.protocol_errors++;
@@ -304,6 +325,11 @@ run_command(
 		model.state = CARD_READY;
 		break;
 	case 2:
+		model.identifications++;
+		model.response = CARD_CID0 | (model.identifications << 24);
+		model.response_high[0] = CARD_CID1;
+		model.response_high[1] = CARD_CID2;
+		model.response_high[2] = CARD_CID3;
 		model.state = CARD_IDENT;
 		break;
 	case 3:
@@ -406,6 +432,8 @@ test_cards(void)
 	error = mp1_sd_init(&card);
 	expect(error == MP1_SD_OK, "init of a high-capacity card");
 	expect(card.block_addressed == 1U && card.rca == CARD_RCA, "its addressing and RCA");
+	expect(card.cid[0] == 0x0101A500U, "the CID's low word without its check bits");
+	expect(card.cid[1] == CARD_CID1 && card.cid[2] == CARD_CID2 && card.cid[3] == CARD_CID3, "the rest of the CID");
 	expect(card.control == 0x03U && model.ctrl == 0x03U, "four bits wide with the clock on");
 	expect(model.clkdiv == 2U && card.clock_hz == 16666666U, "16.7 MHz from 100 MHz");
 	expect(model.identify_divider == 124U, "400 kHz from 100 MHz");
@@ -447,6 +475,7 @@ test_retries(void)
 	model.fault_count = 1;
 	error = mp1_sd_init(&card);
 	expect(error == MP1_SD_OK && model.init_clocks == 2U, "one damaged response restarts the bring-up");
+	expect(card.cid[0] == 0x0201A500U, "the CID of the bring-up that worked");
 	expect(read_matches(&card, 1, 1), "a read after the second bring-up");
 
 	reset_model();

@@ -188,6 +188,7 @@ static void tree_put_cell(uint8_t *tree, size_t at, uint32_t value);
 static size_t tree_property(const uint8_t *tree, uint32_t length);
 static void test_read_failures(void);
 static void test_damage(void);
+static void test_address(void);
 
 #else
 
@@ -197,6 +198,7 @@ static void console_expect(const char *text, uint32_t led, const char *label);
 static void test_console(void);
 static void test_console_gpt(const struct mp1_record *record, const char *good);
 static void test_console_rates(const struct mp1_record *record, const char *good);
+static void test_console_address(const struct mp1_record *record, const char *good);
 
 #endif
 
@@ -227,6 +229,7 @@ main(
 	test_gpt_candidates();
 	test_read_failures();
 	test_damage();
+	test_address();
 #else
 	test_console();
 #endif
@@ -798,6 +801,9 @@ static uint64_t unreadable[2] = {UINT64_MAX, UINT64_MAX};
 static uint64_t once_readable = UINT64_MAX;
 static int once_read;
 
+/* The Ethernet address a load is given for the tree, none when it is null. */
+static const uint8_t *load_address;
+
 /* Takes blocks from the image, fails a chosen read, and notes what was read. */
 static int
 test_read(
@@ -952,6 +958,13 @@ run_load(
 	/* A build of the SoC whose clocks are not the card's tree's. */
 	target.cpu_hz = 300000000U;
 	target.peripheral_hz = 150000000U;
+
+	/* The card's address, when the test gives one. */
+	target.has_ethernet_address = 0U;
+	if (load_address != NULL) {
+		target.has_ethernet_address = 1U;
+		memcpy(target.ethernet_address, load_address, sizeof(target.ethernet_address));
+	}
 	run->status = mp1_boot_load(run->state, &target, &run->failure);
 
 	expect(run->outside == 0U, "memory", "a request outside the memory map");
@@ -2240,6 +2253,58 @@ test_damage(void)
 	disk_close(&disk);
 }
 
+/*
+ * The Ethernet address goes into a tree's local-mac-address of six zeros only;
+ * a tree without that place, or with an address of its own, loads unchanged.
+ */
+static void
+test_address(void)
+{
+	/* The address of the card of the script's serial number 0x12345678. */
+	static const uint8_t given[6] = {0x02, 0x4d, 0x4d, 0xd0, 0x11, 0xe4};
+	static const struct {
+		const char *tree;
+		int give;
+		uint32_t written;
+		const char *expected;
+	} cases[] = {
+		{"mp1", 1, 1, "expected-address-a.dtb"},
+		{"mp1", 0, 0, "expected.dtb"},
+		{"address-set", 1, 0, "expected-address-set.dtb"},
+		{"noethernet", 1, 0, "expected-noethernet.dtb"},
+		{"noaddress", 1, 0, "expected-noaddress.dtb"},
+		{"address8", 1, 0, "expected-address8.dtb"},
+	};
+	struct disk disk;
+	struct volume volume;
+	struct run run;
+	uint8_t *tree;
+	char name[64];
+	size_t bytes;
+	unsigned index;
+
+	for (index = 0; index < sizeof(cases) / sizeof(cases[0]); index++) {
+		snprintf(name, sizeof(name), "%s.dtb", cases[index].tree);
+		tree = file_load(name, &bytes);
+		disk_open(&disk, "disk.img");
+		volume_open(&volume, &disk);
+		file_replace(&volume, "mp1.dtb", tree, bytes);
+		load_address = NULL;
+		if (cases[index].give)
+			load_address = given;
+		run_load(&run, &disk, 0);
+		load_address = NULL;
+		expect(run.status == MP1_BOOT_OK, name, "the load failed");
+		if (run.status == MP1_BOOT_OK) {
+			expect(run.state->ethernet_written == cases[index].written, name, "whether the address was written");
+			expect_tree(&run, cases[index].expected, name);
+		}
+		run_end(&run);
+		disk_close(&disk);
+		free(tree);
+	}
+}
+
 #else
 
 /* The console's text, the code shown and where the run ended. */
@@ -2485,6 +2550,70 @@ test_console_rates(
 	disk_close(&disk);
 }
 
+/*
+ * The line of the Ethernet address and the tree the firmware gets, for cards
+ * with and without a serial number and a tree that has an address already.
+ */
+static void
+test_console_address(
+	const struct mp1_record *record,
+	const char *good)
+{
+	/*
+	 * The CIDs of the script's cards: bits 31:0 first, the serial number in
+	 * bits 55:24.  The first has serial number 0 and other bits set.
+	 */
+	static const struct {
+		uint32_t cid[4];
+		const char *tree;
+		const char *line;
+		const char *expected;
+	} cases[] = {
+		{{0x0001a500U, 0x80000000U, 0x43333247U, 0x03534453U}, "mp1.dtb", "", "expected.dtb"},
+		{{0x7801a500U, 0x80123456U, 0x43333247U, 0x03534453U}, "mp1.dtb",
+		 "loader: Ethernet address 02:4d:4d:d0:11:e4\n", "expected-address-a.dtb"},
+		{{0x7901a500U, 0x80123456U, 0x43333247U, 0x03534453U}, "mp1.dtb",
+		 "loader: Ethernet address 02:4d:90:46:c8:61\n", "expected-address-b.dtb"},
+		{{0x7801a500U, 0x80123456U, 0x43333247U, 0x03534453U}, "address-set.dtb", "",
+		 "expected-address-set.dtb"},
+	};
+	struct mp1_record card;
+	struct disk disk;
+	struct volume volume;
+	char expected[2048];
+	uint8_t *tree;
+	uint8_t *loaded;
+	size_t tree_bytes;
+	size_t loaded_bytes;
+	unsigned index;
+	int ended;
+
+	for (index = 0; index < sizeof(cases) / sizeof(cases[0]); index++) {
+		card = *record;
+		memcpy(card.cid, cases[index].cid, sizeof(card.cid));
+		disk_open(&disk, "disk.img");
+		volume_open(&volume, &disk);
+		tree = file_load(cases[index].tree, &tree_bytes);
+		file_replace(&volume, "mp1.dtb", tree, tree_bytes);
+		ended = console_run(&disk, &card);
+
+		/* The line, if any, is the last one before the firmware starts. */
+		snprintf(expected, sizeof(expected), "%.*s%sloader: starting\n",
+			 (int)(strlen(good) - strlen("loader: starting\n")), good, cases[index].line);
+		if (strcmp(cases[index].tree, "mp1.dtb") == 0)
+			expect(ended == 2 && strcmp(console, expected) == 0, "console: Ethernet address", console);
+		else
+			expect(ended == 2 && strstr(console, "Ethernet address") == NULL, "console: an address in the tree", console);
+		loaded = file_load(cases[index].expected, &loaded_bytes);
+		expect(memcmp((const void *)(uintptr_t)TREE_AT, loaded, loaded_bytes) == 0, "console: Ethernet address",
+		       cases[index].expected);
+		free(loaded);
+		free(tree);
+		console_release();
+		disk_close(&disk);
+	}
+}
+
 /* The console's lines, the handing over and the stops, through stage2.c itself. */
 static void
 test_console(void)
@@ -2502,9 +2631,11 @@ test_console(void)
 	uint8_t *kernel;
 	int ended;
 
+	/* A card whose CID is all zero has no serial number, so no address. */
+	memset(&record, 0, sizeof(record));
 	record.magic = 0x3148504dU;
-	record.version = 1;
-	record.size = 24;
+	record.version = 2;
+	record.size = 40;
 	record.block_addressed = 1;
 	record.rca = 0x1234;
 	record.copy = 0;
@@ -2537,6 +2668,9 @@ test_console(void)
 	/* What stage 2 says of the clock rates. */
 	test_console_rates(&record, expected);
 
+	/* And of the Ethernet address. */
+	test_console_address(&record, expected);
+
 	/* A read error of the kernel's body names what the card said. */
 	volume_open(&volume, &disk);
 	console_fail_lba = cluster_lba(&volume, entry_cluster(entry_find(&volume, "boot/zed/vmunix"))) + 8U;
@@ -2558,16 +2692,16 @@ test_console(void)
 	console_expect("loader: record: bad magic\n", 0xB2, "console: record magic");
 	console_release();
 	record.magic = 0x3148504dU;
-	record.version = 2;
+	record.version = 1;
 	console_run(&disk, &record);
 	console_expect("loader: record: unknown version\n", 0xB2, "console: record version");
 	console_release();
-	record.version = 1;
-	record.size = 20;
+	record.version = 2;
+	record.size = 24;
 	console_run(&disk, &record);
 	console_expect("loader: record: bad size\n", 0xB2, "console: record size");
 	console_release();
-	record.size = 24;
+	record.size = 40;
 
 	/* The forms of the numbers. */
 	file_resize(&volume, "sbi.bin", 1048577U);
