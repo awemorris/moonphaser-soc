@@ -184,7 +184,7 @@ run "tree without patches of busybox" "$clone/external/linux/sources.sh" tree bu
 is "busybox tree" "$(git -C "$clone/build/linux/src/busybox" rev-parse HEAD)" \
 	"$(git -C "$work/up/busybox" rev-parse HEAD)"
 
-run "tree" build
+run "tree" build linux-tree
 is "patched file" "$(head -n 1 "$tree/file")" ONE
 is "added file" "$(cat "$tree/added")" new
 is "top of the tree" "$(git -C "$tree" rev-parse --show-toplevel)" "$tree"
@@ -192,35 +192,35 @@ is "submodule untouched" "$(git -C "$linux" status --porcelain)" ""
 run "check with a tree" check
 first=$(git -C "$tree" rev-parse HEAD)
 first_tree=$(git -C "$tree" rev-parse 'HEAD^{tree}')
-run "tree again" build
+run "tree again" build linux-tree
 is "nothing done again" "$(git -C "$tree" rev-parse HEAD)" "$first"
-run "another OUT" build "OUT=$work/out2"
+run "another OUT" build linux-tree "OUT=$work/out2"
 is "same commit from an empty tree" "$(git -C "$work/out2/src/linux" rev-parse HEAD)" "$first"
 
 # A removed tree, then a moved repository.
 mv "$tree" "$work/removed-tree"
-run "removed tree" build
+run "removed tree" build linux-tree
 is "tree made again" "$(git -C "$tree" rev-parse HEAD)" "$first"
 mv "$clone" "$work/moved"
 clone=$work/moved
 linux=$clone/external/linux/linux
 patches=$clone/external/linux/linux-patches
 tree=$clone/build/linux/src/linux
-run "moved repository" build
+run "moved repository" build linux-tree
 is "moved tree" "$(git -C "$tree" rev-parse HEAD)" "$first"
 
 # A change by hand stays.  It does not stop the build until the patches change.
 echo hand >> "$tree/file"
-run "changed tree, same patches" build
+run "changed tree, same patches" build linux-tree
 mv "$patches"/0002-*.patch "$work/second.patch"
-refuse "changed tree, other patches" "has changes or commits of its own" build
+refuse "changed tree, other patches" "has changes or commits of its own" build linux-tree
 is "the change stays" "$(tail -n 1 "$tree/file")" hand
 setup git -C "$tree" checkout -q -- file
-run "one patch less" build
+run "one patch less" build linux-tree
 [ ! -e "$tree/added" ] || fail "the file of the removed patch stays"
 ok
 mv "$work/second.patch" "$patches/0002-add-a-file.patch"
-run "the patch back" build
+run "the patch back" build linux-tree
 is "same tree" "$(git -C "$tree" rev-parse 'HEAD^{tree}')" "$first_tree"
 
 # A commit of its own stays, and refresh makes a patch of it.
@@ -229,27 +229,27 @@ setup git -C "$tree" add third
 refuse "refresh with changes" "commit the changes" build refresh-patches
 setup git -C "$tree" commit -q -m 'add a third file'
 own=$(git -C "$tree" rev-parse HEAD)
-refuse "commit of its own" "has changes or commits of its own" build
+refuse "commit of its own" "has changes or commits of its own" build linux-tree
 is "the commit stays" "$(git -C "$tree" rev-parse HEAD)" "$own"
 run "refresh" build refresh-patches
 is "number of patches" "$(ls "$patches" | grep -c '\.patch$')" 3
 [ -f "$patches/README.md" ] || fail "refresh removed README.md"
 ok
-run "after refresh" build
+run "after refresh" build linux-tree
 is "refresh keeps the tree" "$(git -C "$tree" rev-parse HEAD)" "$own"
-run "refreshed patches from an empty tree" build "OUT=$work/out3"
+run "refreshed patches from an empty tree" build linux-tree "OUT=$work/out3"
 is "same tree from the refreshed patches" "$(git -C "$work/out3/src/linux" rev-parse 'HEAD^{tree}')" \
 	"$(git -C "$tree" rev-parse 'HEAD^{tree}')"
 
 # A patch that does not apply is named, and the tree is left at the base.
 sed 's/^-one$/-none/' "$patches"/0001-*.patch > "$patches/0004-bad.patch"
-refuse "bad patch" "0004-bad.patch does not apply" build
+refuse "bad patch" "0004-bad.patch does not apply" build linux-tree
 is "tree at the base" "$(git -C "$tree" rev-parse HEAD)" "$(git -C "$linux" rev-parse HEAD)"
 is "tree clean" "$(git -C "$tree" status --porcelain)" ""
 [ ! -e "$(git -C "$tree" rev-parse --path-format=absolute --git-path rebase-apply)" ] ||
 	fail "git am is left in progress"
 ok
 mv "$patches/0004-bad.patch" "$work/bad.patch"
-run "without the bad patch" build
+run "without the bad patch" build linux-tree
 
 echo "test-sources: OK ($checks checks)"
