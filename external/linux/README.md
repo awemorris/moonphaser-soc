@@ -13,7 +13,7 @@ with busybox.
 | `busybox-patches/` | the configuration of that busybox | GPL-2.0-only |
 | `musl/` | musl 1.2.6, a submodule | MIT |
 | `rootfs/` | the files of the initial ramdisk and of the ext4 root, and how they are listed | Zlib |
-| `Makefile`, `*.sh`, `*.py`, `runtime/`, `tests/` | the scripts and the compiler wrapper | Zlib |
+| `Makefile`, `*.sh`, `*.py`, `runtime/`, `tests/` | the scripts, the compiler wrapper and the test programs | Zlib |
 
 The texts of the licenses are in `LICENSES/`.
 
@@ -46,6 +46,9 @@ make -C external/linux -j4 check   # the same, then the tests on the host
 | `card` | `card.img` |
 | `rootfs-ext4` | `rootfs.ext4`, the root file system for the card |
 | `card-ext4` | `card-ext4.img`, the card with that root file system |
+
+With `GPU=1` the kernel is in `linux-gpu/`, not in `linux/` (see
+[The GPU](#the-gpu)).
 
 `OUT=DIR` puts the outputs in another directory; a relative `DIR`, or a
 relative `CARD=`, is taken from `external/linux`.  Nothing is written in the
@@ -133,6 +136,41 @@ mount -t debugfs none /sys/kernel/debug
 cat /sys/kernel/debug/30000000.pcie/errors
 ```
 
+## The GPU
+
+The GPU of `mp1` is driven by the GHCI driver of lumiere-gpu, a DRM driver
+under the zlib License.  `GPU=1` builds a kernel with it and turns the GPU on in
+the device tree of the card:
+
+```sh
+make -C external/linux -j4 card GPU=1 GHCI_SOURCE=/path/to/lumiere-gpu
+```
+
+`GHCI_SOURCE=` is a tree of lumiere-gpu, `external/lumiere-gpu` by default; a
+relative path is taken from `external/linux`.  Its driver must take a GPU named
+by the device tree, `drivers/linux-dri/ghci_platform.c`; `make GPU=1` stops at a
+tree without it.  The build copies the driver into the patched tree, under
+`drivers/gpu/drm/ghci`, where `linux-patches/` has only its `Kconfig`, and builds
+that kernel in `build/linux/linux-gpu/`, apart from the one without the GPU, with
+`linux-patches/gpu.config` and 128 MiB of contiguous memory set aside for large
+buffers.  Give `GPU=1` to every target of that build: `card`, `card-ext4`,
+`check`, `source-bundle` and `check-source-bundle`.
+
+The root file systems of `GPU=1` have `/bin/gpu-check` (`tests/gpu-check.c`),
+which tries the render node, `/dev/dri/renderD128`, without any library:
+
+```sh
+gpu-check                 # 100 rounds
+gpu-check -n 1000 /dev/dri/renderD128
+```
+
+It prints what the driver says of the GPU, has the GPU fill both ends of an
+8 MiB buffer, then in every round fills and copies buffers of 1 MiB and reads
+every word of them.  It ends with `gpu-check: PASS n rounds` and status 0, or
+with one line that says where the first wrong thing was, and status 1.  It
+needs the rights of root, as the driver lets only root submit commands to a GPU
+with no memory protection.
+
 ## The card
 
 `card.img` has a GPT, the loader before the first partition and one FAT32
@@ -155,7 +193,8 @@ the arguments, by default
 The loader puts `boot0=UUID=...` before them, and the whole command line may be
 1023 bytes at most.  `PCIE=1` and `GPU=1` turn on the PCI Express root port and
 the GPU in the device tree of the card; both are off by default, as not every
-bitstream has them, and the kernel stops at a GPU that is not there.
+bitstream has them, and the kernel stops at a GPU that is not there.  `GPU=1`
+also needs the driver of the GPU (see [The GPU](#the-gpu)).
 
 ```sh
 make -C external/linux card CARD="$PWD/my.img" \
@@ -248,7 +287,9 @@ make -C external/linux check-source-bundle   # the same, and compares the files
 
 The archive holds the patched Linux tree, busybox, musl, the files of zedBSD
 the compiler runtime is compiled from, the Makefiles and scripts of this
-directory and of `fw/`, the two configurations and a list of the commits.
+directory and of `fw/`, the two configurations and a list of the commits.  With
+`GPU=1` it also holds the files of the GPU's driver, which are under the zlib
+License, in the Linux tree where they were built.
 Publish the archive of the same build at the same place as the image.
 
 ## Tests
@@ -257,6 +298,8 @@ Publish the archive of the same build at the same place as the image.
 
 - tries the submodule check, the patching and the checks below on small files
   of its own;
+- with `GPU=1`, builds `gpu-check` and checks the kernel with the GPU's driver
+  instead of the one without it;
 - compares the `.config` of the kernel and of busybox with their fragments;
 - tries the addresses and memory types of page table entries with the uncached
   alias, with the functions of the patched headers compiled for the host;

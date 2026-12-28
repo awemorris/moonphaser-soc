@@ -91,7 +91,10 @@ am_in_progress() {
 }
 
 changed() {
-	[ -n "$(git -C "$dir" status --porcelain)" ]
+	# The driver of the GPU that the build copies into the tree is not a
+	# change.  Its .gitignore is one of the patches, so it shows up while the
+	# tree is at the base commit, or after a patch that does not apply.
+	git -C "$dir" status --porcelain --untracked-files=all | grep -qv '^?? drivers/gpu/drm/ghci/'
 }
 
 # Sets the paths of the component $1 with the output directory $2.
