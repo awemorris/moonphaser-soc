@@ -92,7 +92,7 @@ module mp_ddr_err_rec_tb;
 		.s_axi_rdata(sr_rdata), .s_axi_rresp(sr_rresp), .s_axi_rvalid(sr_rvalid), .s_axi_rready(1'b1),
 		.ddr4_cal_done_i(1'b1), .mmcm_locked_i(1'b1),
 		.gpu_irq_i(1'b0), .sdio_irq_i(1'b0), .eth_irq_i(1'b0), .uart_irq_i(1'b0),
-		.pcie_lnk_up_i(1'b0), .pcie_irq_i(1'b0),
+		.pcie_lnk_up_i(1'b0), .pcie_irq_i(1'b0), .pcie_state_i(9'd0),
 		.led_o(), .fan_pwm_o(),
 		.gpu_sw_rst_no(), .sdio_sw_rst_no(), .eth_sw_rst_no(), .pcie_sw_rst_no(),
 		.xbar_w_drain_cap_i(1'b1), .mmio_w_fault_i(9'd0), .mmio_r_fault_i(9'd0),

@@ -64,8 +64,7 @@ set _pclk_clk     [get_clocks -quiet -of_objects [get_pins -quiet -hier -filter 
 set _pclk5_clk    [get_clocks -quiet -of_objects [get_pins -quiet -hier -filter {NAME =~ *u_clk/mmcm_px_eth/CLKOUT3}]]
 set _tck_clk      [get_clocks -quiet tck]
 set _tck_dbg_clk  [get_clocks -quiet tck_dbg]
-set _pcie_ref_clk [get_clocks -quiet pcie_refclk]
-set _pcie_usr_clk [get_clocks -quiet -of_objects [get_pins -quiet -hier -filter {NAME =~ *u_pcie_rp/*user_clk*}]]
+set _pcie_usr_clk [get_clocks -quiet -of_objects [get_pins -quiet -hier -filter {NAME =~ *g_pcierp.u_pcierp/u_pcie4_ip/user_clk}]]
 
 ## Read required MMCM clock periods; abort build if any clock period cannot be resolved
 proc _mp1_req_period {clk_obj name} {
@@ -226,13 +225,26 @@ if {$_has_gpu} {
 	}
 }
 
-## PCIe RP clock pairs (when ENABLE_PCIERP=1) or isolated pcie_refclk group (when unused)
-if {[llength $_pcie_usr_clk] > 0} {
-	_mp1_max_delay $_per_clk      $_pcie_usr_clk  4.000
-	_mp1_max_delay $_pcie_usr_clk $_per_clk      $_per_period
-	_mp1_max_delay $_pcie_usr_clk $_cpu_clk      $_per_to_cpu_max
-} elseif {[llength $_pcie_ref_clk] > 0} {
-	set_clock_groups -asynchronous -group $_pcie_ref_clk
+## PCIe root port clock pairs (when ENABLE_PCIERP=1).  user_clk comes from the hard
+## block's own netlist; the hard block's constraints cover the clocks inside it.
+set _has_pcierp 0
+set _pcie_cells [get_cells -quiet -hier -filter {NAME =~ *g_pcierp.u_pcierp/u_pcie4_ip}]
+if {[llength $_pcie_cells] > 0} {
+	if {[llength $_pcie_usr_clk] == 0 && [get_property -quiet IS_BLACKBOX [lindex $_pcie_cells 0]] eq "1"} {
+		puts "INFO: \[moonphaser_xcku5p_dyn.tcl\] PCIe IP cell [lindex $_pcie_cells 0] is a blackbox; deferring its constraints until IP link"
+	} else {
+		set _has_pcierp 1
+		set _usr_period     [_mp1_req_period $_pcie_usr_clk "pcie_user_clk"]
+		set _fast_usr_per   [expr {$_usr_period < $_per_period ? $_usr_period : $_per_period}]
+		set _fast_usr_cpu   [expr {$_usr_period < $_cpu_period ? $_usr_period : $_cpu_period}]
+		set _pcie_cdc_skew  [format "%.3f" [expr {$_fast_usr_per * 0.75}]]
+		set _per_to_usr_max [format "%.3f" [expr {$_fast_usr_per * 0.90}]]
+		set _usr_to_cpu_max [format "%.3f" [expr {$_fast_usr_cpu * 0.90}]]
+		puts "INFO: \[moonphaser_xcku5p_dyn.tcl\] has_pcierp=1, user=${_usr_period}ns, per_to_user=${_per_to_usr_max}ns, user_to_per=${_to_per_max}ns, user_to_cpu=${_usr_to_cpu_max}ns, pcie_skew=${_pcie_cdc_skew}ns"
+		_mp1_max_delay $_per_clk      $_pcie_usr_clk $_per_to_usr_max
+		_mp1_max_delay $_pcie_usr_clk $_per_clk      $_to_per_max
+		_mp1_max_delay $_pcie_usr_clk $_cpu_clk      $_usr_to_cpu_max
+	}
 }
 
 ## Gray-code CDC bus skew constraints (20 core + 7 ETH when ENABLE_ETH=1; all 0.75x fast clock period)
@@ -261,6 +273,22 @@ if {$_has_eth} {
 	_mp1_bus_skew {g_eth.u_eth/tx_eof_gray_q_reg[*]}       {g_eth.u_eth/tx_eof_g1_reg[*]}       $_eth_cdc_skew
 	_mp1_bus_skew {g_eth.u_eth/tx_wire_done_gray_q_reg[*]} {g_eth.u_eth/tx_wire_done_g1_reg[*]} $_eth_cdc_skew
 	_mp1_bus_skew {g_eth.u_eth/rx_spd_gray_q_reg[*]}       {g_eth.u_eth/rx_spd_g1_reg[*]}       $_eth_cdc_skew
+}
+
+if {$_has_pcierp} {
+	## PCIe root port Gray-code CDC bus skew constraints (40 pairs: CSR, ECAM, outbound MMIO, inbound DMA)
+	foreach _cdc {u_pcie_csr_cdc u_pcie_ecam_cdc} {
+		foreach _ch {aw w b ar r} {
+			_mp1_bus_skew_sub "g_pcierp.${_cdc}/${_ch}/w_gray_reg" "g_pcierp.${_cdc}/${_ch}/r_wgray1_reg" $_pcie_cdc_skew
+			_mp1_bus_skew_sub "g_pcierp.${_cdc}/${_ch}/r_gray_reg" "g_pcierp.${_cdc}/${_ch}/w_rgray1_reg" $_pcie_cdc_skew
+		}
+	}
+	foreach _cdc {u_pcie_mmio_cdc u_pcie_dma_cdc} {
+		foreach _ch {aw ar b g_dist.w g_dist.r} {
+			_mp1_bus_skew_sub "g_pcierp.${_cdc}/${_ch}/w_gray_reg" "g_pcierp.${_cdc}/${_ch}/r_wgray1_reg" $_pcie_cdc_skew
+			_mp1_bus_skew_sub "g_pcierp.${_cdc}/${_ch}/r_gray_reg" "g_pcierp.${_cdc}/${_ch}/w_rgray1_reg" $_pcie_cdc_skew
+		}
+	}
 }
 
 if {$_has_gpu} {

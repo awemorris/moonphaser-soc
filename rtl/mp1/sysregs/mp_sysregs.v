@@ -14,7 +14,11 @@
  *   0x04 VERSION         (RO): 32'h0001_0000 (v1.0.0)
  *   0x08 STATUS          (RO): [0]=ddr4_cal_done, [1]=mmcm_locked,
  *                              [2]=gpu_irq, [3]=sdio_irq, [4]=eth_irq, [5]=uart_irq,
- *                              [6]=pcie_lnk_up, [7]=pcie_irq
+ *                              [6]=pcie_lnk_up, [7]=pcie_irq,
+ *                              [8]=the PCIe root port is in this SoC,
+ *                              [9]=PERST# is released (0 without the root port),
+ *                              [10]=the root port's reference clock runs,
+ *                              [16:11]=the highest training state since its last reset
  *   0x0C LED_CTRL        (RW): [7:0]=led_sw_val, [8]=led_sw_en (0=HW status, 1=SW)
  *   0x10 FAN_PWM         (RW): [7:0]=duty (0..255, default 255, floor FAN_MIN_DUTY=64),
  *                              [8]=en (default 1; 0=fail-safe 100%)
@@ -86,6 +90,7 @@ module mp_sysregs #(
 	input  wire        uart_irq_i,
 	input  wire        pcie_lnk_up_i,
 	input  wire        pcie_irq_i,
+	input  wire [8:0]  pcie_state_i,
 
 	/* Hardware controls */
 	output wire [7:0]  led_o,
@@ -226,7 +231,7 @@ module mp_sysregs #(
 				case (s_axi_araddr[7:2])
 					6'd0:  s_axi_rdata <= SOC_ID;
 					6'd1:  s_axi_rdata <= SOC_VERSION;
-					6'd2:  s_axi_rdata <= {24'd0, pcie_irq_i, pcie_lnk_up_i,
+					6'd2:  s_axi_rdata <= {15'd0, pcie_state_i, pcie_irq_i, pcie_lnk_up_i,
 					                       uart_irq_i, eth_irq_i, sdio_irq_i,
 					                       gpu_irq_i, mmcm_locked_i, ddr4_cal_done_i};
 					6'd3:  s_axi_rdata <= {23'd0, led_sw_en, led_sw_val};

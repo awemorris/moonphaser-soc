@@ -11,8 +11,9 @@
 ##   Resolves actual clock periods directly from the design (`get_clocks` /
 ##   `get_property PERIOD`, aborting immediately if any required clock is missing)
 ##   and enforces strict hardware invariants:
-##     1. GPU/PCIe guard: immediately aborts if ENABLE_GPU=1 or ENABLE_PCIERP=1
-##        (extend this script before enabling GPU or PCIe builds).
+##     1. Optional blocks: the GPU and the PCIe root port add their own clock pairs,
+##        Gray crossings and false paths; the exceptions inside the PCIe hard block's
+##        netlist are the core's own and are counted.
 ##     2. Exception count & target guard: exact counts for set_clock_groups (0),
 ##        set_disable_timing (0), set_multicycle_path (4), and non-dbg_hub
 ##        set_false_path (28), plus per-target name verification of all 14
@@ -30,6 +31,9 @@
 ##     5. SDIO & ETH I/O delays and SDIO multicycle: exact counts, exact values,
 ##        per-port coverage (`sd_cmd` + `sd_dat[*]`), and `-clock_fall` on SDIO input.
 ##     6. `get_msg_config -id {Common 17-1548} -count` == 0 (never swallows errors).
+
+## The timing exceptions that pcie4_uscale_plus 1.3 writes for its own netlist.
+set ::_mp1_pcie_ip_exceptions {set_clock_groups 1 set_disable_timing 0 set_multicycle_path 0 set_false_path 42}
 
 proc _mp1_clk_name_of_pin {pat} {
 	set pins [get_pins -quiet -hier -filter "NAME =~ $pat"]
@@ -181,7 +185,7 @@ proc _mp1_arg_matches_clk {arg tokens} {
 ## Canonical list of MP1 Gray CDC set_bus_skew specs with STRICT upper bounds:
 ##   {key src_sub dst_sub strict_bound}
 ## Requirement must satisfy 0.0 < req < strict_bound (strict_bound = min(src_period, dst_period)).
-proc _mp1_canonical_bus_skew_specs {has_eth cpu_period per_period ui_period gtx_period eth_rx_period {has_gpu 0} {has_dc 0} {gpu_period 0.0} {pclk_period 0.0}} {
+proc _mp1_canonical_bus_skew_specs {has_eth cpu_period per_period ui_period gtx_period eth_rx_period {has_gpu 0} {has_dc 0} {gpu_period 0.0} {pclk_period 0.0} {has_pcierp 0} {usr_period 0.0}} {
 	set cpu_bound [_mp1_min2 $cpu_period $per_period]
 	set mig_bound [_mp1_min2 $ui_period  $per_period]
 	set specs [list]
@@ -220,7 +224,27 @@ proc _mp1_canonical_bus_skew_specs {has_eth cpu_period per_period ui_period gtx_
 			lappend specs [list "gpu_dc_px_rd" {g_gpu.u_gpu/g_dc.g_dc_inst[0].dc/pixels/r_gray_reg} {g_gpu.u_gpu/g_dc.g_dc_inst[0].dc/pixels/w_rgray1_reg} $dc_bound]
 		}
 	}
+	if {$has_pcierp} {
+		set usr_bound [_mp1_min2 $usr_period $per_period]
+		foreach cdc {csr ecam mmio dma} {
+			set chans [expr {$cdc in {csr ecam} ? {aw w b ar r} : {aw ar b g_dist.w g_dist.r}}]
+			foreach ch $chans {
+				lappend specs [list "pcie_${cdc}_${ch}_wr" "g_pcierp.u_pcie_${cdc}_cdc/${ch}/w_gray_reg" "g_pcierp.u_pcie_${cdc}_cdc/${ch}/r_wgray1_reg" $usr_bound]
+				lappend specs [list "pcie_${cdc}_${ch}_rd" "g_pcierp.u_pcie_${cdc}_cdc/${ch}/r_gray_reg" "g_pcierp.u_pcie_${cdc}_cdc/${ch}/w_rgray1_reg" $usr_bound]
+			}
+		}
+	}
 	return $specs
+}
+
+## 1 when the root port is in the design; its cells and its ports go together.
+proc _mp1_has_pcierp {} {
+	set cells [expr {[llength [get_cells -quiet -hier -filter {NAME =~ *g_pcierp.u_pcierp/u_pcie4_ip}]] > 0}]
+	set ports [expr {[llength [get_ports -quiet pcie_refclk_p]] > 0}]
+	if {$cells != $ports} {
+		error "vivado-build: ERROR: PCIe root port cells ($cells) and ports ($ports) do not go together"
+	}
+	return $cells
 }
 
 ## Match cells containing exact literal substring `sub` without passing bracketed
@@ -414,6 +438,10 @@ proc _mp1_classify_false_path {line has_eth per_toks gpu_toks pclk_toks pclk5_to
 		return "board_hdmi"
 	}
 
+	if {$from_arg ne "" && $to_arg eq "" && [_mp1_exact_ports_match $from_arg [list {pcie_perst_n}]]} {
+		return "board_pcie_perst"
+	}
+
 	## 6 unused GPU/HDMI clock false paths (only when ENABLE_GPU=0; forbidden when ENABLE_GPU=1)
 	if {!$has_gpu} {
 		if {$to_arg eq "" && [_mp1_exact_clk_arg $from_arg $gpu_toks]} {
@@ -579,13 +607,9 @@ proc mp1_check_constraints {stage out} {
 		lappend errs "Common 17-1548 count=$cnt_1548 (expected 0)"
 	}
 
-	## 2. Detect optional blocks; ABORT immediately if PCIe is enabled (checks not yet implemented)
+	## 2. Detect optional blocks
 	set has_gpu      [expr {[llength [get_cells -quiet -hier -filter {NAME =~ *g_gpu.u_gpu*}]] > 0}]
-	set has_pcierp   [expr {[llength [get_cells -quiet -hier -filter {NAME =~ *g_pcierp.u_pcierp* || NAME =~ *u_pcie_rp*}]] > 0 || [llength [get_ports -quiet pcie_refclk_p]] > 0}]
-	if {$has_pcierp} {
-		error "vivado-build: ERROR: verify_constraints.tcl does not yet implement PCIe CDC checks (has_pcierp=$has_pcierp); extend verify_constraints.tcl before enabling PCIe"
-	}
-
+	set has_pcierp   [_mp1_has_pcierp]
 	set has_eth      [expr {[llength [get_cells -quiet -hier -filter {NAME =~ *g_eth.u_eth* || NAME =~ u_eth}]] > 0}]
 	set has_jtag_dbg [expr {[llength [get_pins  -quiet -hier -filter {NAME =~ *u_jtag_dbg/bscan_dbg/TCK}]] > 0}]
 	set has_dc_block [expr {$has_gpu && [llength [get_cells -quiet -hier -filter {NAME =~ *g_gpu.u_gpu/g_dc*}]] > 0}]
@@ -627,6 +651,13 @@ proc mp1_check_constraints {stage out} {
 		set pclk_name [_mp1_clk_name_of_pin {*u_clk/mmcm_px_eth/CLKOUT1}]
 	}
 	set pclk5_name [_mp1_clk_name_of_pin {*u_clk/mmcm_px_eth/CLKOUT3}]
+
+	set usr_name   ""
+	set usr_period 0.0
+	if {$has_pcierp} {
+		lassign [_mp1_req_clk_period_by_pin {*g_pcierp.u_pcierp/u_pcie4_ip/user_clk} "pcie_user_clk"] usr_name usr_period
+	}
+	set usr_toks     [list "g_pcierp.u_pcierp/u_pcie4_ip/user_clk" $usr_name]
 
 	set per_toks     [list "u_clk/mmcm_soc/CLKOUT2"    $per_name]
 	set cpu_toks     [list "u_clk/mmcm_soc/CLKOUT1"    $cpu_name]
@@ -677,6 +708,9 @@ proc mp1_check_constraints {stage out} {
 	} else {
 		lappend expected_fp_keys unused_gtx_from unused_gtx_to
 	}
+	if {$has_pcierp} {
+		lappend expected_fp_keys board_pcie_perst
+	}
 	array set fp_seen {}
 	foreach fk $expected_fp_keys {
 		set fp_seen($fk) 0
@@ -690,6 +724,7 @@ proc mp1_check_constraints {stage out} {
 	set cnt_fp_dbg   0
 	set cnt_fp_mig   0
 	set cnt_fp_unk   0
+	array set cnt_pcie {set_clock_groups 0 set_disable_timing 0 set_multicycle_path 0 set_false_path 0}
 	set cnt_fp_eth_p 0
 	set cnt_fp_gtx   0
 	foreach line $xdc_lines {
@@ -704,6 +739,11 @@ proc mp1_check_constraints {stage out} {
 			continue
 		}
 
+		if {$has_pcierp && [string match "g_pcierp.u_pcierp/u_pcie4_ip*" $cur_inst] &&
+		    [regexp {^\s*(set_clock_groups|set_disable_timing|set_multicycle_path|set_false_path)\M} $line -> pcie_exc]} {
+			incr cnt_pcie($pcie_exc)
+			continue
+		}
 		if {[regexp {^\s*set_clock_groups\M} $line]} {
 			incr cnt_cg_all
 		} elseif {[regexp {^\s*set_disable_timing\M} $line]} {
@@ -754,6 +794,13 @@ proc mp1_check_constraints {stage out} {
 			}
 		}
 	}
+	if {$has_pcierp} {
+		foreach {pcie_exc pcie_exp} $::_mp1_pcie_ip_exceptions {
+			if {$cnt_pcie($pcie_exc) != $pcie_exp} {
+				lappend errs "PCIe IP $pcie_exc count=$cnt_pcie($pcie_exc) (expected $pcie_exp)"
+			}
+		}
+	}
 	if {$cnt_cg_all != 0} {
 		lappend errs "unexpected set_clock_groups count=$cnt_cg_all (expected 0)"
 	}
@@ -794,7 +841,7 @@ proc mp1_check_constraints {stage out} {
 
 	## 5. Verify all unique MP1 Gray set_bus_skew IDs (27 ETH=1/GPU=0, 20 ETH=0/GPU=0, +22 when GPU=1+DC=1),
 	##    STRICT -from/-to direction match, netlist cell existence, and STRICT `< period` bound
-	set bs_specs [_mp1_canonical_bus_skew_specs $has_eth $cpu_period $per_period $ui_period $gtx_period $eth_rx_period $has_gpu $has_dc $gpu_period $pclk_period]
+	set bs_specs [_mp1_canonical_bus_skew_specs $has_eth $cpu_period $per_period $ui_period $gtx_period $eth_rx_period $has_gpu $has_dc $gpu_period $pclk_period $has_pcierp $usr_period]
 	if {$has_gpu} {
 		foreach sp $bs_specs {
 			lassign $sp key src_sub dst_sub _sb
@@ -804,6 +851,15 @@ proc mp1_check_constraints {stage out} {
 				if {$ns == 0 || $nd == 0} {
 					lappend errs "GPU bus_skew '$key' netlist hierarchy unmatched (src '$src_sub'=$ns, dst '$dst_sub'=$nd)"
 				}
+			}
+		}
+	}
+	if {$has_pcierp} {
+		foreach sp $bs_specs {
+			lassign $sp key src_sub dst_sub _sb
+			if {[string match "pcie_*" $key] &&
+			    ([llength [_mp1_get_cells_by_sub $src_sub]] == 0 || [llength [_mp1_get_cells_by_sub $dst_sub]] == 0)} {
+				lappend errs "PCIe bus_skew '$key' netlist hierarchy unmatched"
 			}
 		}
 	}
@@ -911,6 +967,19 @@ proc mp1_check_constraints {stage out} {
 			[list $gpu_name      "tck"      $gpu_tck_lim    "gpu->tck"] \
 			[list "tck"          $gpu_name  $gpu_tck_lim    "tck->gpu"] \
 			[list "mmcm_clkout0" $gpu_name  $ui_to_gpu_lim  "ui->gpu"]
+	}
+
+	if {$has_pcierp} {
+		set per_to_usr_lim [_mp1_min2 $per_period $usr_period]
+		set usr_to_cpu_lim [_mp1_min2 $cpu_period $usr_period]
+		lappend req_pairs \
+			[list $per_toks $usr_toks $per_to_usr_lim "per->pcie_user"] \
+			[list $usr_toks $per_toks $per_period     "pcie_user->per"] \
+			[list $usr_toks $cpu_toks $usr_to_cpu_lim "pcie_user->cpu"]
+		lappend req_ci_pairs \
+			[list $per_name $usr_name $per_to_usr_lim "per->pcie_user"] \
+			[list $usr_name $per_name $per_period     "pcie_user->per"] \
+			[list $usr_name $cpu_name $usr_to_cpu_lim "pcie_user->cpu"]
 	}
 
 	array set md_seen {}
@@ -1147,9 +1216,10 @@ proc mp1_check_constraints {stage out} {
 
 proc mp1_check_bus_skew_slack {out} {
 	set has_gpu    [expr {[llength [get_cells -quiet -hier -filter {NAME =~ *g_gpu.u_gpu*}]] > 0}]
-	set has_pcierp [expr {[llength [get_cells -quiet -hier -filter {NAME =~ *g_pcierp.u_pcierp* || NAME =~ *u_pcie_rp*}]] > 0 || [llength [get_ports -quiet pcie_refclk_p]] > 0}]
+	set has_pcierp [_mp1_has_pcierp]
+	set usr_period 0.0
 	if {$has_pcierp} {
-		error "vivado-build: ERROR: mp1_check_bus_skew_slack does not yet support PCIe (has_pcierp=$has_pcierp)"
+		lassign [_mp1_req_clk_period_by_pin {*g_pcierp.u_pcierp/u_pcie4_ip/user_clk} "pcie_user_clk"] _un usr_period
 	}
 
 	set has_eth      [expr {[llength [get_cells -quiet -hier -filter {NAME =~ *g_eth.u_eth* || NAME =~ u_eth}]] > 0}]
@@ -1174,7 +1244,7 @@ proc mp1_check_bus_skew_slack {out} {
 		lassign [_mp1_req_clk_period_by_pin {*u_clk/mmcm_px_eth/CLKOUT1} "pclk"]    _pn pclk_period
 	}
 
-	set bs_specs   [_mp1_canonical_bus_skew_specs $has_eth $cpu_period $per_period $ui_period $gtx_period $eth_rx_period $has_gpu $has_dc $gpu_period $pclk_period]
+	set bs_specs   [_mp1_canonical_bus_skew_specs $has_eth $cpu_period $per_period $ui_period $gtx_period $eth_rx_period $has_gpu $has_dc $gpu_period $pclk_period $has_pcierp $usr_period]
 	set exp_bs_mp1 [llength $bs_specs]
 	set rpt_path   [file join $out bus_skew.rpt]
 	set rpt_txt    [report_bus_skew -file $rpt_path -return_string]

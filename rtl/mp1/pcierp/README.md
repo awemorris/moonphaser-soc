@@ -11,6 +11,7 @@ Designed as a compact alternative to Xilinx's `xdma` AXI Bridge in Root Port mod
 | File | Module | Role |
 | --- | --- | --- |
 | `mp_pcie_rp_core.v` | `mp_pcie_rp_core` | Top-level pure-RTL soft Root Port bridge (OOC synthesis target @ 250 MHz) |
+| `mp_pcie_rp_state.v` | `mp_pcie_rp_state` | Tells, without a link, whether the reference clock runs and how far the training came |
 | `mp_pcie_rp_csr.v` | `mp_pcie_rp_csr` | 32-bit AXI4-Lite RP Control/Status CSRs, MSI pending/mask/status (`irq_o[7:0]`), INTx status (`intx_o[3:0]`), error counters |
 | `mp_pcie_rp_ecam.v` | `mp_pcie_rp_ecam` | 28-bit (256 MiB) ECAM AXI4-Lite bridge + local Bus 0 Dev 0 Fn 0 PCIe Type 1 Config Space + downstream `CfgRd0/1`/`CfgWr0/1` (Dev 0 only on `sec_bus`), rotating 6-bit Tags `0x00..0x1F`, CRS retry + CRS SV, RQ/RC timeout -> `0xFFFFFFFF` |
 | `mp_pcie_rp_out_mmio.v` | `mp_pcie_rp_out_mmio` | AXI4 64/128-bit slave (36-bit addr) outbound 32-bit & 64-bit MMIO -> `MWr`/`MRd`, partial/sparse `WSTRB` handling, container-clamped unaligned reads, split-completion `CplD` reassembly & lifetime-tracked 6-bit Tags `0x20..0x3F` |
@@ -84,28 +85,36 @@ Generate `mp_pcie4_uscale_plus_rp` for `xcku5p-ffvb676-2-i` (Vivado 2026.1, `xil
 ```tcl
 create_ip -vlnv xilinx.com:ip:pcie4_uscale_plus:1.3 -module_name mp_pcie4_uscale_plus_rp -dir $out
 set_property -dict [list \
-    CONFIG.mode_selection                 {Advanced} \
-    CONFIG.device_port_type               {Root_Port_of_PCI_Express_Root_Complex} \
-    CONFIG.PL_LINK_CAP_MAX_LINK_WIDTH     {X4} \
-    CONFIG.PL_LINK_CAP_MAX_LINK_SPEED     {8.0_GT/s} \
-    CONFIG.axisten_if_width               {128_bit} \
-    CONFIG.axisten_freq                   {250} \
-    CONFIG.refclk_freq                    {100_MHz} \
-    CONFIG.AXISTEN_IF_RQ_ALIGNMENT_MODE       {DWORD_Aligned} \
-    CONFIG.AXISTEN_IF_RC_ALIGNMENT_MODE       {DWORD_Aligned} \
-    CONFIG.AXISTEN_IF_CQ_ALIGNMENT_MODE       {DWORD_Aligned} \
-    CONFIG.AXISTEN_IF_CC_ALIGNMENT_MODE       {DWORD_Aligned} \
-    CONFIG.AXISTEN_IF_RC_STRADDLE             {false} \
-    CONFIG.axisten_if_enable_client_tag       {true} \
-    CONFIG.axisten_if_enable_rx_msg_intfc     {false} \
+    CONFIG.mode_selection                       {Advanced} \
+    CONFIG.device_port_type                     {Root_Port_of_PCI_Express_Root_Complex} \
+    CONFIG.en_gt_selection                      {true} \
+    CONFIG.select_quad                          {GTY_Quad_224} \
+    CONFIG.PL_LINK_CAP_MAX_LINK_WIDTH           {X4} \
+    CONFIG.PL_LINK_CAP_MAX_LINK_SPEED           {8.0_GT/s} \
+    CONFIG.axisten_if_width                     {128_bit} \
+    CONFIG.axisten_freq                         {250} \
+    CONFIG.AXISTEN_IF_RQ_ALIGNMENT_MODE         {DWORD_Aligned} \
+    CONFIG.AXISTEN_IF_CQ_ALIGNMENT_MODE         {DWORD_Aligned} \
+    CONFIG.AXISTEN_IF_RC_STRADDLE               {false} \
+    CONFIG.axisten_if_enable_client_tag         {true} \
+    CONFIG.axisten_if_enable_rx_msg_intfc       {false} \
     CONFIG.axisten_if_enable_msg_route_override {true} \
-    CONFIG.axisten_if_enable_msg_route        {00078} \
-    CONFIG.sys_reset_polarity                 {ACTIVE_LOW} \
-    CONFIG.pf0_max_payload_size               {128_bytes} \
-    CONFIG.cfg_ctl_if                         {true} \
-    CONFIG.cfg_mgmt_if                        {false} \
+    CONFIG.axisten_if_enable_msg_route          {00078} \
+    CONFIG.sys_reset_polarity                   {ACTIVE_LOW} \
+    CONFIG.pf0_dev_cap_max_payload              {128_bytes} \
+    CONFIG.cfg_ctl_if                           {true} \
+    CONFIG.cfg_mgmt_if                          {false} \
 ] [get_ips mp_pcie4_uscale_plus_rp]
 ```
+
+The reference clock is 100 MHz (the core's default).  `boards/soc-mp1-xcku5p/board.tcl`
+generates the core this way when `ENABLE_PCIERP=1` and fails when the core does not
+take one of the values.
+
+### Reset
+The hard block and the soft bridge are always reset together: by `pcie_perst_n`
+low, or by `sw_rst_ni` low (the SoC reset, or `RESET_CTRL[3]` = 0).  The link trains
+again after either, so no completion from before a reset can arrive after it.
 
 ### Key PG213 128-bit Interface Requirements Checked
 - **DWORD-aligned, non-straddled 128-bit mode**:

@@ -51,7 +51,7 @@ module mp_jtag_debug_tb;
 		.s_axi_rdata(sys_rdata), .s_axi_rresp(sys_rresp), .s_axi_rvalid(sys_rvalid), .s_axi_rready(1'b1),
 		.ddr4_cal_done_i(1'b1), .mmcm_locked_i(rst_n),
 		.gpu_irq_i(1'b0), .sdio_irq_i(1'b0), .eth_irq_i(1'b0), .uart_irq_i(1'b0),
-		.pcie_lnk_up_i(1'b0), .pcie_irq_i(1'b0),
+		.pcie_lnk_up_i(1'b0), .pcie_irq_i(1'b0), .pcie_state_i(9'd0),
 		.led_o(sys_led_unused), .fan_pwm_o(sys_fan_pwm),
 		.gpu_sw_rst_no(sys_rst0), .sdio_sw_rst_no(sys_rst1),
 		.eth_sw_rst_no(sys_rst2), .pcie_sw_rst_no(sys_rst3),

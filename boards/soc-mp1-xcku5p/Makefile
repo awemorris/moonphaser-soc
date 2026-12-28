@@ -31,6 +31,7 @@ PCIERP_SRCS := \
 	$(PERIPH_DIR)/pcierp/mp_pcie_rp_rc_demux.v \
 	$(PERIPH_DIR)/pcierp/mp_pcie_rp_inb_dma.v \
 	$(PERIPH_DIR)/pcierp/mp_pcie_rp_core.v \
+	$(PERIPH_DIR)/pcierp/mp_pcie_rp_state.v \
 	$(PERIPH_DIR)/pcierp/mp_pcie_rp_xcku5p.v
 
 PCIERP_STUB := $(PERIPH_DIR)/pcierp/mp_pcie4_uscale_plus_rp_stub.v

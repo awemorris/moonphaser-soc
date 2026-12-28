@@ -14,6 +14,13 @@
  * (See rtl/mp1/pcierp/README.md for exact create_ip Tcl settings,
  *  and mp_pcie4_uscale_plus_rp_stub.v for lint-only port verification.)
  *
+ * Reset inputs:
+ *   pcie_perst_n and sw_rst_ni (a register of the SoC's peripheral clock that
+ *   holds the software reset and the SoC's own reset) both reset the hard
+ *   block and the soft bridge together.  The bridge is never reset alone: the
+ *   hard block would keep a half-sent packet or a completion of the time
+ *   before.  The link therefore trains again after either reset.
+ *
  * Reset Domain Note:
  *   user_rst_no deasserts synchronously in user_clk_o when both pcie_perst_n
  *   is deasserted and user_reset from the hard block is low. SoC integration
@@ -49,6 +56,7 @@ module mp_pcie_rp_xcku5p #(
 	output wire                   user_clk_o,
 	output wire                   user_rst_no,
 	output wire                   user_lnk_up_o,
+	output wire [5:0]             cfg_ltssm_state_o,
 
 	/* RP CSRs (AXI4-Lite 32-bit, user_clk_o domain) */
 	input  wire [11:0]            s_csr_awaddr,
@@ -168,6 +176,7 @@ module mp_pcie_rp_xcku5p #(
 	wire user_clk;
 	wire user_reset;
 	wire user_lnk_up;
+	wire [5:0] cfg_ltssm_state;
 
 	/* 100 MHz PCIe differential reference clock buffer */
 	IBUFDS_GTE4 #(
@@ -183,7 +192,8 @@ module mp_pcie_rp_xcku5p #(
 	);
 
 	/* Synchronized active-low reset for user_clk domain */
-	wire rst_async_n = pcie_perst_n && !user_reset && sw_rst_ni;
+	wire sys_rst_n = pcie_perst_n && sw_rst_ni;
+	wire rst_async_n = sys_rst_n && !user_reset;
 	(* ASYNC_REG = "TRUE" *) reg [1:0] rst_sync_r;
 	always @(posedge user_clk or negedge rst_async_n) begin
 		if (!rst_async_n)
@@ -196,6 +206,7 @@ module mp_pcie_rp_xcku5p #(
 	assign user_clk_o    = user_clk;
 	assign user_rst_no   = user_rst_n;
 	assign user_lnk_up_o = user_lnk_up;
+	assign cfg_ltssm_state_o = cfg_ltssm_state;
 
 	/* Native 128-bit AXI4-Stream wires between pcie4_uscale_plus and mp_pcie_rp_core */
 	wire [127:0] s_axis_rq_tdata;
@@ -227,7 +238,6 @@ module mp_pcie_rp_xcku5p #(
 	wire         s_axis_cc_tvalid;
 	wire [3:0]   s_axis_cc_tready;
 
-	wire [5:0]   cfg_ltssm_state;
 	wire [1:0]   cfg_current_speed;
 	wire [2:0]   cfg_negotiated_width;
 	wire [1:0]   cfg_max_payload;
@@ -241,7 +251,7 @@ module mp_pcie_rp_xcku5p #(
 		.pci_exp_rxn          (pcie_rxn),
 		.sys_clk              (sys_clk),
 		.sys_clk_gt           (sys_clk_gt),
-		.sys_reset            (pcie_perst_n),
+		.sys_reset            (sys_rst_n),
 		.user_clk             (user_clk),
 		.user_reset           (user_reset),
 		.user_lnk_up          (user_lnk_up),

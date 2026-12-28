@@ -12,7 +12,7 @@ Standalone RV64G + Lumiere GPU + 1 GiB DDR4 UMA SoC for the **HamGeek XCKU5P** b
   - Reset-safe `mp_mmio_demux` (1-to-9) & `mp_cpu_axi128_split`: immediate error for peripherals held in soft reset (`HAS_SLAVE_RST_IN=1`) — `SLVERR` (`2'b10`) for non-PCIe peripherals, all-1s (`0xFFFF_FFFF`) + `OKAY` (`2'b00`) on read / `OKAY` on write for PCIe RP CSR/ECAM on reset or timeout, and all-1s + `OKAY` on read / `OKAY` on write for PCIe outbound memory windows (`0x4000_0000`, `0x4_0000_0000`) during reset (`PCIE_ERR_SLVERR=0` default; `SLVERR` when `1`) — plus `mp_mmio_demux` watchdog timeout (`4096` cycles general, `2,000,000` cycles PCIe CSR/ECAM; keep `RP_CPL_TIMEOUT <= 138,832`; note the 128-bit PCIe outbound memory windows in `mp_cpu_axi128_split` have no crossbar timeout), stale-response drain, and sticky per-slave fault latch (a faulted slave returns immediate error until reset) so BootROM/OCM/SysRegs never hang; as an explicit AXI exception, the demux drops downstream `VALID` on timeout or target reset rather than holding `VALID` until `READY`
   - 4-Master 256-bit DDR4 crossbar (`mp_mem_xbar_256`): GPU (512→256) + Sukuna CPU (128→256) + Ethernet DMA (64→256) + PCIe RP Inbound DMA (128→256) → full-width 256-bit 32B-aligned bursts (`AxSIZE=3'b101`, compatible with `C0.DDR4_AxiNarrowBurst=false`) to DDR4 MIG `addr[29:0]`; mid-flight master reset burst abort/zero-strobe padding & R-beat drain
 - **PCIe Root Port (`ENABLE_PCIERP = 1`)**:
-  - `mp_pcie_rp_xcku5p` (`rtl/mp1/pcierp/`, lightweight PCIe Gen3 x4 Root Port soft bridge over `pcie4_uscale_plus:1.3` @ 250 MHz `user_clk`, GTY Quad X0Y15 / PCIE4 X0Y0)
+  - `mp_pcie_rp_xcku5p` (`rtl/mp1/pcierp/`, lightweight PCIe Gen3 x4 Root Port soft bridge over `pcie4_uscale_plus:1.3` @ 250 MHz `user_clk`, GTY Quad 224 / PCIE4 X0Y0)
   - Reset-isolating async AXI CDC bridges (`am_axi_cdc` for CSR/ECAM, `am_axi4_cdc` for 128-bit Outbound MMIO32/MMIO64 and 128-bit Inbound DMA) between `periph_clk` (100 MHz) and `pcie_user_clk` (250 MHz)
   - 8 MSI vectors (`PLIC IRQ 8..15`) + 4 virtual-wire INTx (`PLIC IRQ 16..19`) + `RESET_CTRL[3]` (`pcie_sw_rst_n`)
 - **Peripherals (`periph_clk = 100 MHz`)**:
@@ -87,7 +87,7 @@ Standalone RV64G + Lumiere GPU + 1 GiB DDR4 UMA SoC for the **HamGeek XCKU5P** b
 ### 5.2 SoC SysRegs (`0x1001_0000`)
 - `0x00` `SOC_ID` (RO): `0x4D505331` (`"MPS1"`)
 - `0x04` `VERSION` (RO): `0x00010000`
-- `0x08` `STATUS` (RO): `[0]` DDR4 `cal_done`, `[1]` `mmcm_locked`, `[2]` GPU IRQ, `[3]` SDIO IRQ, `[4]` ETH IRQ, `[5]` UART IRQ, `[6]` PCIe `user_lnk_up`, `[7]` PCIe IRQ (OR of MSI/INTx)
+- `0x08` `STATUS` (RO): `[0]` DDR4 `cal_done`, `[1]` `mmcm_locked`, `[2]` GPU IRQ, `[3]` SDIO IRQ, `[4]` ETH IRQ, `[5]` UART IRQ, `[6]` PCIe `user_lnk_up`, `[7]` PCIe IRQ (OR of MSI/INTx), `[8]` PCIe root port in this SoC, `[9]` PERST# released, `[10]` the PCIe reference clock runs, `[16:11]` the highest `cfg_ltssm_state` since the root port's last reset (0 and 1: no receiver found). The root port's own registers cannot be read before the link is up; these bits can
 - `0x0C` `LED_CTRL` (RW): `[7:0]` SW LED value, `[8]` SW override enable (`0`=HW status/heartbeat)
 - `0x10` `FAN_PWM` (RW): `[7:0]` duty (`0..255`, default `255`), `[8]` enable (`1`)
 - `0x14` `RESET_CTRL` (RW): `[0]` `gpu_rst_n`, `[1]` `sdio_rst_n`, `[2]` `eth_rst_n`, `[3]` `pcie_rst_n` (default `4'b1111`)
@@ -166,10 +166,10 @@ Standalone RV64G + Lumiere GPU + 1 GiB DDR4 UMA SoC for the **HamGeek XCKU5P** b
 | HDMI0 OE | `hdmi_oe` | `HDMI1_OUT_EN` | `Y16` | 84 | +3.3V | `LVCMOS33` |
 | LEDs | `led[0..7]` | `LED0..LED7` | `E16`, `E17`, `F15`, `D15`, `B16`, `D18`, `G15`, `E22` | 67 | +1.8V | `LVCMOS18` |
 | Fan PWM | `fan_pwm` | `FAN_PWM` | `E15` | 67 | +1.8V | `LVCMOS18` (active-low, `PULLDOWN TRUE`) |
-| PCIe RefClk | `pcie_refclk_p/n` | `PCIE_REFCLK_P/N` | `AB7` / `AB6` | 225 (GTY) | MGT | `IBUFDS_GTE4` |
+| PCIe RefClk | `pcie_refclk_p/n` | `PCIE_REFCLK_P/N` | `AB7` / `AB6` | 224 (GTY) | MGT | `IBUFDS_GTE4` |
 | PCIe PERST# | `pcie_perst_n` | `PCIE_PERST_N` | `F22` | 67 | +1.8V | `LVCMOS18` (pull-up) |
-| PCIe TX[0..3] | `pcie_txp/n[0..3]` | `PCIE_TX0..3` | `AC5`, `AD7`, `AE9`, `AF7` | 225 (GTY) | MGT | GTY Quad X0Y15 |
-| PCIe RX[0..3] | `pcie_rxp/n[0..3]` | `PCIE_RX0..3` | `AB2`, `AD2`, `AE4`, `AF2` | 225 (GTY) | MGT | GTY Quad X0Y15 |
+| PCIe TX[0..3] | `pcie_txp/n[0..3]` | `PCIE_TX0..3` | `AC5`, `AD7`, `AE9`, `AF7` | 224 (GTY) | MGT | lanes X0Y0..X0Y3 |
+| PCIe RX[0..3] | `pcie_rxp/n[0..3]` | `PCIE_RX0..3` | `AB2`, `AD2`, `AE4`, `AF2` | 224 (GTY) | MGT | lanes X0Y0..X0Y3 |
 
 ### Important Hardware & Integration Notes
 1. **Bank 84 SDIO Voltage (`LVCMOS33`)**: The vendor SD SPI example (`XCKU5P_sd/pins.xdc`) mistakenly marked `SD_*` as `LVCMOS18`, but `XCKU5P原理图.pdf` Page 4 (`U0H`) confirms `VCCO_84` (AC15, Y14) is **+3.3V**, MicroSD slot J8 runs at +3.3V with 4.7 kΩ pull-ups, and `HDMI1_OUT_EN` (`Y16`) shares Bank 84 as `LVCMOS33`. Using `LVCMOS33` avoids a Vivado Bank 84 VCCO conflict and matches the physical rail.
@@ -213,6 +213,8 @@ The RTL top (`moonphaser_xcku5p_top.v`) defaults to the full-SoC configuration w
 | `GPU_DIVIDE` | `4` (300 MHz) | `4` (300 MHz) | `GPU_DIVIDE=<int>` |
 | `PER_DIVIDE` | `12` (100 MHz) | `12` (100 MHz) | `PER_DIVIDE=<int>` |
 | `MP1_NO_PCIERP_PORTS` | undefined | defined (`1` when `ENABLE_PCIERP=0`, `0` otherwise) | `MP1_NO_PCIERP_PORTS=0\|1` |
+| `PCIERP_QUAD` | — | `224` (card edge) | `PCIERP_QUAD=224\|226\|227` (the pins in `moonphaser_xcku5p.xdc` are those of 224) |
+| `MP1_PCIE_PERST_DRIVE` | undefined | `0` (`pcie_perst_n` is an input) | `MP1_PCIE_PERST_DRIVE=1` pulls PERST# low for 100 ms after a reset; never use it with the card edge in a host's slot |
 | `GPU_CFG` (GPU configuration) | n/a | `atg3-gfx-vk10-fpga-xcku5p` of the GPU's `config/`; `boards/soc-mp1-xcku5p/disp-only.mk` for a display-only GPU (`NSU=0`, `HAS_DISP=1`, `CP_USE_RV32_CORE=0`, no CP firmware images required) | `make gpu-config GPU_CFG=$PWD/boards/soc-mp1-xcku5p/disp-only.mk` |
 
 ### Output Directory Protection and Stop Conditions

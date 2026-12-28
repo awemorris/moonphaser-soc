@@ -368,7 +368,7 @@ module mp_ddr_alias_sim_top #(
 		.eth_irq_i              (1'b0),
 		.uart_irq_i             (1'b0),
 		.pcie_lnk_up_i          (1'b0),
-		.pcie_irq_i             (1'b0),
+		.pcie_irq_i             (1'b0), .pcie_state_i(9'd0),
 		.led_o                  (),
 		.fan_pwm_o              (),
 		.gpu_sw_rst_no          (),

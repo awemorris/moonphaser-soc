@@ -134,10 +134,14 @@ module moonphaser_xcku5p_top #(
 	output wire        hdmi_oe
 `ifndef MP1_NO_PCIERP_PORTS
 	,
-	/* PCIe Gen3 x4 Root Port (GTY Quad X0Y15 / PCIE4 X0Y0) */
+	/* PCIe Gen3 x4 Root Port (GTY Quad 224 / PCIE4 X0Y0) */
 	input  wire        pcie_refclk_p,
 	input  wire        pcie_refclk_n,
+`ifdef MP1_PCIE_PERST_DRIVE
+	inout  wire        pcie_perst_n,
+`else
 	input  wire        pcie_perst_n,
+`endif
 	output wire [3:0]  pcie_txp,
 	output wire [3:0]  pcie_txn,
 	input  wire [3:0]  pcie_rxp,
@@ -227,6 +231,8 @@ module moonphaser_xcku5p_top #(
 	wire gpu_sw_rst_g;
 	wire gpu_rst_eff_p;
 	wire pcie_lnk_up_p, pcie_irq_p, pcie_rst_eff_p;
+	wire pcie_present, pcie_perst_p, pcie_running_p;
+	wire [5:0] pcie_training_p;
 	wire [7:0] pcie_msi_cpu_sync;
 	wire [3:0] pcie_intx_cpu_sync;
 
@@ -971,6 +977,7 @@ module moonphaser_xcku5p_top #(
 		.uart_irq_i     (uart_irq),
 		.pcie_lnk_up_i  (pcie_lnk_up_p),
 		.pcie_irq_i     (pcie_irq_p),
+		.pcie_state_i   ({pcie_training_p, pcie_running_p, pcie_perst_p, pcie_present}),
 		.led_o          (led),
 		.fan_pwm_o      (sys_fan_pwm),
 		.gpu_sw_rst_no  (gpu_sw_rst_n),
@@ -1145,8 +1152,43 @@ module moonphaser_xcku5p_top #(
 `ifndef MP1_NO_PCIERP_PORTS
 		if (ENABLE_PCIERP != 0) begin : g_pcierp
 			wire        pcie_user_clk, pcie_user_rst_n, pcie_lnk_up_u;
+			wire [5:0]  pcie_ltssm_u;
 			wire [7:0]  pcie_msi_u;
 			wire [3:0]  pcie_intx_u;
+
+			/* The root port and its clock crossings are reset with the rest of the SoC (the
+			 * debugger's halt included), so that no answer to an access of the time before
+			 * reaches the CPU afterwards. */
+			reg         pcie_soc_rst_n_q;
+			always @(posedge periph_clk or negedge periph_rst_n) begin
+				if (!periph_rst_n)
+					pcie_soc_rst_n_q <= 1'b0;
+				else
+					pcie_soc_rst_n_q <= soc_rst_n_p && pcie_sw_rst_n;
+			end
+
+`ifdef MP1_PCIE_PERST_DRIVE
+			/* PERST# as an open drain: low for 100 ms after the SoC's reset, then released.
+			 * Only for a board that no host's slot holds: a host drives this line itself. */
+			reg [23:0]  perst_cnt_q;
+			reg         perst_low_q;
+			wire        pcie_perst_in_n;
+			always @(posedge periph_clk or negedge periph_rst_n) begin
+				if (!periph_rst_n) begin
+					perst_cnt_q <= 24'd0;
+					perst_low_q <= 1'b1;
+				end else if (!pcie_soc_rst_n_q) begin
+					perst_cnt_q <= 24'd0;
+					perst_low_q <= 1'b1;
+				end else if (perst_low_q) begin
+					perst_cnt_q <= perst_cnt_q + 24'd1;
+					perst_low_q <= (perst_cnt_q != 24'd10_000_000);
+				end
+			end
+			IOBUF u_perst_buf (.IO(pcie_perst_n), .I(1'b0), .O(pcie_perst_in_n), .T(!perst_low_q));
+`else
+			wire        pcie_perst_in_n = pcie_perst_n;
+`endif
 
 			/* RP CSR CDC: periph_clk (100 MHz) -> pcie_user_clk (250 MHz) */
 			wire [11:0] pcie_csr_awaddr, pcie_csr_araddr;
@@ -1160,7 +1202,7 @@ module moonphaser_xcku5p_top #(
 			wire        m7_bid_unused, m7_rid_unused, m7_rlast_unused;
 
 			am_axi_cdc #(.A_W(12), .ID_W(1), .LEN_W(1), .D_W(32), .DEPTH_LOG2(2)) u_pcie_csr_cdc (
-				.s_clk(periph_clk), .s_rst_n(periph_rst_n),
+				.s_clk(periph_clk), .s_rst_n(soc_rst_n_p),
 				.s_awaddr(m7_awaddr[11:0]), .s_awid(1'b0), .s_awvalid(m7_awvalid), .s_awready(m7_awready),
 				.s_wdata(m7_wdata), .s_wstrb(m7_wstrb), .s_wlast(1'b1), .s_wvalid(m7_wvalid), .s_wready(m7_wready),
 				.s_bid(m7_bid_unused), .s_bresp(m7_bresp), .s_bvalid(m7_bvalid), .s_bready(m7_bready),
@@ -1190,7 +1232,7 @@ module moonphaser_xcku5p_top #(
 			wire        m8_bid_unused, m8_rid_unused, m8_rlast_unused;
 
 			am_axi_cdc #(.A_W(28), .ID_W(1), .LEN_W(1), .D_W(32), .DEPTH_LOG2(2)) u_pcie_ecam_cdc (
-				.s_clk(periph_clk), .s_rst_n(periph_rst_n),
+				.s_clk(periph_clk), .s_rst_n(soc_rst_n_p),
 				.s_awaddr(m8_awaddr), .s_awid(1'b0), .s_awvalid(m8_awvalid), .s_awready(m8_awready),
 				.s_wdata(m8_wdata), .s_wstrb(m8_wstrb), .s_wlast(1'b1), .s_wvalid(m8_wvalid), .s_wready(m8_wready),
 				.s_bid(m8_bid_unused), .s_bresp(m8_bresp), .s_bvalid(m8_bvalid), .s_bready(m8_bready),
@@ -1222,7 +1264,7 @@ module moonphaser_xcku5p_top #(
 			wire [15:0]  pcie_mmio_wstrb;
 
 			am_axi4_cdc #(.A_W(36), .D_W(128), .ID_W(8), .DEPTH_LOG2(3), .USE_BRAM(0)) u_pcie_mmio_cdc (
-				.s_clk(periph_clk), .s_rst_n(periph_rst_n),
+				.s_clk(periph_clk), .s_rst_n(soc_rst_n_p),
 				.s_awid(xpm_awid), .s_awaddr(xpm_awaddr), .s_awlen(xpm_awlen),
 				.s_awsize(xpm_awsize), .s_awburst(xpm_awburst), .s_awcache(xpm_awcache), .s_awprot(xpm_awprot),
 				.s_awvalid(xpm_awvalid), .s_awready(xpm_awready),
@@ -1276,7 +1318,7 @@ module moonphaser_xcku5p_top #(
 				.s_arvalid(pcie_dma_arvalid), .s_arready(pcie_dma_arready),
 				.s_rid(pcie_dma_rid), .s_rdata(pcie_dma_rdata), .s_rresp(pcie_dma_rresp),
 				.s_rlast(pcie_dma_rlast), .s_rvalid(pcie_dma_rvalid), .s_rready(pcie_dma_rready),
-				.m_clk(periph_clk), .m_rst_n(periph_rst_n),
+				.m_clk(periph_clk), .m_rst_n(soc_rst_n_p),
 				.m_awid(xpd_awid), .m_awaddr(xpd_awaddr), .m_awlen(xpd_awlen),
 				.m_awsize(xpd_awsize), .m_awburst(xpd_awburst), .m_awcache(xpd_awcache), .m_awprot(xpd_awprot),
 				.m_awvalid(xpd_awvalid), .m_awready(xpd_awready),
@@ -1302,8 +1344,8 @@ module moonphaser_xcku5p_top #(
 			) u_pcierp (
 				.pcie_refclk_p (pcie_refclk_p),
 				.pcie_refclk_n (pcie_refclk_n),
-				.pcie_perst_n  (pcie_perst_n),
-				.sw_rst_ni     (pcie_sw_rst_n),
+				.pcie_perst_n  (pcie_perst_in_n),
+				.sw_rst_ni     (pcie_soc_rst_n_q),
 				.pcie_txp      (pcie_txp),
 				.pcie_txn      (pcie_txn),
 				.pcie_rxp      (pcie_rxp),
@@ -1311,6 +1353,7 @@ module moonphaser_xcku5p_top #(
 				.user_clk_o    (pcie_user_clk),
 				.user_rst_no   (pcie_user_rst_n),
 				.user_lnk_up_o (pcie_lnk_up_u),
+				.cfg_ltssm_state_o(pcie_ltssm_u),
 				.s_csr_awaddr  (pcie_csr_awaddr),  .s_csr_awprot (3'b000),
 				.s_csr_awvalid (pcie_csr_awvalid), .s_csr_awready(pcie_csr_awready),
 				.s_csr_wdata   (pcie_csr_wdata),   .s_csr_wstrb  (pcie_csr_wstrb),
@@ -1382,6 +1425,17 @@ module moonphaser_xcku5p_top #(
 
 			/* Sync PCIe status/reset into periph_clk and IRQs into cpu_clk */
 			am_sync sync_pcie_rst_fb (.clk(periph_clk), .rst_n(periph_rst_n), .d(pcie_user_rst_n), .q(pcie_rst_eff_p));
+			am_sync sync_pcie_perst  (.clk(periph_clk), .rst_n(periph_rst_n), .d(pcie_perst_in_n), .q(pcie_perst_p));
+			assign  pcie_present = 1'b1;
+			mp_pcie_rp_state u_pcie_state (
+				.user_clk          (pcie_user_clk),
+				.rst_async_ni      (pcie_perst_in_n && pcie_soc_rst_n_q),
+				.cfg_ltssm_state_i (pcie_ltssm_u),
+				.clk               (periph_clk),
+				.rst_n             (periph_rst_n),
+				.running_o         (pcie_running_p),
+				.training_o        (pcie_training_p)
+			);
 			am_sync sync_pcie_lnk    (.clk(periph_clk), .rst_n(periph_rst_n), .d(pcie_lnk_up_u),   .q(pcie_lnk_up_p));
 			am_sync sync_pcie_irq_p  (.clk(periph_clk), .rst_n(periph_rst_n), .d(pcie_irq_u_q),    .q(pcie_irq_p));
 			am_sync #(.W(8)) sync_pcie_msi  (.clk(cpu_clk), .rst_n(cpu_rst_n), .d(pcie_msi_u_q), .q(pcie_msi_cpu_sync));
@@ -1392,6 +1446,10 @@ module moonphaser_xcku5p_top #(
 `else
 		if (1) begin : g_no_pcierp
 `endif
+			assign pcie_present       = 1'b0;
+			assign pcie_perst_p       = 1'b0;
+			assign pcie_running_p     = 1'b0;
+			assign pcie_training_p    = 6'd0;
 			assign pcie_rst_eff_p     = 1'b0;
 			assign pcie_lnk_up_p      = 1'b0;
 			assign pcie_irq_p         = 1'b0;

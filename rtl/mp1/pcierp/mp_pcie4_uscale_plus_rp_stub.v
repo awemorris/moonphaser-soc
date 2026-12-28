@@ -95,7 +95,7 @@ module mp_pcie4_uscale_plus_rp (
 	assign pci_exp_txp          = 4'd0;
 	assign pci_exp_txn          = 4'd0;
 	assign user_clk             = sys_clk;
-	assign user_reset           = 1'b0;
+	assign user_reset           = 1'b1;	/* as in the hard block while there is no link */
 	assign user_lnk_up          = 1'b0;
 	assign s_axis_rq_tready     = 4'd0;
 	assign m_axis_rc_tdata      = 128'd0;

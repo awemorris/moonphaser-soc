@@ -1325,7 +1325,7 @@ set outdir [lindex $argv 1]
 set mode   [lindex $argv 2]
 
 set ::vc_has_gpu    [expr {$mode ne "gpu0_baseline"}]
-set ::vc_has_pcierp [expr {$mode eq "pcierp_reject"}]
+set ::vc_has_pcierp [expr {$mode eq "pcierp_no_ports"}]
 set ::vc_has_eth    1
 
 array set ::vc_clk_period {
@@ -1394,7 +1394,7 @@ if {$::vc_has_gpu} {
 	}
 }
 if {$::vc_has_pcierp} {
-	lappend ::vc_cells g_pcierp.u_pcierp
+	lappend ::vc_cells g_pcierp.u_pcierp/u_pcie4_ip
 }
 
 proc get_msg_config {args} { return 0 }
@@ -1653,9 +1653,9 @@ if {$rc == 0 && [string match "*mp1_bus_skew=49/49*max_delay_xdc=17/17*ci_pairs=
 	fail "verify_constraints: ENABLE_GPU=1 valid" "rc=$rc\n$out"
 }
 
-# 5c. PCIe still rejected + 3 mutation classes (drop pair, reverse direction, increase value) + ui->gpu drop + missing pixels + unused GPU FP + unmatched hier
+# 5c. PCIe cells without ports + 3 mutation classes (drop pair, reverse direction, increase value) + ui->gpu drop + missing pixels + unused GPU FP + unmatched hier
 foreach vneg {
-	{pcierp_reject         "verify_constraints-neg: PCIe still rejected"                         "*does not yet implement PCIe CDC checks*"}
+	{pcierp_no_ports       "verify_constraints-neg: PCIe cells without PCIe ports must fail"     "*do not go together*"}
 	{mut_bs_drop           "verify_constraints-mut: drop 1 GPU bus_skew pair"                    "*missing set_bus_skew 'gpu_dc_px_wr'*"}
 	{mut_md_drop           "verify_constraints-mut: drop 1 GPU max_delay pair"                   "*missing set_max_delay -datapath_only pair gpu->pclk*"}
 	{mut_md_drop_ui_gpu    "verify_constraints-mut: drop ui->gpu max_delay pair"                 "*missing set_max_delay -datapath_only pair ui->gpu*"}

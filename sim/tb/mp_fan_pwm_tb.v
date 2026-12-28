@@ -76,7 +76,7 @@ module mp_fan_pwm_tb;
 		.eth_irq_i      (1'b0),
 		.uart_irq_i     (1'b0),
 		.pcie_lnk_up_i  (1'b0),
-		.pcie_irq_i     (1'b0),
+		.pcie_irq_i     (1'b0), .pcie_state_i(9'd0),
 		.led_o          (led),
 		.fan_pwm_o      (sys_fan_pwm),
 		.gpu_sw_rst_no  (gpu_sw_rst_n),

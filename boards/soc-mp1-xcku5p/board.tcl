@@ -104,6 +104,8 @@ proc board_get_params {} {
 	set per_divide        [_mp1_require_int PER_DIVIDE        [_mp1_env_or PER_DIVIDE 12]]
 	set default_no_pcie_ports [expr {$enable_pcierp == 0 ? 1 : 0}]
 	set no_pcierp_ports   [_mp1_require_int MP1_NO_PCIERP_PORTS [_mp1_env_or MP1_NO_PCIERP_PORTS $default_no_pcie_ports]]
+	set pcierp_quad       [_mp1_require_int PCIERP_QUAD       [_mp1_env_or PCIERP_QUAD 224]]
+	set perst_drive       [_mp1_require_int MP1_PCIE_PERST_DRIVE [_mp1_env_or MP1_PCIE_PERST_DRIVE 0]]
 	set reset_replicate   [_mp1_require_int VIVADO_RESET_REPLICATE [_mp1_env_or VIVADO_RESET_REPLICATE 1]]
 	set route_margin_ps   [_mp1_get_route_margin_ps]
 	return [dict create \
@@ -115,6 +117,8 @@ proc board_get_params {} {
 		GPU_DIVIDE             $gpu_divide \
 		PER_DIVIDE             $per_divide \
 		MP1_NO_PCIERP_PORTS    $no_pcierp_ports \
+		PCIERP_QUAD            $pcierp_quad \
+		MP1_PCIE_PERST_DRIVE   $perst_drive \
 		VIVADO_RESET_REPLICATE $reset_replicate \
 		VIVADO_ROUTE_MARGIN_PS $route_margin_ps]
 }
@@ -192,6 +196,7 @@ proc board_rtl_files {root topdir top} {
 			[file join $periph_dir pcierp mp_pcie_rp_rc_demux.v] \
 			[file join $periph_dir pcierp mp_pcie_rp_inb_dma.v] \
 			[file join $periph_dir pcierp mp_pcie_rp_core.v] \
+			[file join $periph_dir pcierp mp_pcie_rp_state.v] \
 			[file join $periph_dir pcierp mp_pcie_rp_xcku5p.v]]
 		set all_rtl [concat $all_rtl $pcierp_srcs]
 	}
@@ -211,7 +216,15 @@ proc board_ip_files {root topdir out ipdir} {
 	if {![file exists $ddr4_xci]} {
 		error "vivado-build: ERROR: DDR4 IP not found: $ddr4_xci"
 	}
-	return [list $ddr4_xci]
+	set xcis [list $ddr4_xci]
+	if {[dict get [board_get_params] ENABLE_PCIERP] != 0} {
+		set pcie_xci [file join $ipdir mp_pcie4_uscale_plus_rp mp_pcie4_uscale_plus_rp.xci]
+		if {![file exists $pcie_xci]} {
+			error "vivado-build: ERROR: PCIe IP not found: $pcie_xci"
+		}
+		lappend xcis $pcie_xci
+	}
+	return $xcis
 }
 
 proc board_xdc_files {root topdir top} {
@@ -232,6 +245,9 @@ proc board_synth_extra_args {root topdir top part} {
 	set args [list]
 	if {[dict get $params MP1_NO_PCIERP_PORTS] != 0} {
 		lappend args -verilog_define MP1_NO_PCIERP_PORTS
+	}
+	if {[dict get $params MP1_PCIE_PERST_DRIVE] != 0} {
+		lappend args -verilog_define MP1_PCIE_PERST_DRIVE
 	}
 	foreach k {ENABLE_GPU ENABLE_PCIERP ENABLE_ETH ENABLE_JTAG_DEBUG CPU_DIVIDE GPU_DIVIDE PER_DIVIDE} {
 		lappend args -generic "${k}=[dict get $params $k]"
@@ -329,10 +345,20 @@ proc board_print_log_header {root topdir top part rtl_count} {
 # Each entry is a 3-element list: {SEVERITY MESSAGE_ID FULL_MESSAGE_TEXT}
 # where SEVERITY is "ERROR" or "CRITICAL WARNING", MESSAGE_ID is the bracketed
 # Vivado ID (e.g. "Vivado 12-13650"), and FULL_MESSAGE_TEXT is the exact full
-# log line. Never allowlist by message ID alone or by count.
+# log line, but for the directory of the constraint file at its end, which is that
+# of the build. Never allowlist by message ID alone or by count.
 # Every entry must be accompanied by an explicit harmlessness justification.
 proc board_log_allowlist {} {
-	return [list]
+	if {[dict get [board_get_params] ENABLE_PCIERP] == 0} {
+		return [list]
+	}
+	# Both come from pcie4_uscale_plus 1.3's own constraint files, whose names do not
+	# match its own netlist.  The first would relax the paths from the core's reset
+	# input, which end at synchronizers that the core excepts one by one; the second
+	# is an estimate for the power report.
+	return [list \
+		{{CRITICAL WARNING} {Vivado 12-4739} {CRITICAL WARNING: [Vivado 12-4739] set_false_path:No valid object(s) found for '-from [get_pins sys_reset]'. [ip_pcie4_uscale_plus_impl_x0y0.xdc:56]}} \
+		{{CRITICAL WARNING} {Vivado 12-4739} {CRITICAL WARNING: [Vivado 12-4739] set_switching_activity:No valid object(s) found for '-objects [get_nets mp_pcie4_uscale_plus_rp_pcie_4_0_pipe_inst/sys_reset*]'. [ip_pcie4_uscale_plus_x0y0.xdc:228]}}]
 }
 
 proc board_log_line_allowed {line allowlist} {
@@ -342,9 +368,10 @@ proc board_log_line_allowed {line allowlist} {
 	if {$msg_id eq ""} {
 		return 0
 	}
+	regsub {\[/[^][]*/([^][/]+:[0-9]+)\]$} $line {[\1]} short
 	foreach entry $allowlist {
 		lassign $entry a_sev a_id a_full
-		if {$sev eq $a_sev && $msg_id eq $a_id && $line eq $a_full} {
+		if {$sev eq $a_sev && $msg_id eq $a_id && ($line eq $a_full || $short eq $a_full)} {
 			return 1
 		}
 	}
@@ -1612,6 +1639,55 @@ proc board_generate_ip {ip_out} {
 	generate_target {instantiation_template synthesis} [get_ips $name]
 	synth_ip [get_ips $name]
 	puts "board.tcl: $name done"
+
+	if {[dict get [board_get_params] ENABLE_PCIERP] != 0} {
+		_mp1_generate_pcierp_ip $out
+	}
+}
+
+# The PCIe hard block as a Gen3 x4 root port (128 bits at 250 MHz, 100 MHz
+# reference clock).  PCIERP_QUAD names the transceivers: 224 is the card edge,
+# 226 and 227 are the FMC connector.
+proc _mp1_generate_pcierp_ip {out} {
+	set name mp_pcie4_uscale_plus_rp
+	set quad [dict get [board_get_params] PCIERP_QUAD]
+	create_ip -vlnv xilinx.com:ip:pcie4_uscale_plus:1.3 -module_name $name -dir $out
+	set ip [get_ips $name]
+	set want [list \
+		mode_selection                      Advanced \
+		device_port_type                    Root_Port_of_PCI_Express_Root_Complex \
+		en_gt_selection                     true \
+		select_quad                         GTY_Quad_$quad \
+		PL_LINK_CAP_MAX_LINK_WIDTH          X4 \
+		PL_LINK_CAP_MAX_LINK_SPEED          8.0_GT/s \
+		axisten_if_width                    128_bit \
+		axisten_freq                        250 \
+		AXISTEN_IF_RQ_ALIGNMENT_MODE        DWORD_Aligned \
+		AXISTEN_IF_CQ_ALIGNMENT_MODE        DWORD_Aligned \
+		AXISTEN_IF_RC_STRADDLE              false \
+		axisten_if_enable_client_tag        true \
+		axisten_if_enable_rx_msg_intfc      false \
+		axisten_if_enable_msg_route_override true \
+		axisten_if_enable_msg_route         00078 \
+		sys_reset_polarity                  ACTIVE_LOW \
+		pf0_dev_cap_max_payload             128_bytes \
+		cfg_ctl_if                          true \
+		cfg_mgmt_if                         false]
+	set dict_arg [list]
+	foreach {k v} $want {
+		lappend dict_arg CONFIG.$k $v
+	}
+	set_property -dict $dict_arg $ip
+	# A name or a value that the core does not take is dropped with a warning
+	foreach {k v} $want {
+		set got [get_property CONFIG.$k $ip]
+		if {![string equal -nocase $got $v]} {
+			error "board.tcl: $name: CONFIG.$k is '$got', not '$v'"
+		}
+	}
+	generate_target {instantiation_template synthesis} $ip
+	synth_ip $ip
+	puts "board.tcl: $name done (GTY quad $quad)"
 }
 
 if {![info exists ::vivado_build_board_sourcing]} {
@@ -1624,7 +1700,11 @@ if {![info exists ::vivado_build_board_sourcing]} {
 			puts "BOARD_REQUIRE_EMPTY_OUT=1"
 			puts "BOARD_STRICT_LOG_CHECK=1"
 			puts "BOARD_GENERATE_IP=1"
-			puts "BOARD_IP_NAMES='atg_xcku5p_ddr4'"
+			set ip_names atg_xcku5p_ddr4
+			if {[dict get [board_get_params] ENABLE_PCIERP] != 0} {
+				lappend ip_names mp_pcie4_uscale_plus_rp
+			}
+			puts "BOARD_IP_NAMES='$ip_names'"
 			puts "BOARD_INIT_MAKE_DIR='fw/mp1-bootrom'"
 			puts "BOARD_INIT_MAKE_TARGET='bootrom.hex'"
 			puts "BOARD_INIT_SRC='fw/mp1-bootrom/bootrom.hex'"

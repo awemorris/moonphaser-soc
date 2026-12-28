@@ -375,7 +375,7 @@ module mp_err_intg_tb;
 		.s_axi_rdata(m3_rdata_sr), .s_axi_rresp(m3_rresp_sr), .s_axi_rvalid(m3_rvalid_sr), .s_axi_rready(m3_rready),
 		.ddr4_cal_done_i(1'b1), .mmcm_locked_i(1'b1),
 		.gpu_irq_i(1'b0), .sdio_irq_i(1'b0), .eth_irq_i(1'b0), .uart_irq_i(1'b0),
-		.pcie_lnk_up_i(1'b0), .pcie_irq_i(1'b0),
+		.pcie_lnk_up_i(1'b0), .pcie_irq_i(1'b0), .pcie_state_i(9'd0),
 		.led_o(), .fan_pwm_o(),
 		.gpu_sw_rst_no(gpu_sw_rst_n), .sdio_sw_rst_no(sdio_sw_rst_n),
 		.eth_sw_rst_no(eth_sw_rst_n), .pcie_sw_rst_no(pcie_sw_rst_n),
