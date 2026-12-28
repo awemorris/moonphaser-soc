@@ -193,8 +193,8 @@ them and the check does not look at it: with gcc 14.2.0 there are 43, of which
 `make -C fw/mp1-bootloader check` tests the card tool.
 
 `make -C external/linux qemu-check` needs `qemu-system-riscv64` and
-`qemu-riscv64`, and takes about two minutes.  It boots the kernel, the ramdisk
+`qemu-riscv64`, and takes about three minutes.  It boots the kernel, the ramdisk
 and the SBI firmware on two harts without compressed instructions, compares
-programs of busybox with those of the host, keeps both harts busy for a minute
-and powers the machine off.  QEMU has none of the devices of `mp1`, so this
+programs of busybox with those of the host, keeps both harts busy for a
+minute, switches between many processes for another and powers the machine off.  QEMU has none of the devices of `mp1`, so this
 says nothing of the card, the network or the bus.

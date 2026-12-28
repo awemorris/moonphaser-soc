@@ -92,6 +92,7 @@ RT_SOURCES := $(addprefix $(ZEDBSD)/src/libc/,softfloat.c softfloat128.c \
 CC_MP1 := $(OUTDIR)/bin/mp1-linux-cc
 SAMPLE := $(OUTDIR)/sample/sample
 UNALIGNED := $(OUTDIR)/sample/unaligned
+SWITCH := $(OUTDIR)/sample/switch
 COMPRESSED := $(OUTDIR)/sample/compressed
 
 # busybox, and the headers of the kernel it is compiled with.
@@ -373,7 +374,7 @@ $(SAMPLE): $(LINUX_DIR)/tests/sample.c $(CC_MP1)
 	@$(call logged,$(@D)/build.log,$(CC_MP1) -O2 -Wall -Wextra -pthread $< -o $@)
 
 # The last line fails on a warning of the builds above, and on a missing log.
-$(UNALIGNED): $(LINUX_DIR)/tests/qemu/unaligned.c $(CC_MP1)
+$(UNALIGNED) $(SWITCH): $(OUTDIR)/sample/%: $(LINUX_DIR)/tests/qemu/%.c $(CC_MP1)
 	@mkdir -p $(@D)
 	$(CC_MP1) -O2 -Wall -Wextra -Werror $< -o $@
 
@@ -382,19 +383,19 @@ $(COMPRESSED): $(LINUX_DIR)/tests/qemu/compressed.S
 	$(CROSS)gcc -nostdlib -static $< -o $@
 
 # Not a part of check: it needs QEMU.
-qemu-check: fw kernel rootfs $(UNALIGNED) $(COMPRESSED)
+qemu-check: fw kernel rootfs $(UNALIGNED) $(SWITCH) $(COMPRESSED)
 	$(PYTHON) $(LINUX_DIR)/tests/qemu-check.py --sbi $(FW_OUT)/sbi.bin --image $(IMAGE) --ramdisk $(ROOTFS) \
 		--cpio-tool $(GEN_INIT_CPIO) --work $(OUTDIR)/qemu --release "$$(cat $(KOBJ)/include/config/kernel.release)" \
-		--compressed $(COMPRESSED) --unaligned $(UNALIGNED)
+		--compressed $(COMPRESSED) --unaligned $(UNALIGNED) --switch $(SWITCH)
 
 # The build of busybox warns in its own sources, so its log is not looked at.
-check: kernel runtime $(SAMPLE) $(UNALIGNED) busybox rootfs card
+check: kernel runtime $(SAMPLE) $(UNALIGNED) $(SWITCH) busybox rootfs card
 	$(LINUX_DIR)/tests/test-sources.sh $(OUTDIR)/tests
 	PYTHON=$(PYTHON) $(LINUX_DIR)/tests/test-checks.sh $(OUTDIR)/tests $(CROSS) $(KERNEL_CONFIG) $(KOBJ)/.config
 	$(LINUX_DIR)/check-config.sh $(KERNEL_CONFIG) $(KOBJ)/.config
 	$(PYTHON) $(NO_COMPRESSED) $(addprefix --data ,$(VMLINUX_DATA)) $(KOBJ)/vmlinux
 	$(CHECK_OBJECTS) --tree $(KOBJ) $(addprefix --section ,$(VMLINUX_DATA))
-	$(PYTHON) $(NO_COMPRESSED) $(KOBJ)/arch/riscv/kernel/vdso/vdso.so $(SAMPLE) $(UNALIGNED) $(BUSYBOX)
+	$(PYTHON) $(NO_COMPRESSED) $(KOBJ)/arch/riscv/kernel/vdso/vdso.so $(SAMPLE) $(UNALIGNED) $(SWITCH) $(BUSYBOX)
 	find $(KOBJ) -name '*.ko' -print0 | xargs -0 -r $(PYTHON) $(NO_COMPRESSED)
 	$(CHECK_OBJECTS) $(MUSL)/lib/libc.a $(MUSL)/lib/crt1.o $(MUSL)/lib/crti.o $(MUSL)/lib/crtn.o $(RT_LIB)
 	$(LINUX_DIR)/check-config.sh $(BB_FRAGMENT) $(BB_OBJ)/.config

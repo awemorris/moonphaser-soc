@@ -8,11 +8,11 @@
 machine with harts that have no compressed instructions, and works at the shell.
 
     qemu-check.py --sbi F --image F --ramdisk F --cpio-tool F --work DIR
-        --release VERSION --compressed F --unaligned F [--seconds N]
+        --release VERSION --compressed F --unaligned F --switch F [--seconds N]
 
 QEMU's machine has none of the devices of mp1, so this checks the instructions
 the programs are made of and the calls between kernel and firmware, nothing of
-the card, the network or the bus.  The whole run takes 300 seconds at most.
+the card, the network or the bus.  The whole run takes 400 seconds at most.
 """
 
 import argparse
@@ -26,7 +26,7 @@ import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-LIMIT = 300
+LIMIT = 400
 PROMPT = b"~ # "
 
 # What the kernel says when something is wrong.
@@ -101,7 +101,7 @@ def make_ramdisk(args, work):
     """Appends the programs of the check to the ramdisk of the card."""
     listing = work / "list"
     files = [("applets.sh", HERE / "qemu/applets.sh"), ("load.sh", HERE / "qemu/load.sh"),
-             ("compressed", args.compressed), ("unaligned", args.unaligned)]
+             ("compressed", args.compressed), ("unaligned", args.unaligned), ("switch", args.switch)]
     listing.write_text("dir /test 0755 0 0\n" + "".join("file /test/%s %s 0755 0 0\n" % (name, os.path.abspath(path)) for name, path in files))
     added = subprocess.run([args.cpio_tool, str(listing)], stdout=subprocess.PIPE, check=True).stdout
     ramdisk = work / "ramdisk.img"
@@ -149,6 +149,9 @@ def checks(machine, args):
     text, status = machine.run("/test/unaligned")
     yield "loads and stores at every place", status == 0, text
 
+    text, status = machine.run("/test/switch %d" % args.seconds)
+    yield "32 processes at the same addresses for %d seconds" % args.seconds, status == 0, text
+
     text, _ = machine.run("dmesg")
     lines = [line for line in text.splitlines() if TROUBLE.search(line)]
     yield "nothing wrong in the kernel's messages", "Linux version" in text and not lines, "\n".join(lines)
@@ -161,7 +164,7 @@ def checks(machine, args):
 def main():
     """Runs the check and returns the exit status."""
     parser = argparse.ArgumentParser(usage="qemu-check.py options")
-    for option in ("sbi", "image", "ramdisk", "cpio-tool", "work", "release", "compressed", "unaligned"):
+    for option in ("sbi", "image", "ramdisk", "cpio-tool", "work", "release", "compressed", "unaligned", "switch"):
         parser.add_argument("--" + option, required=True)
     parser.add_argument("--seconds", type=int, default=60)
     args = parser.parse_args()
