@@ -16,8 +16,9 @@ development.
 This revision has not been run on the board yet.  Until a run is recorded
 here, take it as checked by lint and simulation only.
 
-The PCIe root port is left out of the default build.  No PCIe device has been
-used with it yet.
+The PCIe root port is left out of the default build.  On the board it has only
+been run without a card (its status bits report no reference clock); no PCIe
+device has been used with it yet.
 
 ## Moonphaser SoC v1 (`mp1`)
 

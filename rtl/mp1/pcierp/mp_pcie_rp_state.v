@@ -9,7 +9,7 @@
  * mp_pcie_rp_state: what the SoC can tell of the root port while there is no
  * link.  The hard block holds user_reset for as long as the link is not up,
  * and with it the root port's own registers, so neither says whether the
- * reference clock runs or how far the training came.  This block does not
+ * reference clock runs or which training states it reached.  This block does not
  * depend on user_reset.
  *
  *   running_o:  user_clk, which is made from the reference clock, runs.  It

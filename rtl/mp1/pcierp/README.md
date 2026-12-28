@@ -11,7 +11,7 @@ Designed as a compact alternative to Xilinx's `xdma` AXI Bridge in Root Port mod
 | File | Module | Role |
 | --- | --- | --- |
 | `mp_pcie_rp_core.v` | `mp_pcie_rp_core` | Top-level pure-RTL soft Root Port bridge (OOC synthesis target @ 250 MHz) |
-| `mp_pcie_rp_state.v` | `mp_pcie_rp_state` | Tells, without a link, whether the reference clock runs and how far the training came |
+| `mp_pcie_rp_state.v` | `mp_pcie_rp_state` | Tells, without a link, whether the reference clock runs and the highest training state |
 | `mp_pcie_rp_csr.v` | `mp_pcie_rp_csr` | 32-bit AXI4-Lite RP Control/Status CSRs, MSI pending/mask/status (`irq_o[7:0]`), INTx status (`intx_o[3:0]`), error counters |
 | `mp_pcie_rp_ecam.v` | `mp_pcie_rp_ecam` | 28-bit (256 MiB) ECAM AXI4-Lite bridge + local Bus 0 Dev 0 Fn 0 PCIe Type 1 Config Space + downstream `CfgRd0/1`/`CfgWr0/1` (Dev 0 only on `sec_bus`), rotating 6-bit Tags `0x00..0x1F`, CRS retry + CRS SV, RQ/RC timeout -> `0xFFFFFFFF` |
 | `mp_pcie_rp_out_mmio.v` | `mp_pcie_rp_out_mmio` | AXI4 64/128-bit slave (36-bit addr) outbound 32-bit & 64-bit MMIO -> `MWr`/`MRd`, partial/sparse `WSTRB` handling, container-clamped unaligned reads, split-completion `CplD` reassembly & lifetime-tracked 6-bit Tags `0x20..0x3F` |
