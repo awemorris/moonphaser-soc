@@ -122,12 +122,30 @@ static void complex_arithmetic(void)
 	expect("an infinite product", __builtin_isinf(creal(repaired)) || __builtin_isinf(cimag(repaired)));
 }
 
+/* The same numbers in long double, which is binary128. */
+static void long_complex_arithmetic(void)
+{
+	volatile long double _Complex a = 1.0L + 2.0L * I;
+	volatile long double _Complex b = 3.0L + 4.0L * I;
+	volatile long double _Complex infinite = CMPLXL(__builtin_infl(), __builtin_infl());
+	volatile long double _Complex one = CMPLXL(1.0L, 0.0L);
+	long double _Complex product = a * b;
+	long double _Complex quotient = product / b;
+	long double _Complex repaired = infinite * one;
+
+	expect("product of long double complex", creall(product) == -5.0L && cimagl(product) == 10.0L);
+	expect("quotient of long double complex", creall(quotient) == 1.0L && cimagl(quotient) == 2.0L);
+	expect("an infinite long double product",
+	       __builtin_isinf(creall(repaired)) || __builtin_isinf(cimagl(repaired)));
+}
+
 /* 3^5 = 243, 2^-3 = 1/8, (-2)^3 = -8 and 1.5^4 = 81/16 are exact. */
 static void powers(void)
 {
 	volatile double three = 3.0;
 	volatile double two = 2.0;
 	volatile double minus = -2.0;
+	volatile long double long_three = 3.0L;
 	volatile float half_more = 1.5f;
 	volatile int five = 5;
 	volatile int minus_three = -3;
@@ -138,6 +156,7 @@ static void powers(void)
 	expect("2 to the -3rd", __builtin_powi(two, minus_three) == 0.125);
 	expect("-2 to the 3rd", __builtin_powi(minus, cube) == -8.0);
 	expect("1.5 to the 4th in float", __builtin_powif(half_more, four) == 5.0625f);
+	expect("3 to the 5th in long double", __builtin_powil(long_three, five) == 243.0L);
 }
 
 static void *count_in_thread(void *argument)
@@ -158,6 +177,7 @@ int main(void)
 	division();
 	conversions();
 	complex_arithmetic();
+	long_complex_arithmetic();
 	powers();
 	expect("long double arithmetic", three * three == 9.0L && three / three == 1.0L);
 

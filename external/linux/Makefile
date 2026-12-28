@@ -86,7 +86,8 @@ RT_LIB := $(RT)/libmp1rt.a
 ZEDBSD := $(ROOT)/external/zedBSD
 RT_SOURCES := $(addprefix $(ZEDBSD)/src/libc/,softfloat.c softfloat128.c \
 	compiler-runtime128.c rt/rt-helpers.c rt/rt-conv-helpers.c rt/rt-int32.c \
-	rt/rt-int64.c rt/rt-int128.c rt/rt-conv.c rt/rt-conv-tf.c rt/rt-complex.c rt/rt-powi.c)
+	rt/rt-int64.c rt/rt-int128.c rt/rt-conv.c rt/rt-conv-tf.c rt/rt-complex.c rt/rt-powi.c \
+	rt/rt-complex-tf.c rt/rt-powi-tf.c)
 CC_MP1 := $(OUTDIR)/bin/mp1-linux-cc
 SAMPLE := $(OUTDIR)/sample/sample
 

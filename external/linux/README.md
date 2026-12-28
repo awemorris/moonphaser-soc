@@ -1,39 +1,51 @@
 # Linux for mp1
 
 This directory gets the sources of Linux, busybox and musl, applies the changes
-for `mp1` to them, and builds the Linux kernel, musl and a C compiler for
-programs on `mp1`.
+for `mp1` to them, and builds the SD card image of Linux on `mp1`: the boot
+loader, the SBI firmware, the device tree, the kernel and an initial ramdisk
+with busybox.
 
 | Path | What | License |
 | :--- | :--- | :--- |
 | `linux/` | Linux v6.18.71, a submodule | GPL-2.0 |
 | `linux-patches/` | patches and the configuration of that kernel | GPL-2.0-only |
 | `busybox/` | busybox 1.38.0, a submodule | GPL-2.0 |
-| `busybox-patches/` | changes for that busybox | GPL-2.0-only |
+| `busybox-patches/` | the configuration of that busybox | GPL-2.0-only |
 | `musl/` | musl 1.2.6, a submodule | MIT |
-| `Makefile`, `*.sh`, `check-objects.py`, `runtime/`, `tests/` | the scripts and the compiler wrapper | Zlib |
+| `rootfs/` | the files of the initial ramdisk and how it is listed | Zlib |
+| `Makefile`, `*.sh`, `*.py`, `runtime/`, `tests/` | the scripts and the compiler wrapper | Zlib |
+
+The texts of the licenses are in `LICENSES/`.
 
 ## What is needed
 
 The cross compiler of Debian or Ubuntu, `gcc-riscv64-linux-gnu`, which brings
 its binutils; this tree was built with gcc 14.2.0.  `CROSS=` takes another
-prefix.  The kernel build also needs a compiler for the host, `make`, `flex`,
-`bison` and `bc`, and the checks need `/usr/bin/python3`.
+prefix.  The kernel and the firmware also need a compiler for the host,
+`make`, `flex`, `bison`, `bc`, `dtc` and `fdtput` (the device tree compiler),
+mtools and `gzip`, and the scripts need `/usr/bin/python3`.  Nothing needs
+root.
 
 ## Building
 
 ```sh
-make -C external/linux -j4         # the kernel, musl and the compiler
+make -C external/linux -j4         # everything, up to build/linux/card.img
 make -C external/linux -j4 check   # the same, then the tests on the host
 ```
 
 | Target | What it makes, in `build/linux/` |
 | :--- | :--- |
+| `fw` | the loader's stages, the SBI firmware and the device tree in `fw/`, and the boot ROM in `fw/bootrom/` |
 | `kernel`, `modules` | `linux/arch/riscv/boot/Image`, `linux/vmlinux` and the modules |
 | `musl` | musl in `musl/` |
 | `runtime` | the compiler runtime, `runtime/libmp1rt.a`, and `bin/mp1-linux-cc` |
+| `busybox` | `busybox/busybox` |
+| `rootfs` | `rootfs.cpio.gz` |
+| `dtb` | `card/mp1.dtb` |
+| `card` | `card.img` |
 
-`OUT=DIR` puts the outputs in another directory.
+`OUT=DIR` puts the outputs in another directory.  Nothing is written in the
+source trees: the boot ROM is built from copies of its sources.
 
 The harts of `mp1` have no compressed instructions, and the libraries of a
 RISC-V host compiler do.  So the userland uses none of them:
@@ -48,7 +60,52 @@ statically with musl and with a compiler runtime compiled from the sources of
 
 The configuration of the kernel is `linux-patches/mp1.config`, the whole of
 what is chosen: the build makes `.config` from it with `allnoconfig` and stops
-if a line of it did not take effect.
+if a line of it did not take effect.  busybox is configured with its
+`defconfig` and the lines of `busybox-patches/mp1.config`, checked the same
+way.
+
+## The initial ramdisk
+
+`/init` is the shell script `rootfs/init`: it mounts `proc`, `sysfs` and
+`devtmpfs`, prints the version of the kernel, the number of harts and the
+memory, and starts a shell on the console, a new one when that one ends.
+Power the machine off or restart it with `reboot -f`.  The ramdisk holds
+busybox and the links to its programs, `/usr/bin/mp1-sample` (`tests/sample.c`,
+which checks the compiler runtime) and the license texts in
+`/usr/share/licenses/`.
+
+## The card
+
+`card.img` has a GPT, the loader before the first partition and one FAT32
+partition with these files:
+
+| File | What |
+| :--- | :--- |
+| `sbi.bin` | the SBI firmware |
+| `mp1.dtb` | the device tree |
+| `Image` | the kernel |
+| `ramdisk.img` | the initial ramdisk |
+| `zedbsd.cfg` | the configuration of the loader |
+
+The configuration is the line `kernel=Image` and then one argument of the
+kernel a line, `name=value`; the loader takes no other form.  `CMDLINE=` gives
+the arguments, by default
+
+    console=ttyS0,115200 earlycon=sbi rdinit=/init panic=10
+
+The loader puts `boot0=UUID=...` before them, and the whole command line may be
+1023 bytes at most.  `PCIE=1` and `GPU=1` turn on the PCI Express root port and
+the GPU in the device tree of the card; both are off by default, as the kernel
+stops at a device the bitstream does not have.
+
+```sh
+make -C external/linux card CMDLINE='console=ttyS0,115200 rdinit=/init loglevel=4' CARD=my.img
+sudo dd if=build/linux/card.img of=/dev/sdX bs=4M conv=fsync
+```
+
+Replace `/dev/sdX` with the card's device, which must not be a disk you want to
+keep.  `fw/mp1-bootloader/README.md` describes the card and the loader; the
+loader of this revision does not read a Linux `Image`.
 
 ## Getting the sources
 
@@ -87,18 +144,49 @@ make -C external/linux refresh-patches
 This writes `linux-patches/` again from the commits; the patches from before
 are moved into a `refresh.*` directory of the outputs.
 
+## Licenses and sources
+
+The kernel and busybox are GPL-2.0, and so are the patches and configurations
+for them in `linux-patches/` and `busybox-patches/`; no other file of this
+repository holds code of theirs.  The other files here are under the zlib
+License, musl is MIT, and the compiler runtime comes from zedBSD under the zlib
+License.
+
+To give the card image to others, put its sources beside it:
+
+```sh
+make -C external/linux source-bundle         # build/linux/source-bundle.tar.gz
+make -C external/linux check-source-bundle   # the same, and compares the files
+```
+
+The archive holds the patched Linux tree, busybox, musl, the files of zedBSD
+the compiler runtime is compiled from, the Makefiles and scripts of this
+directory and of `fw/`, the two configurations and a list of the commits.
+Publish the archive of the same build at the same place as the image.
+
 ## Tests
 
 `make -C external/linux check` builds, and then:
 
 - tries the submodule check, the patching and the checks below on small files
   of its own;
-- compares `.config` with `linux-patches/mp1.config`;
-- looks for compressed instructions in the kernel, its vdso and modules, musl,
-  the compiler runtime and a sample program (`tests/sample.c`);
-- fails on a warning of the builds of the kernel, the runtime and the sample.
+- compares the `.config` of the kernel and of busybox with their fragments;
+- looks for compressed instructions in the kernel, its vdso and modules,
+  busybox, musl, the compiler runtime and the sample program;
+- reads the card image back and compares every file of it with what it was made
+  from, with the limits of the loader for the kernel and the command line;
+- fails on a warning of the builds of the kernel, its headers, the runtime and
+  the sample.
 
 `.head.text` and `.init.pi` of `vmlinux` hold data among their code, so the
 object files they are linked from are looked at instead.  The warnings are
 those in the logs under `build/linux/`; the log of the kernel holds every build
 of that directory, so a warning stays in it until a build into a new `OUT=`.
+busybox's own sources give warnings, so its build log, `log/busybox.log`, keeps
+them and the check does not look at it: with gcc 14.2.0 there are 43, of which
+34 discard a `const` in `sysklogd/syslogd_and_logger.c`, 4 may cut a string in
+`miscutils/i2c_tools.c`, and one each is in `miscutils/less.c`,
+`modutils/modutils.c`, `networking/tftp.c`, `procps/powertop.c` and
+`shell/hush.c`.
+
+`make -C fw/mp1-bootloader check` tests the card tool.
