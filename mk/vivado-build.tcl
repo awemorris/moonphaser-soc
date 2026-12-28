@@ -53,6 +53,11 @@ proc apply_msg_settings {topdir} {
 	# can be counted whole (the default limit hides the rest of an ID).
 	if {[info exists ::env(VIVADO_MSG_LIMIT)] && $::env(VIVADO_MSG_LIMIT) ne ""} {
 		set_param messaging.defaultLimit $::env(VIVADO_MSG_LIMIT)
+		# The default does not reach these IDs, which name every register
+		# that synthesis removes or merges; each needs its own limit.
+		foreach id {8-3332 8-3333 8-3848 8-3886 8-6014} {
+			set_msg_config -id "Synth $id" -limit $::env(VIVADO_MSG_LIMIT)
+		}
 		puts "vivado-build: message limit $::env(VIVADO_MSG_LIMIT) per ID"
 	}
 	# TOP_DIR/waive.tcl, when it exists, holds the board's message waivers: one
