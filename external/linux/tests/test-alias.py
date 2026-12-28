@@ -37,7 +37,6 @@ STUBS = """
 
 #define PAGE_SHIFT 12
 #define GENMASK(h, l) (((2UL << (h)) - 1) & ~((1UL << (l)) - 1))
-#define __always_inline inline
 #define ALT_THEAD_PMA(value)
 typedef unsigned long u64;
 typedef struct { unsigned long pte; } pte_t;
