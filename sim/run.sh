@@ -5,7 +5,7 @@
 #
 # SPDX-License-Identifier: Zlib
 
-# Runs the SoC's testbenches, sim/tb/mp_NAME_tb.v.  A testbench prints "PASS
+# Runs the SoC's testbenches, sim/tb/mp_NAME_tb.v and sukuna_NAME_tb.v.  A testbench prints "PASS
 # NAME" at its end and "FAIL ..." on any mismatch; the run passes when PASS is
 # printed and FAIL is not.
 #   sim/run.sh [NAME[:+PLUSARG...]...]   (no NAME: every testbench)
@@ -33,7 +33,7 @@ mpu_top=external/sukuna-risc/rtl/sukuna_top.v
 board=boards/soc-mp1-xcku5p
 
 if [ $# -eq 0 ]; then
-	set -- $(ls sim/tb/mp_*_tb.v | sed 's|.*/||; s|_tb\.v$||' | grep -vx mp_disp_only_top)
+	set -- $(ls sim/tb/mp_*_tb.v sim/tb/sukuna_*_tb.v | sed 's|.*/||; s|_tb\.v$||' | grep -vx mp_disp_only_top)
 fi
 
 have_config=0
@@ -102,7 +102,11 @@ for ent in "$@"; do
 		*)
 			extra=$(sed -n 's/^ \* sim-sources: //p' "$tb" | sed "s|\$LIB_RTL_DIR|$LIB_RTL_DIR|g")
 			vvp_bin="$out/$name${tag:+.$tag}.vvp"
-			if ! iverilog -g2005 -Wall -Wno-timescale -I"$GPU_RTL_DIR/rop" -I"$GPU_INC_DIR" -Isim/tb -I"$mpu_dir/include" \
+			wflags=
+			case "$name" in
+				sukuna_*) wflags=-Wno-sensitivity-entire-array ;;
+			esac
+			if ! iverilog -g2005 -Wall -Wno-timescale $wflags -I"$GPU_RTL_DIR/rop" -I"$GPU_INC_DIR" -Isim/tb -I"$mpu_dir/include" \
 				$defines -s "${name}_tb" -o "$vvp_bin" "$tb" $extra 2>"$out/$name.build"; then
 				sync
 				cat "$out/$name.build" >&2
