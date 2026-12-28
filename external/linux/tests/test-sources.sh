@@ -219,9 +219,14 @@ setup git -C "$tree" checkout -q -- file
 run "one patch less" build linux-tree
 [ ! -e "$tree/added" ] || fail "the file of the removed patch stays"
 ok
+# The files of the GPU's driver, which the build copies in, are not changes.
+mkdir -p "$tree/drivers/gpu/drm/ghci"
+echo copy > "$tree/drivers/gpu/drm/ghci/copied.c"
 mv "$work/second.patch" "$patches/0002-add-a-file.patch"
 run "the patch back" build linux-tree
 is "same tree" "$(git -C "$tree" rev-parse 'HEAD^{tree}')" "$first_tree"
+is "the copy stays" "$(cat "$tree/drivers/gpu/drm/ghci/copied.c")" copy
+mv "$tree/drivers" "$work/copied-drivers"
 
 # A commit of its own stays, and refresh makes a patch of it.
 echo third > "$tree/third"

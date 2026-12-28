@@ -9,11 +9,16 @@ the files of that archive.
 
     source-bundle.py write|check --root DIR --kernel-tree DIR --kernel-config F
         --busybox-config F --runtime-deps F --output ARCHIVE
+        [--ghci-source DIR --ghci-file NAME...]
 
 write takes the patched kernel tree, busybox and musl at their commits, the
 files of zedBSD that the compiler runtime is compiled from (--runtime-deps, the
 output of gcc -MM), the Makefiles and scripts of this repository that make the
-image, the two configurations and a list of the commits.  The same sources give
+image, the two configurations and a list of the commits.  A kernel with the
+driver of the GPU also has the files of that driver, which are copied into the
+tree and are not in its commits: each --ghci-file is one of them, under
+drivers/gpu/drm/ghci of the kernel tree, and --ghci-source is the tree of
+lumiere-gpu they came from, whose commit the list has.  The same sources give
 the same archive: the files are in a fixed order, with the time of the commit of
 the kernel and the owner 0.
 
@@ -39,6 +44,9 @@ TOP = "moonphaser-soc/"
 
 # What of this repository makes the image.
 OWN_PATHS = ("external/linux", "fw", "LICENSE")
+
+# Where the build copies the driver of the GPU, in the kernel tree.
+GHCI_DIR = "drivers/gpu/drm/ghci/"
 
 # A submodule in the list of git ls-files.
 GITLINK = "160000"
@@ -71,6 +79,16 @@ def clean(tree, paths=()):
 def commit(tree):
     """Returns the commit the tree is at."""
     return git(tree, "rev-parse", "HEAD").decode().strip()
+
+
+def driver_commit(source):
+    """Returns what the list of commits says of the tree of the driver of the
+    GPU, which may be a git checkout or a plain directory."""
+    result = subprocess.run(["git", "-C", str(source), "rev-parse", "--show-toplevel"], capture_output=True)
+    if result.returncode != 0 or os.path.realpath(result.stdout.decode().strip()) != os.path.realpath(source):
+        return "not a git checkout"
+    changed = git(source, "status", "--porcelain", "--", "drivers/linux-dri", "include").strip()
+    return commit(source) + (" with changes" if changed else "")
 
 
 def own_files(root):
@@ -110,6 +128,10 @@ class Trees:
                       ("external/linux/busybox/", root / "external/linux/busybox"),
                       ("external/linux/musl/", root / "external/linux/musl")]
         self.runtime = runtime_files(root, args.runtime_deps)
+        # The files of the driver of the GPU, by their places in the archive.
+        self.ghci_source = args.ghci_source
+        self.ghci = [("external/linux/linux/" + GHCI_DIR + name, Path(args.kernel_tree) / GHCI_DIR / name)
+                     for name in args.ghci_file]
         self.configs = [("config/linux.config", Path(args.kernel_config)),
                         ("config/busybox.config", Path(args.busybox_config))]
         for _, tree in self.whole:
@@ -125,6 +147,8 @@ class Trees:
                  "busybox %s" % commit(self.whole[1][1]),
                  "musl %s" % commit(self.whole[2][1]),
                  "zedBSD %s" % commit(self.zedbsd)]
+        if self.ghci_source:
+            lines.append("lumiere-gpu %s" % driver_commit(self.ghci_source))
         return "".join(line + "\n" for line in lines).encode()
 
     def expected(self):
@@ -134,6 +158,7 @@ class Trees:
         for prefix, tree in self.whole:
             found.update(TOP + prefix + name for name in names(git(tree, "ls-tree", "-r", "-z", "--name-only", "HEAD")))
         found.update(TOP + "external/zedBSD/" + name for name in self.runtime)
+        found.update(TOP + name for name, _ in self.ghci)
         found.update(name for name, _ in self.configs)
         return found
 
@@ -201,6 +226,8 @@ def write(args):
                     add_disk_file(archive, TOP + name, trees.root / name, epoch)
                 for name in trees.runtime:
                     add_disk_file(archive, TOP + "external/zedBSD/" + name, trees.zedbsd / name, epoch)
+                for name, path in trees.ghci:
+                    add_disk_file(archive, TOP + name, path, epoch)
                 for prefix, tree in trees.whole:
                     add_tree(archive, TOP + prefix, tree, epoch)
     os.replace(partial, output)
@@ -236,7 +263,11 @@ def main():
     parser.add_argument("command", choices=("write", "check"))
     for option in ("root", "kernel-tree", "kernel-config", "busybox-config", "runtime-deps", "output"):
         parser.add_argument("--" + option, required=True)
+    parser.add_argument("--ghci-source")
+    parser.add_argument("--ghci-file", action="append", default=[])
     args = parser.parse_args()
+    if bool(args.ghci_source) != bool(args.ghci_file):
+        parser.error("give --ghci-source and --ghci-file together")
     try:
         if args.command == "write":
             write(args)

@@ -44,8 +44,12 @@
 # CROSS= is the prefix of the gcc cross tools, riscv64-linux-gnu- by default.
 # CARD= names the image, CMDLINE= the arguments of the kernel, and PCIE=1 and
 # GPU=1 turn those devices on in the device tree of the card.  CARD_EXT4=,
-# CMDLINE_EXT4= and ROOT_MIB= are those of the card with the ext4 root.  See
-# README.md.
+# CMDLINE_EXT4= and ROOT_MIB= are those of the card with the ext4 root.
+#
+# GPU=1 also builds a kernel with the driver of the GPU, in a directory of its
+# own, and puts gpu-check in the root file systems.  GHCI_SOURCE= is the tree
+# of lumiere-gpu that the driver comes from, external/lumiere-gpu by default.
+# See README.md.
 #
 
 LINUX_DIR := $(CURDIR)
@@ -73,11 +77,49 @@ HOSTCC ?= cc
 # trap.  The kernel chooses its own flags; these are for the userland.
 USER_ARCH := -march=rv64imafd_zicsr_zifencei -mabi=lp64d -mno-relax -mstrict-align
 
+# Devices the device tree of the card turns on.  A device that the bitstream
+# does not have stops the kernel at its first access.
+PCIE ?= 0
+GPU ?= 0
+ifneq ($(filter-out 0 1,$(PCIE) $(GPU)),)
+$(error PCIE and GPU are 0 or 1)
+endif
+
 # The kernel.
 KERNEL_CONFIG := $(LINUX_DIR)/linux-patches/mp1.config
 KSRC := $(OUTDIR)/src/linux
 KOBJ := $(OUTDIR)/linux
 KERNEL_LOG := $(OUTDIR)/log/linux.log
+
+# With GPU=1 the kernel also has the driver of the GPU, which is under the zlib
+# License and is not part of the patches: the build copies it from GHCI_SOURCE
+# into the patched tree.  That kernel is built in a directory of its own, from
+# mp1.config with the settings of gpu.config in place of its own.
+GHCI_SOURCE ?= $(ROOT)/external/lumiere-gpu
+GHCI_SRC := $(abspath $(GHCI_SOURCE))
+GHCI_DRIVER := $(GHCI_SRC)/drivers/linux-dri
+GHCI_DIR := $(KSRC)/drivers/gpu/drm/ghci
+GPU_CONFIG := $(LINUX_DIR)/linux-patches/gpu.config
+GPU_FRAGMENT := $(OUTDIR)/linux-gpu.config
+ifeq ($(GPU),1)
+ifneq ($(words x$(GHCI_SOURCE)x),1)
+$(error GHCI_SOURCE must be one path without spaces)
+endif
+ifeq ($(wildcard $(GHCI_DRIVER)/ghci_platform.c),)
+$(error GPU=1 needs a tree of lumiere-gpu whose driver takes a GPU named by the device tree: \
+	$(GHCI_DRIVER)/ghci_platform.c is missing.  Give such a tree with GHCI_SOURCE=DIR)
+endif
+KERNEL_CONFIG := $(GPU_FRAGMENT)
+KOBJ := $(OUTDIR)/linux-gpu
+KERNEL_LOG := $(OUTDIR)/log/linux-gpu.log
+GPU_DRIVER := ghci-driver
+endif
+
+# The files of the driver: those of a DKMS tree of lumiere-gpu (its "make
+# dkms-source") without dkms.conf, and the two headers of GHCI in hw/.
+GHCI_FILES := Kbuild $(filter-out %.mod.c,$(notdir $(wildcard $(GHCI_DRIVER)/*.c $(GHCI_DRIVER)/*.h))) \
+	compat/stdint.h include/uapi/drm/ghci_drm.h
+GHCI_HEADERS := ghci_regs.h ghci_cmd.h
 
 # An empty LOCALVERSION keeps the "+" of a tree with commits of its own out of
 # the version.  The user, host, time and number of the build are fixed, so that
@@ -111,6 +153,10 @@ RT_SOURCES := $(addprefix $(ZEDBSD)/src/libc/,softfloat.c softfloat128.c \
 	rt/rt-complex-tf.c rt/rt-powi-tf.c)
 CC_MP1 := $(OUTDIR)/bin/mp1-linux-cc
 SAMPLE := $(OUTDIR)/sample/sample
+GPU_CHECK := $(OUTDIR)/sample/gpu-check
+ifeq ($(GPU),1)
+GPU_PROGRAMS := $(GPU_CHECK)
+endif
 UNALIGNED := $(OUTDIR)/sample/unaligned
 SWITCH := $(OUTDIR)/sample/switch
 COMPRESSED := $(OUTDIR)/sample/compressed
@@ -166,13 +212,6 @@ STAGE_TOOL := $(ROOT)/fw/mp1-bootloader/tools/mp1-stage.py
 # The arguments of the kernel, name=value only: the loader takes no other.
 CMDLINE ?= console=ttyS0,115200 earlycon=sbi rdinit=/init panic=10
 export CARD_CMDLINE = $(CMDLINE)
-# Devices the device tree of the card turns on.  A device that the bitstream
-# does not have stops the kernel at its first access.
-PCIE ?= 0
-GPU ?= 0
-ifneq ($(filter-out 0 1,$(PCIE) $(GPU)),)
-$(error PCIE and GPU are 0 or 1)
-endif
 CARD_BASE_ARGS = --stage1 $(FW_OUT)/stage1.bin --stage2 $(FW_OUT)/stage2.bin --sbi $(FW_OUT)/sbi.bin \
 	--dtb $(CARD_DIR)/mp1.dtb --kernel $(IMAGE) --kernel-name Image
 CARD_ARGS = $(CARD_BASE_ARGS) --config $(CARD_DIR)/zedbsd.cfg --ramdisk $(ROOTFS)
@@ -204,6 +243,10 @@ CARD_EXT4_ARGS = $(CARD_BASE_ARGS) --config $(CARD_DIR)/zedbsd-ext4.cfg \
 BUNDLE := $(OUTDIR)/source-bundle.tar.gz
 BUNDLE_ARGS = --root $(ROOT) --kernel-tree $(KSRC) --kernel-config $(KOBJ)/.config \
 	--busybox-config $(BB_OBJ)/.config --runtime-deps $(OUTDIR)/source-bundle.deps --output $(BUNDLE)
+# The driver of the GPU is in the kernel tree, though not in its commits.
+ifeq ($(GPU),1)
+BUNDLE_ARGS += --ghci-source $(GHCI_SRC) $(addprefix --ghci-file ,$(GHCI_FILES) $(addprefix hw/,$(GHCI_HEADERS)))
+endif
 
 NO_COMPRESSED := $(ROOT)/fw/mp1-common/no-compressed.py
 CHECK_OBJECTS = $(PYTHON) $(LINUX_DIR)/check-objects.py --cross $(CROSS)
@@ -219,7 +262,8 @@ logged = { $(2) 2>&1; echo $$? > $(1).status; } | tee -a $(1); exit $$(cat $(1).
 keep = cmp -s $(1).new $(1) || cp $(1).new $(1)
 
 .PHONY: all fetch linux-tree kernel modules test-modules qemu-kernel musl runtime busybox rootfs fw \
-	dtb card rootfs-ext4 card-ext4 refresh-patches check qemu-check source-bundle check-source-bundle FORCE
+	dtb card rootfs-ext4 card-ext4 refresh-patches check qemu-check source-bundle check-source-bundle \
+	ghci-driver FORCE
 
 all: fw kernel runtime busybox rootfs card
 
@@ -232,8 +276,27 @@ linux-tree: fetch
 refresh-patches:
 	$(SOURCES) refresh linux $(OUTDIR)
 
+# The configuration of the kernel with the driver of the GPU.
+$(GPU_FRAGMENT): FORCE $(LINUX_DIR)/linux-patches/mp1.config $(GPU_CONFIG)
+	@mkdir -p $(@D)
+	@cp $(LINUX_DIR)/linux-patches/mp1.config $@.new
+	@$(LINUX_DIR)/merge-config.sh $(GPU_CONFIG) $@.new
+	@$(call keep,$@)
+
+# The files of the driver, copied into the patched tree.  A file that is the
+# same is not written, so that the kernel is not built again for it.  The
+# .gitignore of the directory keeps them out of the state of the tree.
+ghci-driver: linux-tree
+	@mkdir -p $(GHCI_DIR)/hw $(GHCI_DIR)/compat $(GHCI_DIR)/include/uapi/drm
+	@set -e; for f in $(GHCI_FILES); do \
+		cmp -s $(GHCI_DRIVER)/$$f $(GHCI_DIR)/$$f || cp $(GHCI_DRIVER)/$$f $(GHCI_DIR)/$$f; \
+	done
+	@set -e; for f in $(GHCI_HEADERS); do \
+		cmp -s $(GHCI_SRC)/include/$$f $(GHCI_DIR)/hw/$$f || cp $(GHCI_SRC)/include/$$f $(GHCI_DIR)/hw/$$f; \
+	done
+
 # What the configuration is made from: the fragment, the tree and the compiler.
-$(KOBJ)/.inputs: FORCE | linux-tree
+$(KOBJ)/.inputs: FORCE $(filter $(GPU_FRAGMENT),$(KERNEL_CONFIG)) | linux-tree
 	@mkdir -p $(@D)
 	@{ sha256sum < $(KERNEL_CONFIG); cat $(OUTDIR)/src/linux.stamp; \
 		echo '$(CROSS)'; $(CROSS)gcc --version | head -n 1; } > $@.new
@@ -250,7 +313,7 @@ $(KOBJ)/.configured: $(KOBJ)/.inputs
 	touch $@
 
 # A setting of the fragment that the configuration does not have stops here.
-kernel: $(KOBJ)/.configured
+kernel: $(KOBJ)/.configured $(GPU_DRIVER)
 	$(LINUX_DIR)/check-config.sh $(KERNEL_CONFIG) $(KOBJ)/.config
 	@$(call logged,$(KERNEL_LOG),$(MAKE) $(KBUILD_ARGS) Image modules)
 
@@ -367,10 +430,11 @@ $(BB_BUILT): $(BB_OBJ)/.configured
 busybox: $(BB_BUILT)
 
 # The list of the ramdisk, and what it names: it is made again when they change.
-$(ROOTFS_DIR)/.inputs: FORCE $(BB_BUILT) $(SAMPLE) $(GEN_INIT_CPIO) | fetch
+$(ROOTFS_DIR)/.inputs: FORCE $(BB_BUILT) $(SAMPLE) $(GPU_PROGRAMS) $(GEN_INIT_CPIO) | fetch
 	@mkdir -p $(@D)
-	@$(CPIO_LIST) $(LINUX_DIR)/rootfs/init $(BUSYBOX) $(BB_OBJ)/busybox.links $(SAMPLE) \
-		$(LINUX_DIR)/rootfs/udhcpc.script $(ROOTFS_LICENSES) > $(@D)/list.new
+	@{ $(CPIO_LIST) $(LINUX_DIR)/rootfs/init $(BUSYBOX) $(BB_OBJ)/busybox.links $(SAMPLE) \
+		$(LINUX_DIR)/rootfs/udhcpc.script $(ROOTFS_LICENSES) && \
+		$(if $(GPU_PROGRAMS),echo 'file /bin/gpu-check $(GPU_CHECK) 0755 0 0',:); } > $(@D)/list.new
 	@$(call keep,$(@D)/list)
 	@{ sha256sum < $(@D)/list; awk '$$1 == "file" { print $$3 }' $(@D)/list | xargs sha256sum; \
 		sha256sum < $(GEN_INIT_CPIO); git -C $(LINUX_DIR)/linux log -1 --format=%ct; } > $@.new
@@ -469,7 +533,7 @@ $(OUTDIR)/source-bundle.deps: FORCE $(RT_LIB)
 		-isystem "$$($(CROSS)gcc -print-file-name=include)" -I$(ZEDBSD) -MM $(RT_SOURCES) > $@.new
 	@$(call keep,$@)
 
-source-bundle: $(BB_BUILT) $(KOBJ)/.configured $(OUTDIR)/source-bundle.deps
+source-bundle: $(BB_BUILT) $(KOBJ)/.configured $(OUTDIR)/source-bundle.deps $(GPU_DRIVER)
 	$(PYTHON) $(LINUX_DIR)/source-bundle.py write $(BUNDLE_ARGS)
 
 check-source-bundle: source-bundle
@@ -481,6 +545,19 @@ $(SAMPLE): $(LINUX_DIR)/tests/sample.c $(CC_MP1)
 	@: > $(@D)/build.log
 	@echo "CC $<"
 	@$(call logged,$(@D)/build.log,$(CC_MP1) -O2 -Wall -Wextra -pthread $< -o $@)
+
+# The check of the GPU: the uapi header and the command packets come from the
+# driver's tree, drm.h from the headers of the kernel.
+$(GPU_CHECK).inputs: FORCE
+	@mkdir -p $(@D)
+	@{ echo '$(GHCI_SRC)'; cat $(GHCI_DRIVER)/include/uapi/drm/ghci_drm.h $(GHCI_SRC)/include/ghci_cmd.h | \
+		sha256sum; } > $@.new
+	@$(call keep,$@)
+
+$(GPU_CHECK): $(LINUX_DIR)/tests/gpu-check.c $(CC_MP1) $(HDRS)/.installed $(GPU_CHECK).inputs
+	@mkdir -p $(@D)
+	$(CC_MP1) -O2 -Wall -Wextra -Werror -idirafter $(HDRS)/include -idirafter $(HDRS)/include/drm \
+		-I$(GHCI_DRIVER)/include/uapi/drm -I$(GHCI_SRC)/include $< -o $@
 
 # The last line fails on a warning of the builds above, and on a missing log.
 $(UNALIGNED) $(SWITCH): $(OUTDIR)/sample/%: $(LINUX_DIR)/tests/qemu/%.c $(CC_MP1)
@@ -498,7 +575,7 @@ qemu-check: fw qemu-kernel rootfs $(UNALIGNED) $(SWITCH) $(COMPRESSED)
 		--compressed $(COMPRESSED) --unaligned $(UNALIGNED) --switch $(SWITCH)
 
 # The build of busybox warns in its own sources, so its log is not looked at.
-check: kernel runtime $(SAMPLE) $(UNALIGNED) $(SWITCH) busybox rootfs card card-ext4
+check: kernel runtime $(SAMPLE) $(UNALIGNED) $(SWITCH) $(GPU_PROGRAMS) busybox rootfs card card-ext4
 	$(LINUX_DIR)/tests/test-sources.sh $(OUTDIR)/tests
 	PYTHON=$(PYTHON) $(LINUX_DIR)/tests/test-checks.sh $(OUTDIR)/tests $(CROSS) $(KERNEL_CONFIG) $(KOBJ)/.config
 	$(LINUX_DIR)/check-config.sh $(KERNEL_CONFIG) $(KOBJ)/.config
@@ -506,7 +583,8 @@ check: kernel runtime $(SAMPLE) $(UNALIGNED) $(SWITCH) busybox rootfs card card-
 		--work $(OUTDIR)/tests --cc $(HOSTCC)
 	$(PYTHON) $(NO_COMPRESSED) $(addprefix --data ,$(VMLINUX_DATA)) $(KOBJ)/vmlinux
 	$(CHECK_OBJECTS) --tree $(KOBJ) $(addprefix --section ,$(VMLINUX_DATA))
-	$(PYTHON) $(NO_COMPRESSED) $(KOBJ)/arch/riscv/kernel/vdso/vdso.so $(SAMPLE) $(UNALIGNED) $(SWITCH) $(BUSYBOX)
+	$(PYTHON) $(NO_COMPRESSED) $(KOBJ)/arch/riscv/kernel/vdso/vdso.so $(SAMPLE) $(UNALIGNED) $(SWITCH) $(BUSYBOX) \
+		$(GPU_PROGRAMS)
 	find $(KOBJ) -name '*.ko' -print0 | xargs -0 -r $(PYTHON) $(NO_COMPRESSED)
 	$(CHECK_OBJECTS) $(MUSL)/lib/libc.a $(MUSL)/lib/crt1.o $(MUSL)/lib/crti.o $(MUSL)/lib/crtn.o $(RT_LIB)
 	$(LINUX_DIR)/check-config.sh $(BB_FRAGMENT) $(BB_OBJ)/.config

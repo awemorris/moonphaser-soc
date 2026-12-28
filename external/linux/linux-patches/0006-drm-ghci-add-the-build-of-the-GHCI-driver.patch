@@ -1,0 +1,81 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Awe Morris <awe@noctvm.io>
+Date: Tue, 29 Dec 2026 03:56:03 +0900
+Subject: [PATCH] drm: ghci: add the build of the GHCI driver
+
+The driver of GPUs with the GHCI interface, such as the GPU of the
+Moonphaser SoC (mp1), is not under the GPL: it has the zlib License and
+is kept apart from this tree.  Only its Kconfig entry and the lines that
+lead the build to it are here.
+
+A build with the driver copies its sources into drivers/gpu/drm/ghci
+first.  The .gitignore there keeps them out of the tree's state.
+---
+ drivers/gpu/drm/Kconfig         |  2 ++
+ drivers/gpu/drm/Makefile        |  1 +
+ drivers/gpu/drm/ghci/.gitignore |  6 ++++++
+ drivers/gpu/drm/ghci/Kconfig    | 17 +++++++++++++++++
+ 4 files changed, 26 insertions(+)
+ create mode 100644 drivers/gpu/drm/ghci/.gitignore
+ create mode 100644 drivers/gpu/drm/ghci/Kconfig
+
+diff --git a/drivers/gpu/drm/Kconfig b/drivers/gpu/drm/Kconfig
+index 4b0228c88..232f2cac8 100644
+--- a/drivers/gpu/drm/Kconfig
++++ b/drivers/gpu/drm/Kconfig
+@@ -301,6 +301,8 @@ source "drivers/gpu/drm/rockchip/Kconfig"
+ 
+ source "drivers/gpu/drm/vmwgfx/Kconfig"
+ 
++source "drivers/gpu/drm/ghci/Kconfig"
++
+ source "drivers/gpu/drm/gma500/Kconfig"
+ 
+ source "drivers/gpu/drm/udl/Kconfig"
+diff --git a/drivers/gpu/drm/Makefile b/drivers/gpu/drm/Makefile
+index 1b3a7ab6d..a8e7429bf 100644
+--- a/drivers/gpu/drm/Makefile
++++ b/drivers/gpu/drm/Makefile
+@@ -186,6 +186,7 @@ obj-$(CONFIG_DRM_NOUVEAU) +=nouveau/
+ obj-$(CONFIG_DRM_NOVA) += nova/
+ obj-$(CONFIG_DRM_EXYNOS) +=exynos/
+ obj-$(CONFIG_DRM_ROCKCHIP) +=rockchip/
++obj-$(CONFIG_DRM_GHCI) += ghci/
+ obj-$(CONFIG_DRM_GMA500) += gma500/
+ obj-$(CONFIG_DRM_UDL) += udl/
+ obj-$(CONFIG_DRM_AST) += ast/
+diff --git a/drivers/gpu/drm/ghci/.gitignore b/drivers/gpu/drm/ghci/.gitignore
+new file mode 100644
+index 000000000..81d0f3560
+--- /dev/null
++++ b/drivers/gpu/drm/ghci/.gitignore
+@@ -0,0 +1,6 @@
++# SPDX-License-Identifier: GPL-2.0-only
++
++# The sources of the driver are copied here before a build.
++*
++!.gitignore
++!Kconfig
+diff --git a/drivers/gpu/drm/ghci/Kconfig b/drivers/gpu/drm/ghci/Kconfig
+new file mode 100644
+index 000000000..2dc98e685
+--- /dev/null
++++ b/drivers/gpu/drm/ghci/Kconfig
+@@ -0,0 +1,17 @@
++# SPDX-License-Identifier: GPL-2.0-only
++
++config DRM_GHCI
++	tristate "GHCI GPUs"
++	depends on DRM && MMU && (PCI || OF)
++	select DRM_EXEC
++	select DRM_GEM_SHMEM_HELPER
++	select DRM_KMS_HELPER
++	select DRM_SCHED
++	select MFD_SYSCON if OF
++	help
++	  This is the DRM driver for GPUs with the GHCI 1.0 or 1.1
++	  interface, such as the GPU of the Moonphaser SoC (mp1).  The
++	  sources of the driver are not part of this tree: the build that
++	  wants the driver copies them beside this file.
++
++	  If unsure, say N.
