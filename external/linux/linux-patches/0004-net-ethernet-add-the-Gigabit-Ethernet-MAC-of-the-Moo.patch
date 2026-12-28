@@ -13,8 +13,10 @@ does not stop keeps its memory for good.
 
 The PHY's management pins are not wired, so the link is taken as always up
 at 1000 Mbit/s full duplex.  A transmit interrupt is asked for only every
-16th frame.  A DMA error takes the link down until the interface is
-brought up again.
+16th frame.  After a DMA error or a transmit timeout a work item stops
+the MAC and builds the rings anew; the fourth failure within a minute
+gives the interface up.  ethtool shows the fixed link and the counters
+of the MAC.
 
 Before its first access the driver reads the reset bits of the system
 registers, as a block held in reset answers with a bus error.
@@ -23,8 +25,8 @@ registers, as a block held in reset answers with a bus error.
  drivers/net/ethernet/Makefile           |   1 +
  drivers/net/ethernet/lumiere/Kconfig    |  30 +
  drivers/net/ethernet/lumiere/Makefile   |   6 +
- drivers/net/ethernet/lumiere/mp1-gmac.c | 766 ++++++++++++++++++++++++
- 5 files changed, 804 insertions(+)
+ drivers/net/ethernet/lumiere/mp1-gmac.c | 951 ++++++++++++++++++++++++
+ 5 files changed, 989 insertions(+)
  create mode 100644 drivers/net/ethernet/lumiere/Kconfig
  create mode 100644 drivers/net/ethernet/lumiere/Makefile
  create mode 100644 drivers/net/ethernet/lumiere/mp1-gmac.c
@@ -103,10 +105,10 @@ index 000000000..251672e60
 +obj-$(CONFIG_MP1_GMAC) += mp1-gmac.o
 diff --git a/drivers/net/ethernet/lumiere/mp1-gmac.c b/drivers/net/ethernet/lumiere/mp1-gmac.c
 new file mode 100644
-index 000000000..4cb0ae783
+index 000000000..71e3508c7
 --- /dev/null
 +++ b/drivers/net/ethernet/lumiere/mp1-gmac.c
-@@ -0,0 +1,766 @@
+@@ -0,0 +1,951 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Gigabit Ethernet MAC of the Moonphaser SoC (mp1)
@@ -133,6 +135,10 @@ index 000000000..4cb0ae783
 + *    emptied by the receive polls and by a timer.
 + *  - The management pins of its PHY are not wired, so the link is taken as
 + *    always up at 1000 Mbit/s full duplex.
++ *
++ * After a DMA error or a transmit that makes no progress, a work item stops
++ * the MAC and builds the rings anew.  A fourth failure within a minute gives
++ * the interface up.
 + */
 +
 +#include <linux/bits.h>
@@ -140,9 +146,11 @@ index 000000000..4cb0ae783
 +#include <linux/dma-mapping.h>
 +#include <linux/err.h>
 +#include <linux/etherdevice.h>
++#include <linux/ethtool.h>
 +#include <linux/interrupt.h>
 +#include <linux/io.h>
 +#include <linux/iopoll.h>
++#include <linux/jiffies.h>
 +#include <linux/mfd/syscon.h>
 +#include <linux/module.h>
 +#include <linux/netdevice.h>
@@ -152,8 +160,10 @@ index 000000000..4cb0ae783
 +#include <linux/rtnetlink.h>
 +#include <linux/skbuff.h>
 +#include <linux/spinlock.h>
++#include <linux/string.h>
 +#include <linux/timer.h>
 +#include <linux/unaligned.h>
++#include <linux/workqueue.h>
 +
 +/* The registers, all 32 bits wide. */
 +#define MP1_GMAC_CTRL			0x00
@@ -184,6 +194,11 @@ index 000000000..4cb0ae783
 +#define MP1_GMAC_RX_LEN			0x34
 +#define MP1_GMAC_RX_HEAD		0x38
 +#define MP1_GMAC_RX_TAIL		0x3c
++/* The counters are free running, 32 bits wide, and a read leaves them. */
++#define MP1_GMAC_TX_PKT_CNT		0x50
++#define MP1_GMAC_RX_PKT_CNT		0x54
++#define MP1_GMAC_RX_CRC_ERR_CNT		0x58		/* CRC or RX_ER */
++#define MP1_GMAC_RX_DROP_CNT		0x5c		/* no descriptor */
 +
 +/*
 + * The only two values written to CTRL.  Both add the frame check sequence to
@@ -233,6 +248,9 @@ index 000000000..4cb0ae783
 +#define MP1_GMAC_QUIESCE_SLEEP_US	100
 +#define MP1_GMAC_QUIESCE_TIMEOUT_US	20000
 +#define MP1_GMAC_POLL_MS		20
++/* The failure of this number within the window gives the interface up. */
++#define MP1_GMAC_RESTART_LIMIT		4
++#define MP1_GMAC_RESTART_WINDOW_MS	60000
 +
 +struct mp1_gmac_desc {
 +	__le32 addr_lo;
@@ -259,9 +277,16 @@ index 000000000..4cb0ae783
 +	unsigned int tx_head, tx_tail;
 +	unsigned int rx_next;
 +	struct timer_list poll_timer;	/* a lost interrupt only delays a frame */
-+	spinlock_t irq_lock;		/* IRQ_EN and irq_off */
++	spinlock_t irq_lock;		/* IRQ_EN, irq_off and failure */
 +	bool irq_off;			/* stopped or failed: IRQ_EN stays 0 */
-+	bool dead;			/* the DMA does not stop */
++	/* Given up: the DMA does not stop, or it failed too often. */
++	bool dead;
++	struct work_struct restart_work;
++	const char *failure;		/* what the restart is asked for */
++	/* The failures within the window that starts at window_start. */
++	unsigned long window_start;
++	unsigned int window_failures;
++	unsigned int restarts;		/* for the statistics */
 +};
 +
 +/*
@@ -298,27 +323,22 @@ index 000000000..4cb0ae783
 +}
 +
 +/*
-+ * Takes the interface out of service after an error that leaves the rings not
-+ * to be trusted.  Opening it again builds them anew.
++ * Takes the interrupts away after an error that leaves the rings not to be
++ * trusted, and asks for a restart.  Callable from any context.
 + */
 +static void mp1_gmac_fail(struct mp1_gmac *priv, const char *why)
 +{
 +	unsigned long flags;
-+	bool was_off;
 +
 +	spin_lock_irqsave(&priv->irq_lock, flags);
-+	was_off = priv->irq_off;
-+	priv->irq_off = true;
-+	writel(0, priv->base + MP1_GMAC_IRQ_EN);
++	/* Off already: stopped, or a restart is on its way. */
++	if (!priv->irq_off) {
++		priv->irq_off = true;
++		writel(0, priv->base + MP1_GMAC_IRQ_EN);
++		priv->failure = why;
++		schedule_work(&priv->restart_work);
++	}
 +	spin_unlock_irqrestore(&priv->irq_lock, flags);
-+
-+	if (was_off)
-+		return;
-+
-+	netif_carrier_off(priv->netdev);
-+	netdev_err(priv->netdev,
-+		   "%s, the link is down until the interface is opened again\n",
-+		   why);
 +}
 +
 +/* Gives one receive descriptor and its buffer to the MAC. */
@@ -402,6 +422,71 @@ index 000000000..4cb0ae783
 +	writel(MP1_GMAC_CTRL_RUN, priv->base + MP1_GMAC_CTRL);
 +	writel(MP1_GMAC_IRQ_RUNNING, priv->base + MP1_GMAC_IRQ_EN);
 +	spin_unlock_irqrestore(&priv->irq_lock, flags);
++}
++
++/*
++ * Stops the MAC and starts it again on new rings, or gives it up.  The caller
++ * holds rtnl, which keeps an open, a stop and a shutdown out.
++ */
++static void mp1_gmac_restart(struct mp1_gmac *priv)
++{
++	unsigned long window = msecs_to_jiffies(MP1_GMAC_RESTART_WINDOW_MS);
++	struct net_device *netdev = priv->netdev;
++
++	if (!priv->window_failures ||
++	    time_after_eq(jiffies, priv->window_start + window)) {
++		priv->window_start = jiffies;
++		priv->window_failures = 0;
++	}
++	priv->window_failures++;
++	netdev_err(netdev, "%s, restarting\n", priv->failure);
++
++	/* The rings are touched only while nothing else uses them. */
++	napi_disable(&priv->napi);
++	netif_tx_disable(netdev);
++
++	/* A DMA that does not stop is given up there. */
++	if (mp1_gmac_quiesce(priv))
++		goto out_off;
++	/* A handler still running must not fail the restarted MAC. */
++	synchronize_irq(priv->irq);
++	/* The fate of what is still on the ring is not known. */
++	DEV_STATS_ADD(netdev, tx_errors, priv->tx_tail - priv->tx_head);
++
++	if (priv->window_failures >= MP1_GMAC_RESTART_LIMIT) {
++		priv->dead = true;
++		netif_carrier_off(netdev);
++		netdev_err(netdev,
++			   "too many failures, the interface is off\n");
++		goto out_off;
++	}
++
++	mp1_gmac_prepare_rings(priv);
++	priv->restarts++;
++	napi_enable(&priv->napi);
++	mp1_gmac_start(priv);
++	netif_wake_queue(netdev);
++	return;
++
++out_off:
++	/* The stop of the interface disables it again. */
++	napi_enable(&priv->napi);
++}
++
++static void mp1_gmac_restart_work(struct work_struct *work)
++{
++	struct mp1_gmac *priv = container_of(work, struct mp1_gmac,
++					     restart_work);
++
++	rtnl_lock();
++	/*
++	 * A stop, a shutdown or a remove may have come first, which leaves the
++	 * MAC stopped; an open since the failure has set it up anew.
++	 */
++	if (netif_running(priv->netdev) && READ_ONCE(priv->irq_off) &&
++	    !priv->dead)
++		mp1_gmac_restart(priv);
++	rtnl_unlock();
 +}
 +
 +/*
@@ -551,7 +636,11 @@ index 000000000..4cb0ae783
 +
 +	dma_sync_single_for_cpu(priv->dev, priv->rx_data_dma + offset, len,
 +				DMA_FROM_DEVICE);
-+	skb_put_data(skb, priv->rx_data + offset, len);
++	/*
++	 * The two ends differ in alignment, which memmove() copies by words and
++	 * the memcpy() of this architecture byte by byte.
++	 */
++	memmove(skb_put(skb, len), priv->rx_data + offset, len);
 +	dma_sync_single_for_device(priv->dev, priv->rx_data_dma + offset, len,
 +				   DMA_FROM_DEVICE);
 +
@@ -689,13 +778,107 @@ index 000000000..4cb0ae783
 +	return 0;
 +}
 +
++static void mp1_gmac_tx_timeout(struct net_device *netdev, unsigned int txqueue)
++{
++	mp1_gmac_fail(netdev_priv(netdev), "transmit timeout");
++}
++
++static void mp1_gmac_get_stats64(struct net_device *netdev,
++				 struct rtnl_link_stats64 *stats)
++{
++	struct mp1_gmac *priv = netdev_priv(netdev);
++	u32 crc_errors = readl(priv->base + MP1_GMAC_RX_CRC_ERR_CNT);
++
++	dev_get_tstats64(netdev, stats);
++	/* What the MAC has thrown away never reaches the rings. */
++	stats->rx_errors += crc_errors;
++	stats->rx_crc_errors += crc_errors;
++	stats->rx_missed_errors += readl(priv->base + MP1_GMAC_RX_DROP_CNT);
++}
++
 +static const struct net_device_ops mp1_gmac_netdev_ops = {
 +	.ndo_open		= mp1_gmac_open,
 +	.ndo_stop		= mp1_gmac_stop,
 +	.ndo_start_xmit		= mp1_gmac_start_xmit,
 +	.ndo_set_mac_address	= eth_mac_addr,
 +	.ndo_validate_addr	= eth_validate_addr,
-+	.ndo_get_stats64	= dev_get_tstats64,
++	.ndo_tx_timeout		= mp1_gmac_tx_timeout,
++	.ndo_get_stats64	= mp1_gmac_get_stats64,
++};
++
++/* The statistics of ethtool: the counters of the MAC, then the restarts. */
++static const char mp1_gmac_stat_names[][ETH_GSTRING_LEN] = {
++	"mac_tx_frames",
++	"mac_rx_frames",
++	"mac_rx_crc_errors",
++	"mac_rx_dropped",
++	"restarts",
++};
++
++static const unsigned int mp1_gmac_stat_registers[] = {
++	MP1_GMAC_TX_PKT_CNT,
++	MP1_GMAC_RX_PKT_CNT,
++	MP1_GMAC_RX_CRC_ERR_CNT,
++	MP1_GMAC_RX_DROP_CNT,
++};
++
++static void mp1_gmac_get_drvinfo(struct net_device *netdev,
++				 struct ethtool_drvinfo *info)
++{
++	struct mp1_gmac *priv = netdev_priv(netdev);
++
++	strscpy(info->driver, "mp1-gmac", sizeof(info->driver));
++	strscpy(info->bus_info, dev_name(priv->dev), sizeof(info->bus_info));
++}
++
++/* Without management pins there is nothing to ask the PHY. */
++static int mp1_gmac_get_link_ksettings(struct net_device *netdev,
++				       struct ethtool_link_ksettings *cmd)
++{
++	ethtool_link_ksettings_zero_link_mode(cmd, supported);
++	ethtool_link_ksettings_zero_link_mode(cmd, advertising);
++	ethtool_link_ksettings_add_link_mode(cmd, supported, 1000baseT_Full);
++
++	cmd->base.speed = SPEED_1000;
++	cmd->base.duplex = DUPLEX_FULL;
++	cmd->base.autoneg = AUTONEG_DISABLE;
++	cmd->base.port = PORT_MII;
++
++	return 0;
++}
++
++static int mp1_gmac_get_sset_count(struct net_device *netdev, int sset)
++{
++	if (sset != ETH_SS_STATS)
++		return -EOPNOTSUPP;
++
++	return ARRAY_SIZE(mp1_gmac_stat_names);
++}
++
++static void mp1_gmac_get_strings(struct net_device *netdev, u32 sset, u8 *data)
++{
++	if (sset == ETH_SS_STATS)
++		memcpy(data, mp1_gmac_stat_names, sizeof(mp1_gmac_stat_names));
++}
++
++static void mp1_gmac_get_ethtool_stats(struct net_device *netdev,
++				       struct ethtool_stats *stats, u64 *data)
++{
++	struct mp1_gmac *priv = netdev_priv(netdev);
++	unsigned int i;
++
++	for (i = 0; i < ARRAY_SIZE(mp1_gmac_stat_registers); i++)
++		data[i] = readl(priv->base + mp1_gmac_stat_registers[i]);
++	data[i] = priv->restarts;
++}
++
++static const struct ethtool_ops mp1_gmac_ethtool_ops = {
++	.get_drvinfo		= mp1_gmac_get_drvinfo,
++	.get_link		= ethtool_op_get_link,
++	.get_link_ksettings	= mp1_gmac_get_link_ksettings,
++	.get_sset_count		= mp1_gmac_get_sset_count,
++	.get_strings		= mp1_gmac_get_strings,
++	.get_ethtool_stats	= mp1_gmac_get_ethtool_stats,
 +};
 +
 +/* Frees what mp1_gmac_alloc() took.  Only while the DMA is stopped. */
@@ -780,6 +963,7 @@ index 000000000..4cb0ae783
 +	priv->irq_off = true;
 +	spin_lock_init(&priv->irq_lock);
 +	timer_setup(&priv->poll_timer, mp1_gmac_poll_timer, 0);
++	INIT_WORK(&priv->restart_work, mp1_gmac_restart_work);
 +
 +	clk = devm_clk_get_enabled(dev, NULL);
 +	if (IS_ERR(clk))
@@ -816,6 +1000,7 @@ index 000000000..4cb0ae783
 +		return ret;
 +
 +	netdev->netdev_ops = &mp1_gmac_netdev_ops;
++	netdev->ethtool_ops = &mp1_gmac_ethtool_ops;
 +	netdev->pcpu_stat_type = NETDEV_PCPU_STAT_TSTATS;
 +	netdev->min_mtu = ETH_DATA_LEN;
 +	netdev->max_mtu = ETH_DATA_LEN;
@@ -837,6 +1022,8 @@ index 000000000..4cb0ae783
 +	struct mp1_gmac *priv = netdev_priv(netdev);
 +
 +	unregister_netdev(netdev);
++	/* Only now can nothing ask for another restart. */
++	cancel_work_sync(&priv->restart_work);
 +	if (!mp1_gmac_quiesce(priv))
 +		mp1_gmac_free(priv);
 +}

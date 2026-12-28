@@ -110,7 +110,9 @@ is taken as always up at 1000 Mbit/s full duplex: a pulled cable is not
 noticed, and a partner that does not run at 1000 Mbit/s does not work.  The MTU
 is 1500, and there are no checksum or segmentation offloads.  The address is
 the one the boot loader writes into the device tree, or a random one if there
-is none.
+is none.  `udhcpc -i eth0` takes an address by DHCP;
+`/usr/share/udhcpc/default.script` then sets it, the default route and
+`/etc/resolv.conf`.
 
 ## The card
 

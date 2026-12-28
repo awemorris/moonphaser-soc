@@ -370,7 +370,7 @@ busybox: $(BB_BUILT)
 $(ROOTFS_DIR)/.inputs: FORCE $(BB_BUILT) $(SAMPLE) $(GEN_INIT_CPIO) | fetch
 	@mkdir -p $(@D)
 	@$(CPIO_LIST) $(LINUX_DIR)/rootfs/init $(BUSYBOX) $(BB_OBJ)/busybox.links $(SAMPLE) \
-		$(ROOTFS_LICENSES) > $(@D)/list.new
+		$(LINUX_DIR)/rootfs/udhcpc.script $(ROOTFS_LICENSES) > $(@D)/list.new
 	@$(call keep,$(@D)/list)
 	@{ sha256sum < $(@D)/list; awk '$$1 == "file" { print $$3 }' $(@D)/list | xargs sha256sum; \
 		sha256sum < $(GEN_INIT_CPIO); git -C $(LINUX_DIR)/linux log -1 --format=%ct; } > $@.new

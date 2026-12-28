@@ -1,0 +1,16 @@
+#!/bin/sh
+
+# Moonphaser SoC
+# Copyright (C) 2026 Awe Morris
+#
+# SPDX-License-Identifier: Zlib
+
+# What udhcpc runs to set the interface up with what a DHCP server gave.
+case $1 in
+deconfig)
+	ifconfig "$interface" 0.0.0.0 ;;
+bound|renew)
+	ifconfig "$interface" "$ip" netmask "${subnet:-255.255.255.0}"
+	[ -z "$router" ] || ip route replace default via "${router%% *}" dev "$interface"
+	[ -z "$dns" ] || for server in $dns; do echo "nameserver $server"; done > /etc/resolv.conf ;;
+esac
