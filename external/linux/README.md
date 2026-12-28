@@ -44,7 +44,8 @@ make -C external/linux -j4 check   # the same, then the tests on the host
 | `dtb` | `card/mp1.dtb` |
 | `card` | `card.img` |
 
-`OUT=DIR` puts the outputs in another directory.  Nothing is written in the
+`OUT=DIR` puts the outputs in another directory; a relative `DIR`, or a
+relative `CARD=`, is taken from `external/linux`.  Nothing is written in the
 source trees: the boot ROM is built from copies of its sources.
 
 The harts of `mp1` have no compressed instructions, and the libraries of a
@@ -99,7 +100,8 @@ the GPU in the device tree of the card; both are off by default, as the kernel
 stops at a device the bitstream does not have.
 
 ```sh
-make -C external/linux card CMDLINE='console=ttyS0,115200 rdinit=/init loglevel=4' CARD=my.img
+make -C external/linux card CARD="$PWD/my.img" \
+    CMDLINE='console=ttyS0,115200 earlycon=sbi rdinit=/init panic=10 loglevel=4'
 sudo dd if=build/linux/card.img of=/dev/sdX bs=4M conv=fsync
 ```
 
