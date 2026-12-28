@@ -4,12 +4,13 @@
 # SPDX-License-Identifier: Zlib
 
 #
-# Where the CPU and the GPU are, for the Makefiles.  external/ holds them as
-# git subtrees; do not edit the files there.  ROOT is the repository's root.
+# Where the CPU, the GPU and zedBSD are, for the Makefiles.  external/ holds them
+# as git submodules; do not edit the files there.  ROOT is the repository's root.
 #
 
 CPU_DIR     := $(ROOT)/external/sukuna-risc
 GPU_DIR     := $(ROOT)/external/lumiere-gpu
+ZEDBSD_DIR  := $(ROOT)/external/zedBSD
 MPU_RTL_DIR := $(CPU_DIR)/rtl/mpu-ultrascale+
 MPU_TOP     := $(CPU_DIR)/rtl/sukuna_top.v
 GPU_RTL_DIR := $(GPU_DIR)/rtl/gpu/atg3-ultrascale+

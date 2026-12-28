@@ -120,7 +120,7 @@ proc board_get_params {} {
 }
 
 # Where the CPU and the GPU are, from the repository root.  external/ holds
-# them as git subtrees; do not edit the files there.
+# them as git submodules; do not edit the files there.
 proc _mp1_cpu_rtl_dir {} {
 	return [file join external sukuna-risc rtl]
 }

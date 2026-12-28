@@ -1,0 +1,10 @@
+[submodule "external/sukuna-risc"]
+	path = external/sukuna-risc
+	url = https://github.com/awemorris/sukuna-risc.git
+[submodule "external/lumiere-gpu"]
+	path = external/lumiere-gpu
+	url = https://github.com/awemorris/lumiere-gpu.git
+[submodule "external/zedBSD"]
+	path = external/zedBSD
+	url = https://github.com/awemorris/zedBSD.git
+	shallow = true
