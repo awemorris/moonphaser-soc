@@ -122,8 +122,9 @@ of `ROOT_MIB=` MiB, 512 by default, and no ramdisk.  The kernel mounts that
 partition itself, through the SD host driver built into it, and runs busybox
 init: `rootfs/inittab` has it run `rootfs/rcS`, which remounts the root
 writable and mounts `proc` and `sysfs`, and then a shell on the console.
-`reboot` leaves the file system clean.  `CARD_EXT4=` names the image and
-`CMDLINE_EXT4=` gives the kernel's arguments, by default
+On `reboot`, init remounts the root read-only first; `reboot -f` does not.
+`CARD_EXT4=` names the image and `CMDLINE_EXT4=` gives the kernel's arguments,
+by default
 
     console=ttyS0,115200 earlycon=sbi root=/dev/mmcblk0p2 rootfstype=ext4 rootwait=30 panic=10
 
