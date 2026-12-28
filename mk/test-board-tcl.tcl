@@ -209,6 +209,47 @@ switch -- $mock_scenario {
 		set ::mock_cells $new_cells
 	}
 	per_post_route_bram {}
+	cpu_rst_per_block -
+	cpu_rst_per_block_free -
+	cpu_rst_per_block_stray {
+		# One reset register per block behind the L1 register, no core_rst_pipe_q
+		set new_cells [list]
+		foreach c $::mock_cells {
+			if {$c ne "u_cpu/core_rst_pipe_q_reg"} {
+				lappend new_cells $c
+			}
+		}
+		set ::mock_cells $new_cells
+		set l1_d [list]
+		foreach {r d q} {
+			u_cpu/core_rst_l1_q_reg          net_cpu_s2_q net_cpu_l1_q
+			u_cpu/core_rst_pipe_core_q_reg   net_cpu_l1_q net_cpu_core_q
+			{u_cpu/core_rst_pipe_hart_q_reg[0]} net_cpu_l1_q net_cpu_hart0_q
+		} {
+			lappend ::mock_cells $r
+			set ::mock_cell_props($r,IS_SEQUENTIAL) 1
+			set ::mock_cell_props($r,REF_NAME) FDCE
+			set ::mock_cell_props($r,DONT_TOUCH) [expr {$mock_scenario eq "cpu_rst_per_block_free" ? 0 : 1}]
+			foreach {p n} [list D $d Q $q C net_cpu_clk CLR net_cpu_clr] {
+				set ::mock_pin_cell($r/$p) $r
+				set ::mock_pin_net($r/$p) $n
+			}
+			set ::mock_net_out_pins($q) [list $r/Q]
+			if {$d eq "net_cpu_l1_q"} {
+				lappend l1_d $r/D
+			}
+		}
+		set ::mock_net_in_pins(net_cpu_s2_q) [list u_cpu/core_rst_l1_q_reg/D]
+		set ::mock_net_in_pins(net_cpu_l1_q) $l1_d
+		set ::mock_net_in_pins(net_cpu_core_q) [list]
+		for {set i 0} {$i < 200} {incr i} {
+			lappend ::mock_net_in_pins(net_cpu_core_q) u_cpu/load$i/CLR
+		}
+		set ::mock_net_in_pins(net_cpu_hart0_q) [list u_cpu/hart_load/CLR]
+		if {$mock_scenario eq "cpu_rst_per_block_stray"} {
+			lappend ::mock_net_in_pins(net_cpu_l1_q) u_cpu/load0/CLR
+		}
+	}
 	clk_two_clocks {
 		set ::mock_pin_clocks(u_cpu/u_rst_sync/s2_reg/C) {clk_cpu_a clk_cpu_b}
 	}
@@ -789,6 +830,27 @@ if {$rc == 0 && [string match "*per reset post_phys_opt PASS*" $out] && [string 
 	pass "item2: VIVADO_RESET_REPLICATE=0 still runs u_clk/sync_per and CPU checks"
 } else {
 	fail "item2: VIVADO_RESET_REPLICATE=0" "rc=$rc\n$out"
+}
+
+# 2b2. One CPU reset register per block: DONT_TOUCH registers are never replicated
+set force_pat "*CMD: phys_opt_design -force_replication_on_nets*"
+lassign [run_mock soc-mp1-xcku5p moonphaser_xcku5p_top xcku5p-ffvb676-2-i [dict create MOCK_SCENARIO cpu_rst_per_block]] rc out
+if {$rc == 0 && [string match "*cpu reset post_route PASS replicas_before=2 replicas_after=2 total_loads=201*" $out] && [string match "*1 DONT_TOUCH register(s) exceed fanout limit 150*" $out] && ![string match $force_pat $out]} {
+	pass "item2: per-block CPU reset registers with DONT_TOUCH pass without replication"
+} else {
+	fail "item2: per-block CPU reset registers with DONT_TOUCH" "rc=$rc\n$out"
+}
+lassign [run_mock soc-mp1-xcku5p moonphaser_xcku5p_top xcku5p-ffvb676-2-i [dict create MOCK_SCENARIO cpu_rst_per_block_free]] rc out
+if {$rc == 0 && [string match "*CMD: phys_opt_design -force_replication_on_nets net_cpu_core_q*" $out]} {
+	pass "item2: per-block CPU reset register without DONT_TOUCH is replicated"
+} else {
+	fail "item2: per-block CPU reset register without DONT_TOUCH" "rc=$rc\n$out"
+}
+lassign [run_mock soc-mp1-xcku5p moonphaser_xcku5p_top xcku5p-ffvb676-2-i [dict create MOCK_SCENARIO cpu_rst_per_block_stray]] rc out
+if {$rc != 0 && [string match "*L1 Q pin 'u_cpu/core_rst_l1_q_reg/Q' has unexpected non-leaf load 'u_cpu/load0/CLR'*" $out]} {
+	pass "item2-neg: L1 CPU reset register drives a load outside the block registers"
+} else {
+	fail "item2-neg: L1 CPU reset stray load" "rc=$rc\n$out"
 }
 
 # 2c. Negative cases (each must abort with its specific reason string)

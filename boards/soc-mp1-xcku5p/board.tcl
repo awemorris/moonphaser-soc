@@ -737,6 +737,27 @@ proc _mp1_reset_collect_loads {regs} {
 	return [list $total $items]
 }
 
+# Q pins of the registers in ITEMS with more than LIMIT loads that phys_opt_design
+# may replicate. A register marked DONT_TOUCH stays the one register of its
+# block, so it is counted and left out. Returns {pins skipped}.
+proc _mp1_reset_high_q_pins {items limit} {
+	set pins [list]
+	set skipped 0
+	foreach item $items {
+		lassign $item cnt _q_net reg q_pin
+		if {$cnt <= $limit} {
+			continue
+		}
+		set dt [string toupper [get_property -quiet DONT_TOUCH $reg]]
+		if {$dt eq "1" || $dt eq "TRUE"} {
+			incr skipped
+			continue
+		}
+		lappend pins $q_pin
+	}
+	return [list $pins $skipped]
+}
+
 proc _mp1_reset_top3_str {items} {
 	set sorted [lsort -integer -decreasing -index 0 $items]
 	set top [lrange $sorted 0 2]
@@ -805,14 +826,14 @@ proc _mp1_check_cpu_reset_tree {stage expected_total_loads check_count_and_total
 	set common_clk [lindex $s2_c_nets 0]
 
 	set l1_regs [get_cells -quiet -hier -filter {NAME =~ *u_cpu/core_rst_l1_q_reg* && IS_SEQUENTIAL}]
-	set replicas [get_cells -quiet -hier -filter {NAME =~ *u_cpu/core_rst_pipe_q_reg* && IS_SEQUENTIAL}]
+	set replicas [get_cells -quiet -hier -filter {NAME =~ *u_cpu/core_rst_pipe_*q_reg* && IS_SEQUENTIAL}]
 	if {[llength $replicas] == 0} {
-		error "vivado-build: ERROR: cpu reset check ($stage): no *u_cpu/core_rst_pipe_q_reg* registers found"
+		error "vivado-build: ERROR: cpu reset check ($stage): no *u_cpu/core_rst_pipe_*q_reg* registers found"
 	}
 	array set rep_set {}
 	set common_clr_drv ""
 	if {[llength $l1_regs] > 0} {
-		# Strict 2-level reset tree check: s2 -> core_rst_l1_q_reg* -> core_rst_pipe_q_reg*
+		# Strict 2-level reset tree check: s2 -> core_rst_l1_q_reg* -> core_rst_pipe_*q_reg*
 		array set l1_set {}
 		array set l1_q_pins_map {}
 		set l1_q_pins_list [list]
@@ -1428,9 +1449,9 @@ proc board_wns_note {} {
 # Replicate high-fanout CPU reset pipeline nets after phys_opt_design and verify.
 proc board_post_phys_opt {root topdir top out} {
 	set params [board_get_params]
-	set regs_before [get_cells -quiet -hier -filter {NAME =~ *u_cpu/core_rst_pipe_q_reg* && IS_SEQUENTIAL}]
+	set regs_before [get_cells -quiet -hier -filter {NAME =~ *u_cpu/core_rst_pipe_*q_reg* && IS_SEQUENTIAL}]
 	if {[llength $regs_before] == 0} {
-		error "vivado-build: ERROR: cpu reset: no *u_cpu/core_rst_pipe_q_reg* registers found"
+		error "vivado-build: ERROR: cpu reset: no *u_cpu/core_rst_pipe_*q_reg* registers found"
 	}
 	lassign [_mp1_reset_collect_loads $regs_before] total_before items_before
 	set ::mp1_reset_replicas_before [llength $regs_before]
@@ -1443,14 +1464,13 @@ proc board_post_phys_opt {root topdir top out} {
 		return
 	}
 
-	set high_q_pins [list]
-	foreach item $items_before {
-		lassign $item cnt _q_net _reg q_pin
-		if {$cnt > $::MP1_RESET_FANOUT_LIMIT} {
-			lappend high_q_pins $q_pin
-		}
+	lassign [_mp1_reset_high_q_pins $items_before $::MP1_RESET_FANOUT_LIMIT] high_q_pins kept
+	if {$kept > 0} {
+		puts "vivado-build: cpu reset replication: $kept DONT_TOUCH register(s) exceed fanout limit $::MP1_RESET_FANOUT_LIMIT and are kept whole"
 	}
-	if {[llength $high_q_pins] == 0} {
+	if {[llength $high_q_pins] == 0 && $kept > 0} {
+		puts "vivado-build: cpu reset replication: no other nets to replicate (replicas=$::mp1_reset_replicas_before)"
+	} elseif {[llength $high_q_pins] == 0} {
 		puts "vivado-build: cpu reset replication: no nets exceed fanout limit $::MP1_RESET_FANOUT_LIMIT; no replication performed (replicas=$::mp1_reset_replicas_before)"
 	} else {
 		set high_net_objs [get_nets -quiet -of_objects $high_q_pins]
@@ -1465,13 +1485,7 @@ proc board_post_phys_opt {root topdir top out} {
 	set l1_regs [get_cells -quiet -hier -filter {NAME =~ *u_cpu/core_rst_l1_q_reg* && IS_SEQUENTIAL}]
 	if {[llength $l1_regs] > 0} {
 		lassign [_mp1_reset_collect_loads $l1_regs] _l1_tot l1_items
-		set l1_high_q [list]
-		foreach item $l1_items {
-			lassign $item cnt _q_net _reg q_pin
-			if {$cnt > 64} {
-				lappend l1_high_q $q_pin
-			}
-		}
+		lassign [_mp1_reset_high_q_pins $l1_items 64] l1_high_q _l1_kept
 		if {[llength $l1_high_q] > 0} {
 			set l1_high_nets [get_nets -quiet -of_objects $l1_high_q]
 			puts "vivado-build: cpu reset L1 replication: forcing replication on [llength $l1_high_nets] L1 net(s) exceeding fanout 64"
@@ -1496,7 +1510,7 @@ proc board_post_route_check {root topdir top out} {
 	}
 	lassign [_mp1_check_cpu_reset_tree post_route $exp_total $check_ct] _s2 replicas total_after items_after
 	set s2_objs  [get_cells -quiet -hier -filter {NAME =~ *u_cpu/u_rst_sync/s2_reg* && IS_SEQUENTIAL}]
-	set rep_objs [get_cells -quiet -hier -filter {NAME =~ *u_cpu/core_rst_pipe_q_reg* && IS_SEQUENTIAL}]
+	set rep_objs [get_cells -quiet -hier -filter {NAME =~ *u_cpu/core_rst_pipe_*q_reg* && IS_SEQUENTIAL}]
 	set p_s2_rep [get_timing_paths -quiet -max_paths 1 -nworst 1 -setup -from $s2_objs -to $rep_objs]
 	set slk_s2_rep [expr {[llength $p_s2_rep] > 0 ? [get_property -quiet SLACK [lindex $p_s2_rep 0]] : "NA"}]
 	set p_rep_load [get_timing_paths -quiet -max_paths 1 -nworst 1 -setup -from $rep_objs]
