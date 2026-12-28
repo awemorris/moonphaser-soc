@@ -22,8 +22,8 @@ The error counters of the port are in debugfs.
 ---
  drivers/pci/controller/Kconfig    |  13 +
  drivers/pci/controller/Makefile   |   1 +
- drivers/pci/controller/pcie-mp1.c | 591 ++++++++++++++++++++++++++++++
- 3 files changed, 605 insertions(+)
+ drivers/pci/controller/pcie-mp1.c | 594 ++++++++++++++++++++++++++++++
+ 3 files changed, 608 insertions(+)
  create mode 100644 drivers/pci/controller/pcie-mp1.c
 
 diff --git a/drivers/pci/controller/Kconfig b/drivers/pci/controller/Kconfig
@@ -67,7 +67,7 @@ new file mode 100644
 index 000000000..cfbc2d64d
 --- /dev/null
 +++ b/drivers/pci/controller/pcie-mp1.c
-@@ -0,0 +1,591 @@
+@@ -0,0 +1,594 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * PCI Express root port of the Moonphaser SoC (mp1)
@@ -290,13 +290,16 @@ index 000000000..cfbc2d64d
 +
 +/*
 + * The pending bit is cleared before the handler runs, so that a message that
-+ * arrives while it runs raises the line again.
++ * arrives while it runs raises the line again.  The read makes sure that the
++ * write has arrived before the handler looks at the memory: a later one would
++ * clear a message whose data the handler has not seen.
 + */
 +static void mp1_pcie_msi_ack(struct irq_data *data)
 +{
 +	struct mp1_pcie *pcie = irq_data_get_irq_chip_data(data);
 +
 +	writel(BIT(data->hwirq), pcie->csr + MP1_RP_MSI_PENDING);
++	readl(pcie->csr + MP1_RP_MSI_PENDING);
 +}
 +
 +static void mp1_pcie_msi_set_enable(struct irq_data *data, bool enable)
