@@ -114,6 +114,25 @@ is none.  `udhcpc -i eth0` takes an address by DHCP;
 `/usr/share/udhcpc/default.script` then sets it, the default route and
 `/etc/resolv.conf`.
 
+## PCI Express
+
+The PCI Express root port of `mp1` is built into the kernel, and so are the
+drivers of what may be in its slot: NVMe drives, and USB 3 controllers (xHCI)
+with USB storage devices and with keyboards and pointers (HID), whose events
+the programs read from `/dev/input`.
+
+The device tree leaves the root port off.  `PCIE=1` turns it on in the device
+tree of the card, for a bitstream that has the root port.  The driver then
+reads the system registers first: without a root port, or without a link after
+a second, it says so and leaves the port alone.  A card in the slot is found
+when the kernel starts; one put in or taken out while it runs is not handled.
+The port's counters of errors are in `debugfs`:
+
+```sh
+mount -t debugfs none /sys/kernel/debug
+cat /sys/kernel/debug/30000000.pcie/errors
+```
+
 ## The card
 
 `card.img` has a GPT, the loader before the first partition and one FAT32
@@ -135,8 +154,8 @@ the arguments, by default
 
 The loader puts `boot0=UUID=...` before them, and the whole command line may be
 1023 bytes at most.  `PCIE=1` and `GPU=1` turn on the PCI Express root port and
-the GPU in the device tree of the card; both are off by default, as the kernel
-stops at a device the bitstream does not have.
+the GPU in the device tree of the card; both are off by default, as not every
+bitstream has them, and the kernel stops at a GPU that is not there.
 
 ```sh
 make -C external/linux card CARD="$PWD/my.img" \
