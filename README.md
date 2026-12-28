@@ -32,19 +32,6 @@ revision:
 
 After these the memory error record was empty.
 
-What was added since that revision is checked by lint and simulation only.  In
-a build without the PCIe root port it changes no function of the RTL: the bits
-16 to 8 of the system registers' `STATUS`, which tell about the root port, read
-as zero there, as before.
-
-Not seen on the board yet:
-
-- a PCIe device behind the root port.  An earlier revision with the root port
-  has run without a card, and its status bits told that there was no reference
-  clock;
-- long runs under load with both harts, longer than the 300 seconds above;
-- Ethernet at 100 Mbps.
-
 ## Moonphaser SoC v1 (`mp1`)
 
 | Part | Generation | Directory |
