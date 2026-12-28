@@ -13,6 +13,19 @@ It is being developed by co-design with zedBSD: the hardware, the firmware
 and the operating system change together.  Everything here is under
 development.
 
+## Releases for the board
+
+Each tag below is a revision that has run on a board, with the CPU, the GPU and
+the operating system it ran with as submodules.  To build one and run it,
+follow [the board's README](boards/soc-mp1-xcku5p/README.md#build-and-run).
+For the GPU alone, as a PCIe card, take a tag of
+[Lumiere GPU](https://github.com/awemorris/lumiere-gpu#releases-for-the-board)
+instead.
+
+| Tag | Board | CPU / GPU clock | CPU | GPU | OS | Vulkan | Runs | Vivado |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| [`mp1-xcku5p-200mhz`](https://github.com/awemorris/moonphaser-soc/tree/mp1-xcku5p-200mhz) | HamGeek XCKU5P | 200 / 200 MHz | [`5c4c6d04`](https://github.com/awemorris/sukuna-risc/tree/5c4c6d04f753d4f7cc89bb67603d48becaa243a5) | [`a4e8121c`](https://github.com/awemorris/lumiere-gpu/tree/a4e8121c6b2c9905ec1730ab0bed43cbf9699826) | [`984f007a`](https://github.com/awemorris/zedBSD/tree/984f007a9faf0dedccb1884f77bf0d76c2f55de7) | 1.0 | zedBSD on two harts, desktop on HDMI, Vulkan programs, Ethernet at 1000 Mbps | 2026.1 |
+
 ## On the board
 
 The RTL of revision `9d087dea`, built with the GPU and without the PCIe root
@@ -71,8 +84,9 @@ After these the memory error record was empty.
 
 ```
 external/
-  sukuna-risc/        the CPU, a git subtree of the Sukuna RISC repository
-  lumiere-gpu/        the GPU, a git subtree of the Lumiere GPU repository
+  sukuna-risc/        the CPU, a submodule of the Sukuna RISC repository
+  lumiere-gpu/        the GPU, a submodule of the Lumiere GPU repository
+  zedBSD/             the operating system, a submodule of the zedBSD repository
 fw/
   mp1-bootrom/        the program of the boot ROM
   mp1-bootloader/     stage 1, stage 2 and the device tree
@@ -94,25 +108,36 @@ only compared with it.
 
 ### The external repositories
 
-Do not change the files under `external/` here: a change belongs to the CPU's
-or the GPU's repository.  To take a newer version from there, with a clean
-working tree:
+The CPU, the GPU and the operating system are git submodules, each at a commit
+of its public repository.  Get them with the clone, or afterwards:
 
 ```sh
-git subtree pull --squash --prefix external/sukuna-risc URL-or-path main
-git subtree pull --squash --prefix external/lumiere-gpu URL-or-path main
+git clone --recurse-submodules --shallow-submodules https://github.com/awemorris/moonphaser-soc.git
+git submodule update --init --depth 1      # in a clone made without them
+```
+
+GitHub's "Download ZIP" does not contain the submodules.
+
+Do not change the files under `external/` here: a change belongs to the
+repository it comes from.  To take another version, check out its commit in
+the submodule and commit the new reference:
+
+```sh
+git -C external/lumiere-gpu fetch origin main
+git -C external/lumiere-gpu checkout COMMIT
+git add external/lumiere-gpu
 make external-check
 ```
 
-`make external-check` checks that `external/` is what the last pull brought and
-that the CPU's copy of the library is the same as the GPU's.
+`make external-check` checks that each submodule is at the recorded commit
+without changes, that the commit is in the main branch or a tag of the public
+repository, and that the CPU's copy of the library is the same as the GPU's.
 
 ## Building
 
 The firmware needs `make`, `riscv64-linux-gnu-gcc`, `dtc` and Python 3; its
 tests also need mtools and a C compiler for the host.  Lint needs Verilator 5,
-the testbenches Icarus Verilog too, and `board-tcl-check` Tcl.  A clone needs
-no further step: the external repositories are part of it.
+the testbenches Icarus Verilog too, and `board-tcl-check` Tcl.
 
 ```sh
 make                  # boot ROM, boot loader and SBI firmware, into build/mp1/
@@ -141,7 +166,9 @@ make -C boards/soc-mp1-xcku5p all
 
 The result is `build/vivado/moonphaser_xcku5p_top/moonphaser_xcku5p_top.bit`.
 By default it has the CPU, the SD card, Ethernet and the UART, without the GPU
-and the PCIe root port; the board's README lists the options.
+and the PCIe root port; the board's README lists the options, and
+[tells how to build and run](boards/soc-mp1-xcku5p/README.md#build-and-run) the
+SoC with the GPU and zedBSD.
 
 Comments in this tree that name files under `spec/`, `docs/`, `include/` or
 `mk/` and do not exist here mean the files in `external/lumiere-gpu/`.

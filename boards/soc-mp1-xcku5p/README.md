@@ -2,6 +2,87 @@
 
 Standalone RV64G + Lumiere GPU + 1 GiB DDR4 UMA SoC for the **HamGeek XCKU5P** board (under active hardware/software co-design).
 
+## Build and Run
+
+This builds the SoC with the GPU and an SD card of zedBSD, from an empty directory to the desktop on the HDMI display. The host is an x86_64 Linux machine; Vivado 2026.1 needs a license file for this part (`mk/vivado-build.sh` tells where it looks for both). You need the board, a microSD card of 1 GB or more, an HDMI display that takes 640x480 at 60 Hz, a USB cable for the board's UART and a JTAG cable (Digilent HS2 or another with an FT232H, `0403:6014`).
+
+Besides Vivado the build takes `git`, GNU Make 4.4 or later, a C and C++ compiler, CMake, `riscv64-linux-gnu-gcc`, `dtc`, Python 3, Tcl (`tclsh`), `mtools`, `curl`, `patch`, `tar`, `xz` and the headers of `libusb-1.0`. [openFPGALoader](https://github.com/trabucayre/openFPGALoader) writes the bitstream.
+
+### 1. Clone
+
+```sh
+git clone --branch mp1-xcku5p-200mhz --recurse-submodules --shallow-submodules \
+    https://github.com/awemorris/moonphaser-soc.git
+cd moonphaser-soc
+```
+
+GitHub's "Download ZIP" does not contain the submodules.
+
+### 2. Bitstream
+
+```sh
+make -C boards/soc-mp1-xcku5p all ENABLE_GPU=1 CPU_DIVIDE=6 GPU_DIVIDE=6 VIVADO_TIMEOUT=28800
+```
+
+This makes the boot ROM, the DDR4 controller and the GPU's configuration header, and runs synthesis, placement and routing: about two and a half hours. The CPU and the GPU run at 200 MHz. The result is `build/vivado/moonphaser_xcku5p_top/moonphaser_xcku5p_top.bit`.
+
+### 3. SD card
+
+```sh
+make -j8 -C boards/soc-mp1-xcku5p card
+```
+
+This downloads the prebuilt LLVM of zedBSD, builds zedBSD (`external/zedBSD`, configured by `zedbsd.mk` here) and the boot loader and SBI firmware of this repository, and makes the image `build/card/mp1-card.img`. Copy it to the card, replacing `/dev/sdX` with the card's device, which must not be a disk you want to keep:
+
+```sh
+sudo dd if=build/card/mp1-card.img of=/dev/sdX bs=4M conv=fsync
+```
+
+### 4. Run
+
+Put the card in the slot, connect the display to `HDMI0`, open the UART at 115200 baud (8 data bits, no parity, 1 stop bit) and switch the board on. The bitstream goes into the FPGA's memory, so write it after every power-on:
+
+```sh
+make -C tools/mp1-jtag
+openFPGALoader -c digilent_hs2 build/vivado/moonphaser_xcku5p_top/moonphaser_xcku5p_top.bit
+tools/mp1-jtag/mp1-jtag run --boot-rom
+```
+
+The CPU waits in reset until the last command. The boot ROM, the loader (`loader:`) and the SBI firmware (`SBI: Moonphaser firmware`) report on the UART, then the kernel, and after about a minute:
+
+```
+login:
+```
+
+The user is `user` with the password `user`; `sudo` asks for the same password. Without a serial cable, `tools/mp1-jtag/mp1-jtag uart --follow` shows the UART and `tools/mp1-jtag/mp1-jtag uart-tx TEXT` types into it.
+
+The Vulkan programs compute or draw, read the result back and compare it. Each reports `PASS`:
+
+```sh
+sudo sh -c 'vkcompute; for s in clear copy draw; do vkstage $s; done'
+```
+
+The desktop, with the file manager and the terminal on the HDMI display; the first picture takes some seconds:
+
+```sh
+sudo sh
+export XDG_RUNTIME_DIR=/run/desk HOME=/root
+mkdir -p $XDG_RUNTIME_DIR; chmod 700 $XDG_RUNTIME_DIR
+wayland --testing --timeout=3600 --glass --solid --bar --socket=$XDG_RUNTIME_DIR/wayland-0 "--desktop-client=/usr/bin/files --desktop" &
+sleep 20
+export WAYLAND_DISPLAY=wayland-0
+files &
+terminal &
+```
+
+Ethernet, with an address of your network:
+
+```sh
+sudo ifconfig en0 up
+sudo ifconfig en0 inet 192.168.0.50/24
+ping -c 4 192.168.0.1
+```
+
 ## 1. Architecture Overview
 
 - **CPU**: `sukuna_top` (Sukuna RV64G + Sv39, `RESET_PC = 0x0000_0000_0001_0000`, internal CLINT + PLIC, `cpu_clk = 200 MHz` default [`CPU_DIVIDE = 6`])

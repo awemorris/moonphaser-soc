@@ -43,7 +43,7 @@ BOARD_SRCS := \
 	$(CURDIR)/lib/moonphaser_jtag_dbg.v \
 	$(CURDIR)/moonphaser_xcku5p_top.v
 
-.PHONY: all synth bootrom gpu-config lint-periph lint-top lint-board-tcl test-error-regs test-ddr-alias test-ddr-alias-top test-disp-only test-disp-only-run clean
+.PHONY: all synth bootrom gpu-config lint-periph lint-top lint-board-tcl test-error-regs test-ddr-alias test-ddr-alias-top test-disp-only test-disp-only-run card clean
 
 gpu-config:
 	$(MAKE) -C $(ROOT) gpu-config >/dev/null
@@ -284,6 +284,30 @@ test-disp-only-run:
 		$(call rtl_files,$(MPU_RTL_DIR) $(GPU_RTL_DIR) $(LIB_RTL_DIR))
 	$(ROOT)/build/sim/obj_mp_disp_only_top/Vmp_disp_only_top_tb \
 		+hex=$(ROOT)/build/sim/mp_disp_only_sw.hex +mut=$(DISP_ONLY_MUT)
+
+# The SD card: zedBSD of external/zedBSD, configured by zedbsd.mk, with the
+# boot loader, the SBI firmware and the device tree of this repository.  The
+# device tree leaves the GPU off; the copy the card is made from turns it on
+# (CARD_GPU=0 for a bitstream without the GPU).
+CARD_GPU ?= 1
+CARD_DIR := $(ROOT)/build/card
+CARD_DTS := $(CARD_DIR)/moonphaser-soc/fw/mp1-bootloader/dts/mp1.dts
+CARD_MAKE = $(MAKE) -C $(ZEDBSD_DIR) CONFIGMK=$(CURDIR)/zedbsd.mk \
+	MP1_SOC_TREE=$(CARD_DIR)/moonphaser-soc MP1_SOC_UNVERIFIED=y
+
+card:
+	rm -rf $(CARD_DIR)/moonphaser-soc
+	mkdir -p $(CARD_DIR)/moonphaser-soc
+	cp -R $(ROOT)/fw $(CARD_DIR)/moonphaser-soc/
+ifeq ($(CARD_GPU),1)
+	sed -i '/gpu@20000000 {/,/};/s/"disabled"/"okay"/' $(CARD_DTS)
+	grep -A 8 'gpu@20000000 {' $(CARD_DTS) | grep -q '"okay"'
+endif
+	$(CARD_MAKE) toolchain-cached
+	$(CARD_MAKE) sysroot
+	$(CARD_MAKE) disk
+	cp $(ZEDBSD_DIR)/build/mp1/hdd-image.img $(CARD_DIR)/mp1-card.img
+	sha256sum $(CARD_DIR)/mp1-card.img
 
 clean:
 	$(MAKE) -C $(ROOT)/fw/mp1-bootrom clean
