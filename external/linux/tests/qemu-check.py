@@ -32,8 +32,8 @@ PROMPT = b"~ # "
 # What the kernel says when something is wrong.
 TROUBLE = re.compile(r"oops|stall|bug:|warning|hung|panic|call trace", re.IGNORECASE)
 
-# The harts of mp1 are rv64imafd with cache block operations.
-CPU = ",".join(["rv64"] + [name + "=false" for name in (
+# The harts of mp1 are rv64imafd with cache block operations and Sv39.
+CPU = ",".join(["rv64", "sv39=on"] + [name + "=false" for name in (
     "c", "v", "h", "zba", "zbb", "zbc", "zbs", "sstc", "zicboz", "zicbop", "zicond", "zfa", "zawrs", "svadu")])
 
 
