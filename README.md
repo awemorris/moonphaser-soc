@@ -13,13 +13,37 @@ It is being developed by co-design with zedBSD: the hardware, the firmware
 and the operating system change together.  Everything here is under
 development.
 
-This revision has not been run on the board yet.  Until a run is recorded
-here, take it as checked by lint and simulation only.
+## On the board
 
-The PCIe root port is left out of the default build.  An earlier
-revision with the port has run on the board without a card, and its status
-bits told that there was no reference clock.  No PCIe device has been used
-with it yet.
+The RTL of revision `9d087dea`, built with the GPU and without the PCIe root
+port, has run on the HamGeek XCKU5P board on 2026-12-28, with the two harts and
+the GPU at 200 MHz.  With an SD card of zedBSD and the firmware of the same
+revision:
+
+- it starts from the boot ROM through the loader and the SBI firmware to a login;
+- Vulkan test programs (a compute shader, a clear, a copy and a triangle) give
+  the expected pixels and words;
+- the zedBSD desktop, with its file manager and terminal, shows on the HDMI
+  display;
+- Ethernet at 1000 Mbps answers pings without a loss, and 32 MiB go each way
+  over TCP without an error.  It is slow: about 25 Mbit/s in and 19 Mbit/s out;
+- four programs check floating-point results for 300 seconds on the two harts
+  without an error.
+
+After these the memory error record was empty.
+
+What was added since that revision is checked by lint and simulation only.  In
+a build without the PCIe root port it changes no function of the RTL: the bits
+16 to 8 of the system registers' `STATUS`, which tell about the root port, read
+as zero there, as before.
+
+Not seen on the board yet:
+
+- a PCIe device behind the root port.  An earlier revision with the root port
+  has run without a card, and its status bits told that there was no reference
+  clock;
+- long runs under load with both harts, longer than the 300 seconds above;
+- Ethernet at 100 Mbps.
 
 ## Moonphaser SoC v1 (`mp1`)
 
