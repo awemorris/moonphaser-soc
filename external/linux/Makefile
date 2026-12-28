@@ -23,6 +23,10 @@
 #                                             loader and the SBI firmware
 #     make -C external/linux dtb              makes the device tree of the card
 #     make -C external/linux card             writes the SD card image
+#     make -C external/linux rootfs-ext4      makes the ext4 root file system,
+#                                             build/linux/rootfs.ext4
+#     make -C external/linux card-ext4        writes the SD card image whose
+#                                             root is that file system
 #     make -C external/linux refresh-patches  makes linux-patches/ again from
 #                                             the commits of that tree
 #     make -C external/linux check            builds, then runs the tests on
@@ -37,7 +41,9 @@
 # Everything made goes into OUT=DIR, build/linux of the repository by default.
 # CROSS= is the prefix of the gcc cross tools, riscv64-linux-gnu- by default.
 # CARD= names the image, CMDLINE= the arguments of the kernel, and PCIE=1 and
-# GPU=1 turn those devices on in the device tree of the card.  See README.md.
+# GPU=1 turn those devices on in the device tree of the card.  CARD_EXT4=,
+# CMDLINE_EXT4= and ROOT_MIB= are those of the card with the ext4 root.  See
+# README.md.
 #
 
 LINUX_DIR := $(CURDIR)
@@ -153,9 +159,32 @@ GPU ?= 0
 ifneq ($(filter-out 0 1,$(PCIE) $(GPU)),)
 $(error PCIE and GPU are 0 or 1)
 endif
-CARD_ARGS = --stage1 $(FW_OUT)/stage1.bin --stage2 $(FW_OUT)/stage2.bin --sbi $(FW_OUT)/sbi.bin \
-	--dtb $(CARD_DIR)/mp1.dtb --kernel $(IMAGE) --kernel-name Image --config $(CARD_DIR)/zedbsd.cfg \
-	--ramdisk $(ROOTFS)
+CARD_BASE_ARGS = --stage1 $(FW_OUT)/stage1.bin --stage2 $(FW_OUT)/stage2.bin --sbi $(FW_OUT)/sbi.bin \
+	--dtb $(CARD_DIR)/mp1.dtb --kernel $(IMAGE) --kernel-name Image
+CARD_ARGS = $(CARD_BASE_ARGS) --config $(CARD_DIR)/zedbsd.cfg --ramdisk $(ROOTFS)
+
+# The root file system on the card: the files of the ramdisk and those that
+# busybox init reads, in an ext4 file system of ROOT_MIB MiB.
+ROOT_DIR := $(OUTDIR)/root-ext4
+ROOTFS_EXT4 := $(OUTDIR)/rootfs.ext4
+ROOT_MIB ?= 512
+ROOT_UUID := 6d703172-6f6f-4f74-8d70-316c696e7578
+ROOTFS_TAR_TOOL := $(LINUX_DIR)/rootfs-tar.py
+MKE2FS ?= mke2fs
+E2FSCK ?= e2fsck
+# The tools of e2fsprogs are in sbin, which the PATH of a user may not have.
+SBIN_PATH := PATH="$$PATH:/usr/sbin:/sbin"
+
+# The card with that root, and no ramdisk.
+CARD_EXT4 ?= $(OUTDIR)/card-ext4.img
+ifneq ($(words x$(CARD_EXT4)x),1)
+$(error CARD_EXT4 must be one path without spaces)
+endif
+CARD_EXT4_PATH := $(abspath $(CARD_EXT4))
+CMDLINE_EXT4 ?= console=ttyS0,115200 earlycon=sbi root=/dev/mmcblk0p2 rootfstype=ext4 rootwait=30 panic=10
+export CARD_CMDLINE_EXT4 = $(CMDLINE_EXT4)
+CARD_EXT4_ARGS = $(CARD_BASE_ARGS) --config $(CARD_DIR)/zedbsd-ext4.cfg \
+	--partition linux-root,linux,$(ROOTFS_EXT4)
 
 # The archive of the sources.
 BUNDLE := $(OUTDIR)/source-bundle.tar.gz
@@ -175,8 +204,8 @@ logged = { $(2) 2>&1; echo $$? > $(1).status; } | tee -a $(1); exit $$(cat $(1).
 # depends on FILE is made again only then.
 keep = cmp -s $(1).new $(1) || cp $(1).new $(1)
 
-.PHONY: all fetch linux-tree kernel modules musl runtime busybox rootfs fw dtb card refresh-patches \
-	check qemu-check source-bundle check-source-bundle FORCE
+.PHONY: all fetch linux-tree kernel modules musl runtime busybox rootfs fw dtb card rootfs-ext4 \
+	card-ext4 refresh-patches check qemu-check source-bundle check-source-bundle FORCE
 
 all: fw kernel runtime busybox rootfs card
 
@@ -354,6 +383,49 @@ $(CARD_PATH): $(FW_FILES) $(CARD_DIR)/mp1.dtb $(CARD_DIR)/zedbsd.cfg $(IMAGE) $(
 
 card: $(CARD_PATH)
 
+# The list of the root file system: that of the ramdisk without the ramdisk's
+# own /init, and the files that busybox init reads.
+$(ROOT_DIR)/.inputs: FORCE $(ROOTFS_DIR)/.inputs $(ROOTFS_TAR_TOOL)
+	@mkdir -p $(@D)
+	@{ grep -v '^file /init ' $(ROOTFS_DIR)/list; \
+		echo 'dir /etc/init.d 0755 0 0'; \
+		echo 'file /etc/inittab $(LINUX_DIR)/rootfs/inittab 0644 0 0'; \
+		echo 'file /etc/init.d/rcS $(LINUX_DIR)/rootfs/rcS 0755 0 0'; } > $(@D)/list.new
+	@$(call keep,$(@D)/list)
+	@{ sha256sum < $(@D)/list; awk '$$1 == "file" { print $$3 }' $(@D)/list | xargs sha256sum; \
+		sha256sum < $(ROOTFS_TAR_TOOL); echo '$(ROOT_MIB) $(ROOT_UUID) $(MKE2FS)'; \
+		$(SBIN_PATH) $(MKE2FS) -V 2>&1; git -C $(LINUX_DIR)/linux log -1 --format=%ct; } > $@.new
+	@$(call keep,$@)
+
+# mke2fs makes the file system from a tar archive, so that its files belong to
+# root without the rights of root.  Their times are that of the commit of the
+# kernel.
+$(ROOTFS_EXT4): $(ROOT_DIR)/.inputs
+	$(PYTHON) $(ROOTFS_TAR_TOOL) $(ROOT_DIR)/list "$$(git -C $(LINUX_DIR)/linux log -1 --format=%ct)" \
+		$(ROOT_DIR)/rootfs.tar
+	: > $@.new
+	$(SBIN_PATH) E2FSPROGS_FAKE_TIME="$$(git -C $(LINUX_DIR)/linux log -1 --format=%ct)" $(MKE2FS) -q -F \
+		-t ext4 -L linux-root -U $(ROOT_UUID) -E hash_seed=$(ROOT_UUID),root_owner=0:0 \
+		-d $(ROOT_DIR)/rootfs.tar $@.new $(ROOT_MIB)M || \
+		{ $(SBIN_PATH) $(MKE2FS) -V; \
+		  echo 'mke2fs cannot make this from a tar archive: e2fsprogs 1.47.1 or newer with libarchive is needed' >&2; \
+		  exit 1; }
+	mv $@.new $@
+
+rootfs-ext4: $(ROOTFS_EXT4)
+
+# The configuration of the loader for the card with the ext4 root.
+$(CARD_DIR)/zedbsd-ext4.cfg: FORCE
+	@mkdir -p $(@D)
+	@set -f; printf '%s\n' kernel=Image $$CARD_CMDLINE_EXT4 > $@.new
+	@$(call keep,$@)
+
+$(CARD_EXT4_PATH): $(FW_FILES) $(CARD_DIR)/mp1.dtb $(CARD_DIR)/zedbsd-ext4.cfg $(IMAGE) $(ROOTFS_EXT4) \
+		$(CARD_TOOL) $(STAGE_TOOL)
+	$(PYTHON) $(CARD_TOOL) disk $(CARD_EXT4_ARGS) $@
+
+card-ext4: $(CARD_EXT4_PATH)
+
 # The sources of what the image holds.
 $(OUTDIR)/source-bundle.deps: FORCE $(RT_LIB)
 	@$(CROSS)gcc $(USER_ARCH) -ffreestanding -nostdinc -isystem $(MUSL)/include \
@@ -389,7 +461,7 @@ qemu-check: fw kernel rootfs $(UNALIGNED) $(SWITCH) $(COMPRESSED)
 		--compressed $(COMPRESSED) --unaligned $(UNALIGNED) --switch $(SWITCH)
 
 # The build of busybox warns in its own sources, so its log is not looked at.
-check: kernel runtime $(SAMPLE) $(UNALIGNED) $(SWITCH) busybox rootfs card
+check: kernel runtime $(SAMPLE) $(UNALIGNED) $(SWITCH) busybox rootfs card card-ext4
 	$(LINUX_DIR)/tests/test-sources.sh $(OUTDIR)/tests
 	PYTHON=$(PYTHON) $(LINUX_DIR)/tests/test-checks.sh $(OUTDIR)/tests $(CROSS) $(KERNEL_CONFIG) $(KOBJ)/.config
 	$(LINUX_DIR)/check-config.sh $(KERNEL_CONFIG) $(KOBJ)/.config
@@ -400,4 +472,6 @@ check: kernel runtime $(SAMPLE) $(UNALIGNED) $(SWITCH) busybox rootfs card
 	$(CHECK_OBJECTS) $(MUSL)/lib/libc.a $(MUSL)/lib/crt1.o $(MUSL)/lib/crti.o $(MUSL)/lib/crtn.o $(RT_LIB)
 	$(LINUX_DIR)/check-config.sh $(BB_FRAGMENT) $(BB_OBJ)/.config
 	$(PYTHON) $(CARD_TOOL) check $(CARD_ARGS) $(CARD_PATH)
+	$(SBIN_PATH) $(E2FSCK) -fn $(ROOTFS_EXT4)
+	$(PYTHON) $(CARD_TOOL) check $(CARD_EXT4_ARGS) $(CARD_EXT4_PATH)
 	grep -i 'warning:' $(KERNEL_LOG) $(HDR_LOG) $(RT)/build.log $(dir $(SAMPLE))build.log; test $$? -eq 1

@@ -1,0 +1,826 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Awe Morris <awe@noctvm.io>
+Date: Mon, 28 Dec 2026 21:01:56 +0900
+Subject: [PATCH] mmc: host: add the SD host controller of the Moonphaser SoC
+
+The SD card controller of the Moonphaser SoC (mp1) moves its data by
+programmed I/O through one FIFO of 512 bytes.  It has no DMA and no
+interrupt that helps a transfer, so ->request runs the whole of a request
+and polls the status, as drivers/mmc/host/mmc_spi.c runs its requests.
+
+Before its first access the driver reads the reset bits of the system
+registers, as a block held in reset answers with a bus error.  The reads
+that filled the FIFO and the CRC errors are counted in debugfs.
+---
+ drivers/mmc/host/Kconfig    |  14 +
+ drivers/mmc/host/Makefile   |   1 +
+ drivers/mmc/host/mp1-sdio.c | 766 ++++++++++++++++++++++++++++++++++++
+ 3 files changed, 781 insertions(+)
+ create mode 100644 drivers/mmc/host/mp1-sdio.c
+
+diff --git a/drivers/mmc/host/Kconfig b/drivers/mmc/host/Kconfig
+index c94ae4794..8d38c75f7 100644
+--- a/drivers/mmc/host/Kconfig
++++ b/drivers/mmc/host/Kconfig
+@@ -1141,3 +1141,17 @@ config MMC_LITEX
+ 	  module will be called litex_mmc.
+ 
+ 	  If unsure, say N.
++
++config MMC_MP1_SDIO
++	tristate "Moonphaser SoC SD host controller"
++	depends on (RISCV || COMPILE_TEST) && OF && HAS_IOMEM
++	select MFD_SYSCON
++	help
++	  This selects the SD card host controller of the Moonphaser SoC
++	  (mp1). It moves data by programmed I/O through a 512 byte FIFO
++	  and takes no interrupt.
++
++	  To compile this driver as a module, choose M here: the
++	  module will be called mp1-sdio.
++
++	  If unsure, say N.
+diff --git a/drivers/mmc/host/Makefile b/drivers/mmc/host/Makefile
+index 5057fea8a..e2ce1d2f7 100644
+--- a/drivers/mmc/host/Makefile
++++ b/drivers/mmc/host/Makefile
+@@ -107,6 +107,7 @@ cqhci-y					+= cqhci-core.o
+ cqhci-$(CONFIG_MMC_CRYPTO)		+= cqhci-crypto.o
+ obj-$(CONFIG_MMC_HSQ)			+= mmc_hsq.o
+ obj-$(CONFIG_MMC_LITEX)			+= litex_mmc.o
++obj-$(CONFIG_MMC_MP1_SDIO)		+= mp1-sdio.o
+ 
+ ifeq ($(CONFIG_CB710_DEBUG),y)
+ 	CFLAGS-cb710-mmc	+= -DDEBUG
+diff --git a/drivers/mmc/host/mp1-sdio.c b/drivers/mmc/host/mp1-sdio.c
+new file mode 100644
+index 000000000..8f6ef364b
+--- /dev/null
++++ b/drivers/mmc/host/mp1-sdio.c
+@@ -0,0 +1,766 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * SD card host controller of the Moonphaser SoC (mp1)
++ *
++ * Copyright (C) 2026 Awe Morris
++ *
++ * The controller sends one command at a time and moves its data through one
++ * FIFO of 128 words, 512 bytes, which the CPU fills or empties.  It has no
++ * DMA and no interrupt that helps a transfer, so ->request runs the whole of
++ * it, polling the status.  While the FIFO cannot take or give a word the
++ * controller stops the card clock, so that a slow CPU loses nothing.
++ *
++ * The mmc core calls a host one request at a time from a context that may
++ * sleep, so the driver needs no lock.
++ */
++
++#include <linux/bitfield.h>
++#include <linux/bits.h>
++#include <linux/clk.h>
++#include <linux/debugfs.h>
++#include <linux/delay.h>
++#include <linux/err.h>
++#include <linux/io.h>
++#include <linux/kernel.h>
++#include <linux/ktime.h>
++#include <linux/math64.h>
++#include <linux/mfd/syscon.h>
++#include <linux/mmc/core.h>
++#include <linux/mmc/host.h>
++#include <linux/module.h>
++#include <linux/platform_device.h>
++#include <linux/regmap.h>
++#include <linux/scatterlist.h>
++#include <linux/unaligned.h>
++
++/* The registers, all 32 bits wide. */
++#define MP1_SDIO_CTRL			0x00
++#define  MP1_SDIO_CTRL_CLK_EN		BIT(0)
++#define  MP1_SDIO_CTRL_4BIT		BIT(1)
++#define  MP1_SDIO_CTRL_SW_RESET		BIT(2)
++#define  MP1_SDIO_CTRL_TX_CLR		BIT(3)
++#define  MP1_SDIO_CTRL_RX_CLR		BIT(4)
++#define  MP1_SDIO_CTRL_INIT_CLKS	BIT(5)
++#define MP1_SDIO_CLKDIV			0x04
++#define  MP1_SDIO_CLKDIV_MAX		0xffffu
++#define MP1_SDIO_CMD			0x08
++#define  MP1_SDIO_CMD_INDEX		GENMASK(5, 0)
++#define  MP1_SDIO_CMD_RESP_SHORT	BIT(6)
++#define  MP1_SDIO_CMD_RESP_LONG		BIT(7)
++#define  MP1_SDIO_CMD_CHECK_CRC		BIT(8)
++#define  MP1_SDIO_CMD_CHECK_BUSY	BIT(9)
++#define  MP1_SDIO_CMD_DATA		BIT(10)
++#define  MP1_SDIO_CMD_WRITE		BIT(11)
++#define  MP1_SDIO_CMD_START		BIT(15)
++#define MP1_SDIO_ARG			0x0c
++#define MP1_SDIO_BLKSIZE		0x10
++#define MP1_SDIO_BLKCNT			0x14
++#define MP1_SDIO_STATUS			0x18
++#define  MP1_SDIO_STATUS_CMD_BUSY	BIT(0)
++#define  MP1_SDIO_STATUS_DAT_BUSY	BIT(1)
++#define  MP1_SDIO_STATUS_CMD_DONE	BIT(3)
++#define  MP1_SDIO_STATUS_DAT_DONE	BIT(4)
++#define  MP1_SDIO_STATUS_CMD_TIMEOUT	BIT(5)
++#define  MP1_SDIO_STATUS_CMD_CRC	BIT(6)
++#define  MP1_SDIO_STATUS_DAT_TIMEOUT	BIT(7)
++#define  MP1_SDIO_STATUS_DAT_CRC	BIT(8)
++#define  MP1_SDIO_STATUS_WRITE_NAK	BIT(9)
++#define  MP1_SDIO_STATUS_TX_EMPTY	BIT(10)
++#define  MP1_SDIO_STATUS_RX_EMPTY	BIT(12)
++#define  MP1_SDIO_STATUS_RX_FULL	BIT(13)
++#define  MP1_SDIO_STATUS_INIT_BUSY	BIT(14)
++#define  MP1_SDIO_STATUS_DROPPED	BIT(15)
++#define  MP1_SDIO_STATUS_TX_LEVEL	GENMASK(23, 16)
++#define  MP1_SDIO_STATUS_RX_LEVEL	GENMASK(31, 24)
++#define MP1_SDIO_IRQ_STAT		0x1c
++#define  MP1_SDIO_IRQ_CMD_DONE		BIT(0)
++#define  MP1_SDIO_IRQ_ALL		GENMASK(2, 0)
++#define MP1_SDIO_IRQ_EN			0x20
++#define MP1_SDIO_RESP0			0x24
++#define MP1_SDIO_DATA			0x34
++#define MP1_SDIO_TIMEOUT		0x38
++
++#define MP1_SDIO_STATUS_ALL_BUSY	(MP1_SDIO_STATUS_CMD_BUSY | \
++					 MP1_SDIO_STATUS_DAT_BUSY | \
++					 MP1_SDIO_STATUS_INIT_BUSY)
++#define MP1_SDIO_STATUS_CMD_ERRORS	(MP1_SDIO_STATUS_CMD_TIMEOUT | \
++					 MP1_SDIO_STATUS_CMD_CRC)
++#define MP1_SDIO_STATUS_DAT_ERRORS	(MP1_SDIO_STATUS_DAT_TIMEOUT | \
++					 MP1_SDIO_STATUS_DAT_CRC | \
++					 MP1_SDIO_STATUS_WRITE_NAK)
++
++/* The system registers of the SoC: the blocks that are out of reset. */
++#define MP1_SYSREGS_RESET_CTRL		0x14
++
++/*
++ * The card clocks of a command with neither data nor a busy time; the
++ * controller waits for a response for no more than 256 of them.
++ */
++#define MP1_SDIO_RESPONSE_CLOCKS	1024
++#define MP1_SDIO_BUSY_MS		1000
++/* The software gives up this long after the controller's own time-out. */
++#define MP1_SDIO_MARGIN_MS		1000
++#define MP1_SDIO_IDLE_MS		20
++#define MP1_SDIO_SPIN_US		200
++#define MP1_SDIO_MAX_BLOCKS		32
++
++struct mp1_sdio {
++	struct device *dev;
++	struct mmc_host *mmc;
++	void __iomem *base;
++	unsigned long source_hz;	/* the peripheral clock */
++	u32 control;			/* CTRL as last written: clock enable and width */
++	u32 card_hz;			/* from the divider read back */
++	unsigned char power_mode;
++	/* Counters for debugfs: reads that filled the FIFO, and CRC errors. */
++	u32 rx_full_reads;
++	u32 crc_errors;
++};
++
++/* Spins for a short time after @since, and sleeps between looks after that. */
++static void mp1_sdio_pause(ktime_t since)
++{
++	if (ktime_us_delta(ktime_get(), since) < MP1_SDIO_SPIN_US)
++		cpu_relax();
++	else
++		usleep_range(200, 1000);
++}
++
++/*
++ * Waits until the status has a bit of @set, or none of @clear (0 asks
++ * nothing), and returns the status in @status.
++ */
++static int mp1_sdio_wait(struct mp1_sdio *host, u32 set, u32 clear,
++			 unsigned int timeout_ms, u32 *status)
++{
++	ktime_t start = ktime_get();
++	ktime_t end = ktime_add_ms(start, timeout_ms);
++	bool expired;
++
++	for (;;) {
++		/* The time is taken first, so that a late waker looks once more. */
++		expired = ktime_after(ktime_get(), end);
++		*status = readl(host->base + MP1_SDIO_STATUS);
++		if ((*status & set) || (clear && !(*status & clear)))
++			return 0;
++		if (expired)
++			return -ETIMEDOUT;
++		mp1_sdio_pause(start);
++	}
++}
++
++/* A start, the divider and the width are only taken while the engine is idle. */
++static int mp1_sdio_wait_idle(struct mp1_sdio *host)
++{
++	u32 status;
++
++	return mp1_sdio_wait(host, 0, MP1_SDIO_STATUS_ALL_BUSY,
++			     MP1_SDIO_IDLE_MS, &status);
++}
++
++/*
++ * Stops the engine and empties the FIFOs, by a soft reset unless both are so
++ * already.  The reset is done with the card clock off, and CTRL is put back.
++ */
++static int mp1_sdio_stop_engine(struct mp1_sdio *host)
++{
++	u32 status = readl(host->base + MP1_SDIO_STATUS);
++	int ret = 0;
++
++	if ((status & (MP1_SDIO_STATUS_CMD_BUSY | MP1_SDIO_STATUS_DAT_BUSY)) ||
++	    !(status & MP1_SDIO_STATUS_TX_EMPTY) ||
++	    !(status & MP1_SDIO_STATUS_RX_EMPTY)) {
++		writel((host->control & ~MP1_SDIO_CTRL_CLK_EN) |
++		       MP1_SDIO_CTRL_SW_RESET, host->base + MP1_SDIO_CTRL);
++		ret = mp1_sdio_wait_idle(host);
++		writel(host->control, host->base + MP1_SDIO_CTRL);
++	}
++	writel(MP1_SDIO_IRQ_ALL, host->base + MP1_SDIO_IRQ_STAT);
++
++	return ret;
++}
++
++/* Puts the controller as after its reset: clock off, one data line, no IRQ. */
++static void mp1_sdio_reset(struct mp1_sdio *host)
++{
++	host->control = 0;
++	host->card_hz = 0;
++	writel(MP1_SDIO_CTRL_SW_RESET, host->base + MP1_SDIO_CTRL);
++	if (mp1_sdio_wait_idle(host))
++		dev_err_ratelimited(host->dev, "the reset does not end\n");
++	writel(0, host->base + MP1_SDIO_CTRL);
++	writel(0, host->base + MP1_SDIO_IRQ_EN);
++	writel(MP1_SDIO_IRQ_ALL, host->base + MP1_SDIO_IRQ_STAT);
++}
++
++/*
++ * Runs the card at the fastest rate that does not exceed @hz, or stops its
++ * clock.  The card clock is source / (2 * (divider + 1)).
++ */
++static void mp1_sdio_set_clock(struct mp1_sdio *host, unsigned int hz)
++{
++	u32 divider;
++
++	if (!hz) {
++		host->control &= ~MP1_SDIO_CTRL_CLK_EN;
++		writel(host->control, host->base + MP1_SDIO_CTRL);
++		host->card_hz = 0;
++		host->mmc->actual_clock = 0;
++		return;
++	}
++
++	/* Rounds up, so that the card is never clocked faster than asked for. */
++	divider = DIV_ROUND_UP(host->source_hz, 2ul * hz);
++	divider = clamp_t(u32, divider, 1, MP1_SDIO_CLKDIV_MAX + 1) - 1;
++	writel(divider, host->base + MP1_SDIO_CLKDIV);
++	usleep_range(10, 20);
++
++	/* The controller may run slower than asked: take what it reads back. */
++	divider = readl(host->base + MP1_SDIO_CLKDIV) & MP1_SDIO_CLKDIV_MAX;
++	host->card_hz = host->source_hz / (2ul * (divider + 1));
++	host->mmc->actual_clock = host->card_hz;
++
++	host->control |= MP1_SDIO_CTRL_CLK_EN;
++	writel(host->control, host->base + MP1_SDIO_CTRL);
++}
++
++static void mp1_sdio_set_ios(struct mmc_host *mmc, struct mmc_ios *ios)
++{
++	struct mp1_sdio *host = mmc_priv(mmc);
++
++	if (ios->power_mode != MMC_POWER_ON && ios->power_mode != host->power_mode)
++		mp1_sdio_reset(host);
++	else if (mp1_sdio_wait_idle(host))
++		dev_err_ratelimited(host->dev, "the engine stays busy\n");
++
++	if (ios->bus_width == MMC_BUS_WIDTH_4)
++		host->control |= MP1_SDIO_CTRL_4BIT;
++	else
++		host->control &= ~MP1_SDIO_CTRL_4BIT;
++
++	mp1_sdio_set_clock(host, ios->power_mode == MMC_POWER_OFF ? 0 : ios->clock);
++
++	/* A card just powered up wants at least 74 clocks before a command. */
++	if (ios->power_mode == MMC_POWER_ON && host->power_mode != MMC_POWER_ON &&
++	    host->card_hz) {
++		writel(host->control | MP1_SDIO_CTRL_INIT_CLKS,
++		       host->base + MP1_SDIO_CTRL);
++		if (mp1_sdio_wait_idle(host))
++			dev_err_ratelimited(host->dev,
++					    "the initial clocks do not end\n");
++	}
++	host->power_mode = ios->power_mode;
++}
++
++/* The card clocks the controller waits for the data or the busy time. */
++static u32 mp1_sdio_timeout_clocks(struct mp1_sdio *host,
++				   struct mmc_command *cmd,
++				   struct mmc_data *data)
++{
++	u64 clocks = MP1_SDIO_RESPONSE_CLOCKS;
++
++	if (data) {
++		clocks = data->timeout_clks +
++			 DIV_ROUND_UP_ULL((u64)data->timeout_ns * host->card_hz,
++					  NSEC_PER_SEC);
++	} else if (cmd->flags & MMC_RSP_BUSY) {
++		unsigned int ms = cmd->busy_timeout ?: MP1_SDIO_BUSY_MS;
++
++		clocks = DIV_ROUND_UP_ULL((u64)ms * host->card_hz,
++					  MSEC_PER_SEC);
++	}
++
++	return clamp_t(u64, clocks, MP1_SDIO_RESPONSE_CLOCKS, U32_MAX);
++}
++
++static u32 mp1_sdio_command_word(struct mmc_command *cmd, struct mmc_data *data)
++{
++	u32 word = MP1_SDIO_CMD_START |
++		   FIELD_PREP(MP1_SDIO_CMD_INDEX, cmd->opcode);
++
++	if (cmd->flags & MMC_RSP_136)
++		word |= MP1_SDIO_CMD_RESP_LONG;
++	else if (cmd->flags & MMC_RSP_PRESENT)
++		word |= MP1_SDIO_CMD_RESP_SHORT;
++	if (cmd->flags & MMC_RSP_CRC)
++		word |= MP1_SDIO_CMD_CHECK_CRC;
++
++	if (data) {
++		word |= MP1_SDIO_CMD_DATA;
++		if (data->flags & MMC_DATA_WRITE)
++			word |= MP1_SDIO_CMD_WRITE;
++	} else if (cmd->flags & MMC_RSP_BUSY) {
++		word |= MP1_SDIO_CMD_CHECK_BUSY;
++	}
++
++	return word;
++}
++
++/* Writes the registers of a command and checks that the start was taken. */
++static int mp1_sdio_start(struct mp1_sdio *host, struct mmc_command *cmd,
++			  struct mmc_data *data, u32 clocks)
++{
++	u32 status, pending;
++
++	if (mp1_sdio_wait_idle(host))
++		return -EIO;
++
++	/* A lost start would leave the flags of the command before. */
++	writel(MP1_SDIO_IRQ_ALL, host->base + MP1_SDIO_IRQ_STAT);
++
++	/* A start does not empty the FIFOs. */
++	if (data)
++		writel(host->control | MP1_SDIO_CTRL_TX_CLR |
++		       MP1_SDIO_CTRL_RX_CLR, host->base + MP1_SDIO_CTRL);
++	writel(clocks, host->base + MP1_SDIO_TIMEOUT);
++	if (data) {
++		writel(data->blksz, host->base + MP1_SDIO_BLKSIZE);
++		writel(data->blocks, host->base + MP1_SDIO_BLKCNT);
++	}
++	writel(cmd->arg, host->base + MP1_SDIO_ARG);
++	writel(mp1_sdio_command_word(cmd, data), host->base + MP1_SDIO_CMD);
++
++	/* A start that was taken leaves the engine busy or already done. */
++	status = readl(host->base + MP1_SDIO_STATUS);
++	pending = readl(host->base + MP1_SDIO_IRQ_STAT);
++	if ((status & MP1_SDIO_STATUS_DROPPED) ||
++	    (!(status & (MP1_SDIO_STATUS_CMD_BUSY | MP1_SDIO_STATUS_DAT_BUSY)) &&
++	     !(pending & MP1_SDIO_IRQ_CMD_DONE)))
++		return -EIO;
++
++	return 0;
++}
++
++static int mp1_sdio_command_error(u32 status)
++{
++	if (status & MP1_SDIO_STATUS_CMD_TIMEOUT)
++		return -ETIMEDOUT;
++	if (status & MP1_SDIO_STATUS_CMD_CRC)
++		return -EILSEQ;
++	return 0;
++}
++
++static int mp1_sdio_data_error(u32 status)
++{
++	if (status & (MP1_SDIO_STATUS_DAT_CRC | MP1_SDIO_STATUS_WRITE_NAK))
++		return -EILSEQ;
++	if (status & MP1_SDIO_STATUS_DAT_TIMEOUT)
++		return -ETIMEDOUT;
++	return 0;
++}
++
++/*
++ * The response registers of a long response hold the least significant word
++ * first; the core wants the most significant first.  Only RESP0 is read for
++ * a short one.
++ */
++static void mp1_sdio_read_response(struct mp1_sdio *host,
++				   struct mmc_command *cmd)
++{
++	int i;
++
++	if (cmd->flags & MMC_RSP_136) {
++		for (i = 0; i < 4; i++)
++			cmd->resp[i] = readl(host->base + MP1_SDIO_RESP0 +
++					     4 * (3 - i));
++	} else if (cmd->flags & MMC_RSP_PRESENT) {
++		cmd->resp[0] = readl(host->base + MP1_SDIO_RESP0);
++	}
++}
++
++/* Stores a word of the FIFO into the pages of a request, across them. */
++static int mp1_sdio_store_word(struct sg_mapping_iter *miter, size_t *offset,
++			       u32 word)
++{
++	u8 bytes[4];
++	int i;
++
++	if (*offset + 4 <= miter->length) {
++		put_unaligned_le32(word, miter->addr + *offset);
++		*offset += 4;
++		return 0;
++	}
++
++	put_unaligned_le32(word, bytes);
++	for (i = 0; i < 4; i++) {
++		if (*offset == miter->length) {
++			if (!sg_miter_next(miter))
++				return -EINVAL;
++			*offset = 0;
++		}
++		((u8 *)miter->addr)[(*offset)++] = bytes[i];
++	}
++
++	return 0;
++}
++
++/* Takes a word for the FIFO from the pages of a request, across them. */
++static int mp1_sdio_load_word(struct sg_mapping_iter *miter, size_t *offset,
++			      u32 *word)
++{
++	u8 bytes[4];
++	int i;
++
++	if (*offset + 4 <= miter->length) {
++		*word = get_unaligned_le32(miter->addr + *offset);
++		*offset += 4;
++		return 0;
++	}
++
++	for (i = 0; i < 4; i++) {
++		if (*offset == miter->length) {
++			if (!sg_miter_next(miter))
++				return -EINVAL;
++			*offset = 0;
++		}
++		bytes[i] = ((u8 *)miter->addr)[(*offset)++];
++	}
++	*word = get_unaligned_le32(bytes);
++
++	return 0;
++}
++
++/*
++ * Empties the RX FIFO into the request's pages until every word is read or an
++ * error shows.  The data may come before the response is all in.
++ */
++static int mp1_sdio_read(struct mp1_sdio *host, struct mmc_data *data,
++			 unsigned int timeout_ms)
++{
++	unsigned int words = data->blksz * data->blocks / 4;
++	struct sg_mapping_iter miter;
++	ktime_t progress = ktime_get();
++	size_t offset = 0;
++	bool full = false;
++	u32 status, level;
++	bool expired;
++	int error = 0;
++
++	sg_miter_start(&miter, data->sg, data->sg_len, SG_MITER_TO_SG);
++	while (words && !error) {
++		expired = ktime_after(ktime_get(),
++				      ktime_add_ms(progress, timeout_ms));
++		status = readl(host->base + MP1_SDIO_STATUS);
++		error = mp1_sdio_command_error(status) ?:
++			mp1_sdio_data_error(status);
++		if (error)
++			break;
++		full |= !!(status & MP1_SDIO_STATUS_RX_FULL);
++
++		level = min_t(u32, FIELD_GET(MP1_SDIO_STATUS_RX_LEVEL, status),
++			      words);
++		if (!level) {
++			if (expired)
++				error = -ETIMEDOUT;
++			else
++				mp1_sdio_pause(progress);
++			continue;
++		}
++
++		words -= level;
++		while (level-- && !error)
++			error = mp1_sdio_store_word(&miter, &offset,
++						    readl(host->base + MP1_SDIO_DATA));
++		progress = ktime_get();
++	}
++	sg_miter_stop(&miter);
++
++	if (full)
++		host->rx_full_reads++;
++
++	return error;
++}
++
++/*
++ * Waits for a write's response, then fills the TX FIFO a block at a time, each
++ * only once the one before has left it.
++ */
++static int mp1_sdio_write(struct mp1_sdio *host, struct mmc_data *data,
++			  unsigned int timeout_ms)
++{
++	unsigned int words = data->blksz / 4;
++	struct sg_mapping_iter miter;
++	unsigned int block, i;
++	size_t offset = 0;
++	u32 status, word;
++	int error;
++
++	/* Nothing is put into the FIFO before the card has answered. */
++	if (mp1_sdio_wait(host, MP1_SDIO_STATUS_CMD_DONE, 0, timeout_ms, &status))
++		return -ETIMEDOUT;
++	error = mp1_sdio_command_error(status);
++	if (error)
++		return error;
++
++	sg_miter_start(&miter, data->sg, data->sg_len, SG_MITER_FROM_SG);
++	for (block = 0; block < data->blocks && !error; block++) {
++		error = mp1_sdio_wait(host, MP1_SDIO_STATUS_DAT_ERRORS,
++				      MP1_SDIO_STATUS_TX_LEVEL, timeout_ms,
++				      &status);
++		if (!error)
++			error = mp1_sdio_data_error(status);
++		for (i = 0; i < words && !error; i++) {
++			error = mp1_sdio_load_word(&miter, &offset, &word);
++			if (!error)
++				writel(word, host->base + MP1_SDIO_DATA);
++		}
++	}
++	sg_miter_stop(&miter);
++
++	return error;
++}
++
++/* Moves the data of a command that has been started, and ends the command. */
++static void mp1_sdio_data(struct mp1_sdio *host, struct mmc_command *cmd,
++			  struct mmc_data *data, unsigned int timeout_ms)
++{
++	u32 status;
++	int error;
++
++	if (data->flags & MMC_DATA_WRITE)
++		error = mp1_sdio_write(host, data, timeout_ms);
++	else
++		error = mp1_sdio_read(host, data, timeout_ms);
++
++	/* Every word has moved: waits for the end of the last block. */
++	if (!error) {
++		error = mp1_sdio_wait(host, MP1_SDIO_STATUS_DAT_DONE |
++				      MP1_SDIO_STATUS_DAT_ERRORS |
++				      MP1_SDIO_STATUS_CMD_ERRORS, 0,
++				      timeout_ms, &status);
++		if (!error)
++			error = mp1_sdio_wait_idle(host);
++	}
++
++	/*
++	 * A data error can show before the response is all in, so the response
++	 * is waited for, and its errors come before those of the data.
++	 */
++	if (mp1_sdio_wait(host, MP1_SDIO_STATUS_CMD_DONE, 0, timeout_ms,
++			  &status)) {
++		cmd->error = -EIO;
++		return;
++	}
++	cmd->error = mp1_sdio_command_error(status);
++	if (cmd->error)
++		return;
++	mp1_sdio_read_response(host, cmd);
++	data->error = error ?: mp1_sdio_data_error(status);
++}
++
++/* Waits for the response of a command without data and for its busy time. */
++static void mp1_sdio_no_data(struct mp1_sdio *host, struct mmc_command *cmd,
++			     unsigned int timeout_ms)
++{
++	u32 status;
++
++	if (mp1_sdio_wait(host, MP1_SDIO_STATUS_CMD_DONE, 0, timeout_ms,
++			  &status)) {
++		cmd->error = -ETIMEDOUT;
++		return;
++	}
++	cmd->error = mp1_sdio_command_error(status);
++	if (cmd->error)
++		return;
++	mp1_sdio_read_response(host, cmd);
++
++	/* The controller holds CMD_BUSY until the card lets DAT0 go. */
++	if (cmd->flags & MMC_RSP_BUSY) {
++		if (mp1_sdio_wait(host, MP1_SDIO_STATUS_DAT_TIMEOUT,
++				  MP1_SDIO_STATUS_CMD_BUSY, timeout_ms,
++				  &status) ||
++		    (status & MP1_SDIO_STATUS_DAT_TIMEOUT))
++			cmd->error = -ETIMEDOUT;
++	}
++}
++
++/*
++ * Sends one command, with its data if @data is not NULL.  A command that
++ * fails leaves the engine stopped and the FIFOs empty.
++ */
++static void mp1_sdio_command(struct mp1_sdio *host, struct mmc_command *cmd,
++			     struct mmc_data *data)
++{
++	unsigned int timeout_ms;
++	u32 clocks;
++	int error;
++
++	/* Data moves as whole words, in blocks that fit the FIFO. */
++	if (data && (data->blksz % 4 || data->blksz > 512 || !data->blocks)) {
++		cmd->error = -EINVAL;
++		return;
++	}
++	if (!host->card_hz) {
++		cmd->error = -EIO;
++		return;
++	}
++
++	clocks = mp1_sdio_timeout_clocks(host, cmd, data);
++	timeout_ms = DIV_ROUND_UP_ULL((u64)clocks * MSEC_PER_SEC, host->card_hz) +
++		     MP1_SDIO_MARGIN_MS;
++
++	error = mp1_sdio_start(host, cmd, data, clocks);
++	if (error)
++		cmd->error = error;
++	else if (data)
++		mp1_sdio_data(host, cmd, data, timeout_ms);
++	else
++		mp1_sdio_no_data(host, cmd, timeout_ms);
++
++	if (!cmd->error && !(data && data->error))
++		return;
++
++	if (cmd->error == -EILSEQ || (data && data->error == -EILSEQ))
++		host->crc_errors++;
++	if (data)
++		dev_err_ratelimited(host->dev,
++				    "CMD%u data transfer failed: command %d, data %d\n",
++				    cmd->opcode, cmd->error, data->error);
++	if (mp1_sdio_stop_engine(host)) {
++		dev_err_ratelimited(host->dev, "the engine does not stop\n");
++		cmd->error = -EIO;
++	}
++}
++
++static void mp1_sdio_request(struct mmc_host *mmc, struct mmc_request *mrq)
++{
++	struct mp1_sdio *host = mmc_priv(mmc);
++	struct mmc_data *data = mrq->data;
++
++	mp1_sdio_command(host, mrq->cmd, data);
++	if (data && !mrq->cmd->error && !data->error)
++		data->bytes_xfered = data->blksz * data->blocks;
++
++	/* The card goes on with the data until CMD12, after a failure too. */
++	if (mrq->stop)
++		mp1_sdio_command(host, mrq->stop, NULL);
++
++	mmc_request_done(mmc, mrq);
++}
++
++/* The slot has no card detect line. */
++static int mp1_sdio_get_cd(struct mmc_host *mmc)
++{
++	return 1;
++}
++
++static const struct mmc_host_ops mp1_sdio_ops = {
++	.request = mp1_sdio_request,
++	.set_ios = mp1_sdio_set_ios,
++	.get_cd = mp1_sdio_get_cd,
++};
++
++static int mp1_sdio_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	unsigned int bit, reset_ctrl;
++	struct regmap *sysregs;
++	struct mp1_sdio *host;
++	struct mmc_host *mmc;
++	unsigned long fastest;
++	struct clk *clk;
++	int ret;
++
++	/*
++	 * A block held in reset answers with a bus error, which stops the
++	 * kernel, so the system registers are asked before the first access.
++	 */
++	sysregs = syscon_regmap_lookup_by_phandle_args(dev->of_node,
++						       "lumiere,sysregs", 1,
++						       &bit);
++	if (IS_ERR(sysregs))
++		return dev_err_probe(dev, PTR_ERR(sysregs),
++				     "no system registers\n");
++	ret = regmap_read(sysregs, MP1_SYSREGS_RESET_CTRL, &reset_ctrl);
++	if (ret)
++		return dev_err_probe(dev, ret, "cannot read the reset bits\n");
++	if (bit >= 32 || !(reset_ctrl & BIT(bit)))
++		return dev_err_probe(dev, -ENODEV,
++				     "the controller is held in reset\n");
++
++	mmc = devm_mmc_alloc_host(dev, sizeof(*host));
++	if (!mmc)
++		return -ENOMEM;
++	host = mmc_priv(mmc);
++	host->dev = dev;
++	host->mmc = mmc;
++	host->power_mode = MMC_POWER_OFF;
++
++	clk = devm_clk_get_enabled(dev, NULL);
++	if (IS_ERR(clk))
++		return dev_err_probe(dev, PTR_ERR(clk), "no clock\n");
++	host->source_hz = clk_get_rate(clk);
++	if (!host->source_hz)
++		return dev_err_probe(dev, -EINVAL, "the clock has no rate\n");
++
++	host->base = devm_platform_ioremap_resource(pdev, 0);
++	if (IS_ERR(host->base))
++		return PTR_ERR(host->base);
++
++	ret = mmc_of_parse(mmc);
++	if (ret)
++		return ret;
++
++	mmc->ops = &mp1_sdio_ops;
++	/* No high speed: the board has no margin shown for it. */
++	mmc->caps &= ~(MMC_CAP_SD_HIGHSPEED | MMC_CAP_MMC_HIGHSPEED);
++	mmc->caps2 |= MMC_CAP2_NO_SDIO | MMC_CAP2_NO_MMC |
++		      MMC_CAP2_NO_WRITE_PROTECT;
++	mmc->ocr_avail = MMC_VDD_32_33 | MMC_VDD_33_34;
++
++	/* The smallest divider the controller takes is 1. */
++	fastest = host->source_hz / 4;
++	mmc->f_min = DIV_ROUND_UP(host->source_hz,
++				  2 * (MP1_SDIO_CLKDIV_MAX + 1));
++	if (!mmc->f_max)
++		mmc->f_max = fastest / 2;
++	mmc->f_max = min_t(unsigned long, mmc->f_max, fastest);
++
++	mmc->max_blk_size = 512;
++	mmc->max_blk_count = MP1_SDIO_MAX_BLOCKS;
++	mmc->max_req_size = MP1_SDIO_MAX_BLOCKS * 512;
++	mmc->max_seg_size = mmc->max_req_size;
++	mmc->max_segs = MP1_SDIO_MAX_BLOCKS;
++	mmc->max_busy_timeout = MP1_SDIO_BUSY_MS;
++
++	mp1_sdio_reset(host);
++	platform_set_drvdata(pdev, host);
++
++	ret = mmc_add_host(mmc);
++	if (ret)
++		return ret;
++
++	debugfs_create_u32("rx_full_reads", 0444, mmc->debugfs_root,
++			   &host->rx_full_reads);
++	debugfs_create_u32("crc_errors", 0444, mmc->debugfs_root,
++			   &host->crc_errors);
++
++	return 0;
++}
++
++static void mp1_sdio_remove(struct platform_device *pdev)
++{
++	struct mp1_sdio *host = platform_get_drvdata(pdev);
++
++	mmc_remove_host(host->mmc);
++	mp1_sdio_reset(host);
++}
++
++static const struct of_device_id mp1_sdio_of_match[] = {
++	{ .compatible = "lumiere,mp1-sdio" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, mp1_sdio_of_match);
++
++static struct platform_driver mp1_sdio_driver = {
++	.probe = mp1_sdio_probe,
++	.remove = mp1_sdio_remove,
++	.driver = {
++		.name = "mp1-sdio",
++		.of_match_table = mp1_sdio_of_match,
++	},
++};
++module_platform_driver(mp1_sdio_driver);
++
++MODULE_DESCRIPTION("Moonphaser SoC SD card host controller");
++MODULE_LICENSE("GPL");

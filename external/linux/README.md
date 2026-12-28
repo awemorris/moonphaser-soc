@@ -12,7 +12,7 @@ with busybox.
 | `busybox/` | busybox 1.38.0, a submodule | GPL-2.0 |
 | `busybox-patches/` | the configuration of that busybox | GPL-2.0-only |
 | `musl/` | musl 1.2.6, a submodule | MIT |
-| `rootfs/` | the files of the initial ramdisk and how it is listed | Zlib |
+| `rootfs/` | the files of the initial ramdisk and of the ext4 root, and how they are listed | Zlib |
 | `Makefile`, `*.sh`, `*.py`, `runtime/`, `tests/` | the scripts and the compiler wrapper | Zlib |
 
 The texts of the licenses are in `LICENSES/`.
@@ -23,8 +23,8 @@ The cross compiler of Debian or Ubuntu, `gcc-riscv64-linux-gnu`, which brings
 its binutils; this tree was built with gcc 14.2.0.  `CROSS=` takes another
 prefix.  The kernel and the firmware also need a compiler for the host,
 `make`, `flex`, `bison`, `bc`, `dtc` and `fdtput` (the device tree compiler),
-mtools and `gzip`, and the scripts need `/usr/bin/python3`.  Nothing needs
-root.
+mtools and `gzip`, the scripts need `/usr/bin/python3`, and `card-ext4` needs
+e2fsprogs.  Nothing needs root.
 
 ## Building
 
@@ -43,6 +43,8 @@ make -C external/linux -j4 check   # the same, then the tests on the host
 | `rootfs` | `rootfs.cpio.gz` |
 | `dtb` | `card/mp1.dtb` |
 | `card` | `card.img` |
+| `rootfs-ext4` | `rootfs.ext4`, the root file system for the card |
+| `card-ext4` | `card-ext4.img`, the card with that root file system |
 
 `OUT=DIR` puts the outputs in another directory; a relative `DIR`, or a
 relative `CARD=`, is taken from `external/linux`.  Nothing is written in the
@@ -107,6 +109,33 @@ sudo dd if=build/linux/card.img of=/dev/sdX bs=4M conv=fsync
 
 Replace `/dev/sdX` with the card's device, which must not be a disk you want to
 keep.  `fw/mp1-bootloader/README.md` describes the card and the loader.
+
+## The card with an ext4 root
+
+```sh
+make -C external/linux -j4 card-ext4   # build/linux/card-ext4.img
+sudo dd if=build/linux/card-ext4.img of=/dev/sdX bs=4M conv=fsync
+```
+
+`card-ext4.img` has a second partition, `linux-root`, with an ext4 file system
+of `ROOT_MIB=` MiB, 512 by default, and no ramdisk.  The kernel mounts that
+partition itself, through the SD host driver built into it, and runs busybox
+init: `rootfs/inittab` has it run `rootfs/rcS`, which remounts the root
+writable and mounts `proc` and `sysfs`, and then a shell on the console.
+`reboot` leaves the file system clean.  `CARD_EXT4=` names the image and
+`CMDLINE_EXT4=` gives the kernel's arguments, by default
+
+    console=ttyS0,115200 earlycon=sbi root=/dev/mmcblk0p2 rootfstype=ext4 rootwait=30 panic=10
+
+The file system is made with `mke2fs` of e2fsprogs 1.47.1 or newer, from a tar
+archive that `rootfs-tar.py` writes, so that no step needs root.
+
+The counters of the SD host driver are in `debugfs`:
+
+```sh
+mount -t debugfs none /sys/kernel/debug
+cat /sys/kernel/debug/mmc0/rx_full_reads /sys/kernel/debug/mmc0/crc_errors
+```
 
 ## Getting the sources
 
@@ -174,8 +203,9 @@ Publish the archive of the same build at the same place as the image.
 - compares the `.config` of the kernel and of busybox with their fragments;
 - looks for compressed instructions in the kernel, its vdso and modules,
   busybox, musl, the compiler runtime and the sample program;
-- reads the card image back and compares every file of it with what it was made
-  from, with the limits of the loader for the kernel and the command line;
+- reads both card images back and compares every file of them with what it was
+  made from, with the limits of the loader for the kernel and the command line;
+- checks the ext4 root file system with `e2fsck`;
 - fails on a warning of the builds of the kernel, its headers, the runtime and
   the sample.
 
