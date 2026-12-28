@@ -25,8 +25,8 @@ out=$root/build/sim
 mkdir -p "$out"
 command -v iverilog >/dev/null || { echo "sim: no iverilog" >&2; exit 1; }
 
-GPU_RTL_DIR=${GPU_RTL_DIR:-external/lumiere-gpu/rtl/gpu/gpu-v003-ultrascale+}
-LIB_RTL_DIR=${LIB_RTL_DIR:-external/lumiere-gpu/rtl/lib/lib-v003-ultrascale+}
+GPU_RTL_DIR=${GPU_RTL_DIR:-external/lumiere-gpu/rtl/gpu/atg3-ultrascale+}
+LIB_RTL_DIR=${LIB_RTL_DIR:-$GPU_RTL_DIR/lib}
 GPU_INC_DIR=${GPU_INC_DIR:-external/lumiere-gpu/include}
 mpu_dir=external/sukuna-risc/rtl/mpu-ultrascale+
 mpu_top=external/sukuna-risc/rtl/sukuna_top.v

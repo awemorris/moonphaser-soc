@@ -130,15 +130,15 @@ proc _mp1_gpu_dir {} {
 }
 
 proc _mp1_gpu_rtl_dir {} {
-	return [file join [_mp1_gpu_dir] rtl gpu gpu-v003-ultrascale+]
+	return [file join [_mp1_gpu_dir] rtl gpu atg3-ultrascale+]
 }
 
 proc _mp1_lib_rtl_dir {} {
-	return [file join [_mp1_gpu_dir] rtl lib lib-v003-ultrascale+]
+	return [file join [_mp1_gpu_rtl_dir] lib]
 }
 
 proc _mp1_gpu_fw_images_dir {} {
-	return [file join [_mp1_gpu_dir] fw gpu-v003 images]
+	return [file join [_mp1_gpu_dir] fw atg3 images]
 }
 
 proc board_rtl_files {root topdir top} {
@@ -240,18 +240,10 @@ proc board_synth_extra_args {root topdir top part} {
 }
 
 proc _mp1_read_gpu_config {root} {
-	set cfg [dict create \
-		NSU              1 \
-		HAS_VF           1 \
-		HAS_RX           1 \
-		HAS_TU           1 \
-		HAS_ROP          1 \
-		HAS_BLT          0 \
-		HAS_DISP         1 \
-		CP_USE_RV32_CORE 1]
+	set cfg [dict create]
 	set vh [file join $root [_mp1_gpu_dir] include atg_config.vh]
 	if {![file exists $vh]} {
-		return $cfg
+		error "vivado-build: ERROR: the GPU's include/atg_config.vh is missing: run \"make gpu-config\" at the top of the repository"
 	}
 	set fh [open $vh r]
 	set text [read $fh]
@@ -268,6 +260,8 @@ proc _mp1_read_gpu_config {root} {
 	} {
 		if {[regexp -line "^\\s*`define\\s+${defname}\\s+(\[0-9\]+)" $text -> val]} {
 			dict set cfg $key [expr {$val + 0}]
+		} else {
+			error "vivado-build: ERROR: the GPU's include/atg_config.vh does not define $defname"
 		}
 	}
 	return $cfg

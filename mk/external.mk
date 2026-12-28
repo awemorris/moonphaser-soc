@@ -12,8 +12,8 @@ CPU_DIR     := $(ROOT)/external/sukuna-risc
 GPU_DIR     := $(ROOT)/external/lumiere-gpu
 MPU_RTL_DIR := $(CPU_DIR)/rtl/mpu-ultrascale+
 MPU_TOP     := $(CPU_DIR)/rtl/sukuna_top.v
-GPU_RTL_DIR := $(GPU_DIR)/rtl/gpu/gpu-v003-ultrascale+
-LIB_RTL_DIR := $(GPU_DIR)/rtl/lib/lib-v003-ultrascale+
+GPU_RTL_DIR := $(GPU_DIR)/rtl/gpu/atg3-ultrascale+
+LIB_RTL_DIR := $(GPU_RTL_DIR)/lib
 GPU_INC_DIR := $(GPU_DIR)/include
 BSP_DIR     := $(GPU_DIR)/boards/bsp
 STUBS       := $(GPU_DIR)/sim/lint/xilinx_stubs.v
@@ -27,5 +27,5 @@ PYTHON ?= /usr/bin/python3
 
 # The .v files below the directories $(1).  A subdirectory named lib is not
 # entered: the CPU's tree carries its own copy of the library, and the GPU's
-# tree may carry the one that is listed separately (LIB_RTL_DIR).
+# is listed separately (LIB_RTL_DIR).
 rtl_files = $(shell find $(1) -mindepth 1 -type d -name lib -prune -o -type f -name '*.v' -print | sort)

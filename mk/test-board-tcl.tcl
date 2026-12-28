@@ -1204,10 +1204,10 @@ if {$rc == 0 && $copied_gpu0 eq {bootrom.hex} && ![string match "*CP firmware im
 	fail "cp-images: soc-mp1-xcku5p ENABLE_GPU=0" "rc=$rc copied=$copied_gpu0\n$out"
 }
 
-# 4b. soc-mp1-xcku5p with ENABLE_GPU=1, CP_USE_RV32_CORE=1, and images present: copies all 6 gpu-v003 images
+# 4b. soc-mp1-xcku5p with ENABLE_GPU=1, CP_USE_RV32_CORE=1, and images present: copies all 6 atg3 images
 set fake_cp_present [file join $scratch_root fake_root_cp_present]
 make_fake_root $fake_cp_present $cfg_with_cp_cpu
-file link -symbolic [file join $fake_cp_present external lumiere-gpu fw gpu-v003] [file join $root external lumiere-gpu fw gpu-v003]
+file link -symbolic [file join $fake_cp_present external lumiere-gpu fw atg3] [file join $root external lumiere-gpu fw atg3]
 lassign [run_mock soc-mp1-xcku5p moonphaser_xcku5p_top xcku5p-ffvb676-2-i [dict create ENABLE_GPU 1] "" $fake_cp_present out_gpu1] rc out
 set cp_ok 1
 set cp_err ""
@@ -1221,7 +1221,7 @@ if {$rc != 0} {
 	}
 	foreach fname $expected_cp_hex {
 		set dst_f [file join $out_gpu1 $fname]
-		set src_f [file join $root external lumiere-gpu fw gpu-v003 images $fname]
+		set src_f [file join $root external lumiere-gpu fw atg3 images $fname]
 		if {![file exists $dst_f]} {
 			set cp_ok 0
 			append cp_err "missing $fname; "
@@ -1232,7 +1232,7 @@ if {$rc != 0} {
 	}
 }
 if {$cp_ok} {
-	pass "cp-images: soc-mp1-xcku5p ENABLE_GPU=1 CP_USE_RV32_CORE=1 copies all 6 gpu-v003 CP images + prints gpu_units header"
+	pass "cp-images: soc-mp1-xcku5p ENABLE_GPU=1 CP_USE_RV32_CORE=1 copies all 6 atg3 CP images + prints gpu_units header"
 } else {
 	fail "cp-images: soc-mp1-xcku5p ENABLE_GPU=1 present" "$cp_err\n$out"
 }
@@ -1254,7 +1254,7 @@ if {$rc == 0 \
 # 4c. soc-mp1-xcku5p with ENABLE_GPU=1, CP_USE_RV32_CORE=1, and images directory missing: aborts with expected names and path
 set fake_missing_dir [file join $scratch_root fake_root_missing_dir]
 make_fake_root $fake_missing_dir $cfg_with_cp_cpu
-set missing_path [file join $fake_missing_dir external lumiere-gpu fw gpu-v003 images]
+set missing_path [file join $fake_missing_dir external lumiere-gpu fw atg3 images]
 lassign [run_mock soc-mp1-xcku5p moonphaser_xcku5p_top xcku5p-ffvb676-2-i [dict create ENABLE_GPU 1] "" $fake_missing_dir out_miss_dir] rc out
 if {$rc != 0 \
 	&& [string first $missing_path $out] >= 0 \
@@ -1266,14 +1266,34 @@ if {$rc != 0 \
 	fail "cp-images: soc-mp1-xcku5p ENABLE_GPU=1 missing dir" "rc=$rc\n$out"
 }
 
+# 4c2. The configuration header is required, with all the units it must name.
+foreach item {NSU HAS_VF HAS_RX HAS_TU HAS_ROP HAS_BLT HAS_DISP CP_USE_RV32_CORE} {
+	set kept [list]
+	foreach line [split $cfg_with_cp_cpu "\n"] {
+		if {[lindex [split $line] 1] ne "CFG_$item"} {
+			lappend kept $line
+		}
+	}
+	set fake_item [file join $scratch_root fake_root_no_$item]
+	make_fake_root $fake_item [join $kept "\n"]
+	lassign [run_mock soc-mp1-xcku5p moonphaser_xcku5p_top xcku5p-ffvb676-2-i [dict create ENABLE_GPU 1] "" $fake_item] rc out
+	if {$rc != 0 \
+		&& [string first "include/atg_config.vh does not define CFG_$item" $out] >= 0 \
+		&& ![string match "*CMD: synth_design*" $out]} {
+		pass "header: soc-mp1-xcku5p stops on a header without CFG_$item"
+	} else {
+		fail "header: soc-mp1-xcku5p without CFG_$item" "rc=$rc\n$out"
+	}
+}
+
 # 4d. soc-mp1-xcku5p with ENABLE_GPU=1, CP_USE_RV32_CORE=1, and one expected .hex file missing: aborts naming missing file and path
 set fake_partial [file join $scratch_root fake_root_partial]
 make_fake_root $fake_partial $cfg_with_cp_cpu
-set partial_dir [file join $fake_partial external lumiere-gpu fw gpu-v003 images]
+set partial_dir [file join $fake_partial external lumiere-gpu fw atg3 images]
 file mkdir $partial_dir
 foreach fname $expected_cp_hex {
 	if {$fname eq "atg1-cp-kc705.dmem.b3.hex"} continue
-	file copy [file join $root external lumiere-gpu fw gpu-v003 images $fname] [file join $partial_dir $fname]
+	file copy [file join $root external lumiere-gpu fw atg3 images $fname] [file join $partial_dir $fname]
 }
 lassign [run_mock soc-mp1-xcku5p moonphaser_xcku5p_top xcku5p-ffvb676-2-i [dict create ENABLE_GPU 1] "" $fake_partial out_partial] rc out
 if {$rc != 0 \
@@ -1803,10 +1823,10 @@ if {[llength $sreg_clean_res] == 0} {
 }
 
 foreach scase {
-	{cp_core_6014 "atg_cpu_core.v" "has_rd_c_e_reg" "WARNING: [Synth 8-6014] Unused sequential element has_rd_c_e_reg was removed.  [/work/external/lumiere-gpu/rtl/gpu/gpu-v003-ultrascale+/cp/atg_cpu_core.v:1891]"}
-	{cp_mem_6014  "atg_cpu_mem.v"  "imem_r_reg" "WARNING: [Synth 8-6014] Unused sequential element imem_r_reg was removed.  [/work/external/lumiere-gpu/rtl/gpu/gpu-v003-ultrascale+/cp/atg_cpu_mem.v:120]"}
-	{rop_6014     "atg_rop_wb.v"   "wb_st_reg" "WARNING: [Synth 8-6014] Unused sequential element wb_st_reg was removed.  [/work/external/lumiere-gpu/rtl/gpu/gpu-v003-ultrascale+/rop/atg_rop_wb.v:310]"}
-	{rop_3848     "atg_rop_wb"     "rt_wpix_b" "WARNING: [Synth 8-3848] Net rt_wpix_b in module/entity atg_rop_wb does not have driver. [/work/external/lumiere-gpu/rtl/gpu/gpu-v003-ultrascale+/rop/atg_rop_wb.v:161]"}
+	{cp_core_6014 "atg_cpu_core.v" "has_rd_c_e_reg" "WARNING: [Synth 8-6014] Unused sequential element has_rd_c_e_reg was removed.  [/work/external/lumiere-gpu/rtl/gpu/atg3-ultrascale+/cp/atg_cpu_core.v:1891]"}
+	{cp_mem_6014  "atg_cpu_mem.v"  "imem_r_reg" "WARNING: [Synth 8-6014] Unused sequential element imem_r_reg was removed.  [/work/external/lumiere-gpu/rtl/gpu/atg3-ultrascale+/cp/atg_cpu_mem.v:120]"}
+	{rop_6014     "atg_rop_wb.v"   "wb_st_reg" "WARNING: [Synth 8-6014] Unused sequential element wb_st_reg was removed.  [/work/external/lumiere-gpu/rtl/gpu/atg3-ultrascale+/rop/atg_rop_wb.v:310]"}
+	{rop_3848     "atg_rop_wb"     "rt_wpix_b" "WARNING: [Synth 8-3848] Net rt_wpix_b in module/entity atg_rop_wb does not have driver. [/work/external/lumiere-gpu/rtl/gpu/atg3-ultrascale+/rop/atg_rop_wb.v:161]"}
 	{cp_core_3332 "atg_cpu_core"   "pc_q_reg[0]" "WARNING: [Synth 8-3332] Sequential element (pc_q_reg[0]) is unused and will be removed from module atg_cpu_core."}
 	{cp_mem_3332  "atg_cpu_mem"    "dmem_we_reg" "WARNING: [Synth 8-3332] Sequential element (dmem_we_reg) is unused and will be removed from module atg_cpu_mem."}
 	{rop_3332     "atg_rop_blend"  "blend_en_reg" "WARNING: [Synth 8-3332] Sequential element (blend_en_reg) is unused and will be removed from module atg_rop_blend."}
@@ -1830,7 +1850,7 @@ foreach scase {
 # File-scoped allowlist: atg_rop_blend.v:fmt0_reg must NOT allow atg_rop_wpix.v:fmt0_reg
 set sreg_scope_log [file join $scratch_root sreg_scope.log]
 set fh [open $sreg_scope_log w]
-puts $fh "WARNING: \[Synth 8-6014\] Unused sequential element fmt0_reg was removed.  \[/work/external/lumiere-gpu/rtl/gpu/gpu-v003-ultrascale+/rop/atg_rop_wpix.v:100\]"
+puts $fh "WARNING: \[Synth 8-6014\] Unused sequential element fmt0_reg was removed.  \[/work/external/lumiere-gpu/rtl/gpu/atg3-ultrascale+/rop/atg_rop_wpix.v:100\]"
 close $fh
 set allow_blend_only [list [list {Synth 8-6014} {atg_rop_blend.v} {fmt0_reg} {blend only}]]
 set allow_wpix_match [list [list {Synth 8-6014} {atg_rop_wpix.v}  {fmt0_reg} {wpix match}]]

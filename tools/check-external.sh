@@ -11,7 +11,7 @@
 set -u
 root=$(cd "$(dirname -- "$0")/.." && pwd)
 cd "$root" || exit 1
-LIB_RTL_DIR=${LIB_RTL_DIR:-external/lumiere-gpu/rtl/lib/lib-v003-ultrascale+}
+LIB_RTL_DIR=${LIB_RTL_DIR:-external/lumiere-gpu/rtl/gpu/atg3-ultrascale+/lib}
 cpu_lib=external/sukuna-risc/rtl/mpu-ultrascale+/lib
 fail=0
 

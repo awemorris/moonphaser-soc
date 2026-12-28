@@ -13,6 +13,9 @@ It is being developed by co-design with zedBSD: the hardware, the firmware
 and the operating system change together.  Everything here is under
 development.
 
+This revision has not been run on the board yet.  Until a run is recorded
+here, take it as checked by lint and simulation only.
+
 ## Moonphaser SoC v1 (`mp1`)
 
 | Part | Generation | Directory |
@@ -68,10 +71,10 @@ mk/                   the Vivado batch build and its tests
 ```
 
 The CPU's RTL is `external/sukuna-risc/rtl/mpu-ultrascale+/` and
-`sukuna_top.v`; the GPU's is `external/lumiere-gpu/rtl/gpu/` with the library
-of arithmetic, memories and buses in `external/lumiere-gpu/rtl/lib/`.  The SoC
-reads the library of the GPU; the CPU's own copy of it (in its `lib/`) is only
-compared with it.
+`sukuna_top.v`; the GPU's is `external/lumiere-gpu/rtl/gpu/atg3-ultrascale+/`,
+with the library of arithmetic, memories and buses in its `lib/`.  The SoC
+reads the library of the GPU; the CPU's own copy of it (also in a `lib/`) is
+only compared with it.
 
 ### The external repositories
 
