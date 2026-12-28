@@ -59,12 +59,27 @@ does all of user space, with the C library and the compiler's runtime:
 Booting Linux
 -------------
 
-This version of the loader does not read a Linux `Image` yet.
+The kernel may be a Linux `Image` for RISC-V, which the loader tells from an
+ELF file by `RSC\x05` at byte 56 of its header.  It takes an `Image` whose
+header
+
+- gives an `image_size` other than zero;
+- gives a `text_offset` of 0x200000;
+- does not say big endian (bit 0 of `flags`).
+
+The whole file is placed at 0x80200000, with zeros behind it up to
+`image_size`.  The larger of `image_size` and the file's size must end at or
+before 0x88000000, where the initial ramdisk goes.  The command line, with
+what the loader adds, is at most 1023 bytes, as Linux keeps no more.
+
+`tools/mp1-card.py` writes the `Image` under another name than `vmunix` when
+it is given one (`--kernel-name Image`), and `../../external/linux` builds a
+whole card of Linux.
 
 Booting another kernel
 ----------------------
 
-The kernel is a little-endian ELF64 executable for RISC-V with:
+Any other kernel is a little-endian ELF64 executable for RISC-V with:
 
 - at most 8 program headers, within the file's first 512 bytes;
 - its `PT_LOAD` segments in ascending order, the lowest at physical address
@@ -75,8 +90,13 @@ The kernel is a little-endian ELF64 executable for RISC-V with:
 - its entry point 0xffffffff80000000, in an executable segment.
 
 The loader copies the segments to their physical addresses and clears their
-bss.  The firmware enters the kernel at 0x80200000 in supervisor mode with
-translation off, the hart number in `a0` and the device tree's address in
+bss.
+
+What the kernel is given
+------------------------
+
+The firmware enters a kernel of either form at 0x80200000 in supervisor mode
+with translation off, the hart number in `a0` and the device tree's address in
 `a1`.  The memory the loader fills:
 
 | Address | Contents |
@@ -118,17 +138,17 @@ Files on the boot partition
 | `/zedbsd.cfg` | the configuration | 4096 bytes |
 | `/sbi.bin` | the SBI firmware, placed at 0x80000000 | 1 MiB |
 | `/mp1.dtb` | the device tree, placed at 0x80100000 | 520192 bytes |
-| the file `kernel=` names | the kernel | 16 MiB in memory |
+| the file `kernel=` names | the kernel | an ELF file: 16 MiB in memory; an `Image`: 126 MiB, file and memory |
 | `/ramdisk.img` | the initial ramdisk, placed at 0x88000000; it may be absent | 922746880 bytes |
 
 The configuration has the name `zedbsd.cfg`, but its form is plain: one line
 `kernel=FILE` and then one argument of the kernel a line, `name=value`.  The
 arguments are joined by spaces into the kernel's command line, at most 3071
-bytes, and go to the kernel as they are.  A line is at most 511 bytes of
-printable ASCII without blanks, quotes, `#`, `;` or `\`, and there are at most
-64 lines.  Without a `boot0=` line the loader puts `boot0=UUID=` and the FAT32
-volume's serial first.  `mp1-card.py` writes the kernel as `vmunix`, so a
-configuration it takes has `kernel=vmunix`.
+bytes (1023 for Linux), and go to the kernel as they are.  A line is at most
+511 bytes of printable ASCII without blanks, quotes, `#`, `;` or `\`, and there
+are at most 64 lines.  Without a `boot0=` line the loader puts `boot0=UUID=`
+and the FAT32 volume's serial first.  `mp1-card.py` writes the kernel as `vmunix`, or as the
+name `--kernel-name` gives, and a configuration it takes names that file.
 
 Device tree
 -----------
@@ -170,9 +190,9 @@ default).  The paths are relative to this directory, or absolute.  `TYPE` is a
 GPT type GUID or `linux`; each file of `PARTITIONS` is the contents of one
 partition, in whole sectors, for example an ext4 file system made with
 `mke2fs -t ext4 -d DIR FILE 512M`.  `tools/mp1-card.py` takes more options
-(`--boot-mib`, `--volume-label`), and `mp1-card.py check` compares an image
-with its inputs.  On Debian `mke2fs` and `sgdisk` are in `/usr/sbin`, which
-may not be in an ordinary user's `PATH`.
+(`--kernel-name`, `--boot-mib`, `--volume-label`), and `mp1-card.py check`
+compares an image with its inputs.  On Debian `mke2fs` and `sgdisk` are in
+`/usr/sbin`, which may not be in an ordinary user's `PATH`.
 
 Copy the image to a card with `dd`.  After writing it to a larger card, run
 `sgdisk -e` (or let `parted` fix the table): the backup GPT moves to the end
@@ -237,7 +257,8 @@ anything in it is used, then the rest, whose CRC-32 is verified.  If the slot
 at block 96 is bad, the copy at block 1056 is tried.  It enters stage 2 with
 the address of a record in `a0`: the magic "MPH1", a version, the size,
 whether the card is addressed by block, the card's relative address, which
-copy was used, and the card's identification register (CID).  Stage 2 goes on with the card without initializing it again.
+copy was used, and the card's identification register (CID).  Stage 2 goes on
+with the card without initializing it again.
 The time limits and the card clock follow the CPU and peripheral clock rates
 that the system registers report.  `stage2-probe.c` is a small stand-in for
 stage 2 that only reports what stage 1 passed to it, for testing stage 1.

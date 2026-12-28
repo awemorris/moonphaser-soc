@@ -12,7 +12,7 @@
  *     mp1-place IMAGE OUTDIR
  *
  * OUTDIR gets sbi.bin, dtb.bin, kernel-0x80200000.bin (from 0x80200000 to the
- * end of the last segment, the gaps zero), ramdisk.bin when there is one, and
+ * end of the last segment, or of a Linux Image's memory, the gaps zero), ramdisk.bin when there is one, and
  * layout.txt with one line "address bytes file" for each.
  */
 
@@ -25,8 +25,8 @@
 /* The most ranges one load asks for: the SBI, the tree, the segments, the ramdisk. */
 #define PLACE_RANGES		(3U + ZBL_ELF_MAX_SEGMENTS)
 
-/* The kernel's window, which its segments are gathered into. */
-#define PLACE_KERNEL_WINDOW	0x01000000ULL
+/* The kernel's window, which its segments or a Linux Image are gathered into. */
+#define PLACE_KERNEL_WINDOW	MP1_IMAGE_MAX_BYTES
 
 /* One range outside the kernel's window: the SBI, the tree or the ramdisk. */
 struct place_range {

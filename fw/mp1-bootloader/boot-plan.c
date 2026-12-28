@@ -11,6 +11,9 @@
  * firmware and the kernel expect them, and writes the command line and the
  * ramdisk's range into the device tree.
  *
+ * The kernel is an ELF64 file, whose segments the headers name, or a Linux
+ * Image, which is one piece.
+ *
  * On an MBR card that is its first FAT32 partition.  On a GPT card it is the
  * first partition of a type FAT32 may have that opens and holds the
  * configuration; one that does not is passed over and remembered for the
@@ -41,6 +44,43 @@ _Static_assert(MP1_KERNEL_ADDRESS == RISCV64_KERNEL_LINK_PHYS_START, "the kernel
 /* The buffer of the configuration file takes what the parser takes. */
 _Static_assert(MP1_CONFIG_MAX_BYTES == ZBL_KERN_CONFIG_FILE_MAX, "the configuration's size");
 
+/*
+ * A kernel lies between the device tree and the ramdisk, which ends below the
+ * loader; the window of an ELF kernel is inside that.
+ */
+_Static_assert(MP1_DEVICE_TREE_ADDRESS + MP1_DEVICE_TREE_MAX_BYTES <= MP1_KERNEL_ADDRESS, "the tree ends below the kernel");
+_Static_assert(RISCV64_KERNEL_MAX_BYTES <= MP1_IMAGE_MAX_BYTES, "an ELF kernel ends below the ramdisk");
+_Static_assert(MP1_RAMDISK_ADDRESS + MP1_RAMDISK_MAX_BYTES <= MP1_LOADER_ADDRESS, "the ramdisk ends below the loader");
+
+/*
+ * A Linux Image for RISC-V says "RSC\x05" at byte 56 of its header.  Its
+ * text_offset is how far into the memory, which the firmware begins, it is to
+ * be placed; bit 0 of its flags says that it is big endian.
+ */
+#define BOOT_IMAGE_MAGIC2		0x05435352U
+#define BOOT_IMAGE_TEXT_OFFSET		(MP1_KERNEL_ADDRESS - MP1_SBI_ADDRESS)
+#define BOOT_IMAGE_BIG_ENDIAN		0x1ULL
+
+/* The most characters of the command line Linux keeps. */
+#define BOOT_LINUX_COMMAND_MAX		1023U
+
+/* The header of a Linux Image as it is in the file, little endian. */
+struct boot_image_header {
+	uint32_t code0;
+	uint32_t code1;
+	uint64_t text_offset;
+	uint64_t image_size;
+	uint64_t flags;
+	uint32_t version;
+	uint32_t reserved1;
+	uint64_t reserved2;
+	uint64_t magic;
+	uint32_t magic2;
+	uint32_t reserved3;
+} __attribute__((packed));
+
+_Static_assert(sizeof(struct boot_image_header) == 64U, "the header of an Image");
+
 static int boot_open_volume(struct mp1_boot_state *state, const struct mp1_boot_target *target, struct mp1_boot_failure *failure);
 static int boot_open_gpt(struct mp1_boot_state *state, const struct mp1_boot_target *target, struct mp1_boot_failure *failure);
 static int boot_try_partition(struct mp1_boot_state *state, const struct mp1_boot_target *target, uint32_t first, uint32_t blocks, struct mp1_boot_failure *failure);
@@ -49,6 +89,8 @@ static int boot_read_configuration(struct mp1_boot_state *state, struct mp1_boot
 static int boot_find_files(struct mp1_boot_state *state, struct mp1_boot_failure *failure);
 static int boot_find_file(struct mp1_boot_state *state, struct mp1_boot_failure *failure, const char *path, const char *what, struct zbl_fat32_file *file);
 static int boot_plan_kernel(struct mp1_boot_state *state, struct mp1_boot_failure *failure);
+static int boot_is_image(const void *header);
+static int boot_plan_image(struct mp1_boot_state *state, struct mp1_boot_failure *failure);
 static int boot_place_device_tree(struct mp1_boot_state *state, const struct mp1_boot_target *target, struct mp1_boot_failure *failure);
 static int boot_place_images(struct mp1_boot_state *state, const struct mp1_boot_target *target, struct mp1_boot_failure *failure);
 static int boot_place_kernel(struct mp1_boot_state *state, const struct mp1_boot_target *target, struct mp1_boot_failure *failure);
@@ -428,8 +470,9 @@ boot_find_file(
 }
 
 /*
- * Reads the first block of the kernel, plans its segments, and checks that the
- * firmware's fixed entry is the kernel's.
+ * Reads the first block of the kernel and plans where it goes: a Linux Image
+ * as one piece, an ELF file by its segments, whose entry must be the
+ * firmware's fixed one.
  */
 static int
 boot_plan_kernel(
@@ -439,6 +482,7 @@ boot_plan_kernel(
 	enum zbl_fat32_result result;
 	uint64_t entry;
 	int accepted;
+	int is_image;
 
 	/* Reads the headers. */
 	result = zbl_fat32_read(&state->volume, &state->kernel, 0U, state->block, ZBL_ELF_HEADER_BYTES);
@@ -446,6 +490,11 @@ boot_plan_kernel(
 		boot_fail_fat32(failure, result, MP1_LED_FILE, state->kernel_path);
 		return MP1_BOOT_FAILED;
 	}
+
+	/* A Linux Image has a header of its own; any other file must be the ELF. */
+	is_image = boot_is_image(state->block);
+	if (is_image)
+		return boot_plan_image(state, failure);
 
 	/* Plans the load; it takes only a kernel of this machine inside its window. */
 	accepted = zbl_elf64_plan(state->block, state->kernel.size, &state->plan);
@@ -460,6 +509,87 @@ boot_plan_kernel(
 		boot_fail(failure, MP1_LED_KERNEL, state->kernel_path, "entry is not at 0x80200000");
 		return MP1_BOOT_FAILED;
 	}
+
+	/* Succeeded: the plan places the kernel. */
+	return MP1_BOOT_OK;
+}
+
+/* Reports whether the first block of the kernel is that of a Linux Image. */
+static int
+boot_is_image(
+	const void *header)
+{
+	const struct boot_image_header *image;
+	const uint8_t *bytes;
+
+	/* An ELF file is never taken as an Image, whatever it holds at byte 56. */
+	bytes = header;
+	if (bytes[0] == 0x7FU && bytes[1] == 'E' && bytes[2] == 'L' && bytes[3] == 'F')
+		return 0;
+
+	/* The mark of a RISC-V Image. */
+	image = header;
+	return image->magic2 == BOOT_IMAGE_MAGIC2;
+}
+
+/*
+ * Plans a Linux Image, which is placed at the firmware's fixed entry as the
+ * whole file, with zeros behind it up to the size its header gives.  Its
+ * command line is checked here too, as Linux would cut a longer one.
+ */
+static int
+boot_plan_image(
+	struct mp1_boot_state *state,
+	struct mp1_boot_failure *failure)
+{
+	const struct boot_image_header *image;
+	struct zbl_elf64_segment *segment;
+	uint64_t bytes;
+
+	image = (const void *)state->block;
+
+	/* The machine is little endian, and so must the kernel be. */
+	if ((image->flags & BOOT_IMAGE_BIG_ENDIAN) != 0U) {
+		boot_fail(failure, MP1_LED_KERNEL, state->kernel_path, "big-endian Image");
+		return MP1_BOOT_FAILED;
+	}
+
+	/* The firmware enters the kernel at one physical address. */
+	if (image->text_offset != BOOT_IMAGE_TEXT_OFFSET) {
+		boot_fail(failure, MP1_LED_KERNEL, state->kernel_path, "Image text_offset is not 0x200000");
+		return MP1_BOOT_FAILED;
+	}
+
+	/* Without its size nothing says how much memory the kernel takes. */
+	if (image->image_size == 0U) {
+		boot_fail(failure, MP1_LED_KERNEL, state->kernel_path, "Image does not give its size");
+		return MP1_BOOT_FAILED;
+	}
+
+	/* The memory is the larger of the size the header gives and the file's. */
+	bytes = image->image_size;
+	if (bytes < state->kernel.size)
+		bytes = state->kernel.size;
+
+	/* It must end below the ramdisk; comparing the size cannot overflow. */
+	if (bytes > MP1_IMAGE_MAX_BYTES) {
+		boot_fail_numbers(failure, MP1_LED_KERNEL, state->kernel_path, "too large", MP1_BOOT_DETAIL_TOO_LARGE, bytes, MP1_IMAGE_MAX_BYTES);
+		return MP1_BOOT_FAILED;
+	}
+
+	/* Linux keeps no more of the command line than this. */
+	if (state->config.parameter_record.length > BOOT_LINUX_COMMAND_MAX) {
+		boot_fail(failure, MP1_LED_CONFIG, MP1_CONFIG_PATH, "command line over 1023 bytes");
+		return MP1_BOOT_FAILED;
+	}
+
+	/* The one piece to place: the file, then zeros for the kernel's bss. */
+	boot_zero((uint8_t *)&state->plan, sizeof(state->plan));
+	state->plan.segment_count = 1U;
+	segment = &state->plan.segment[0];
+	segment->physical = MP1_KERNEL_ADDRESS;
+	segment->file_size = state->kernel.size;
+	segment->memory_size = bytes;
 
 	/* Succeeded: the plan places the kernel. */
 	return MP1_BOOT_OK;

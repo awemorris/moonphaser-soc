@@ -80,9 +80,10 @@
  * Where stage 2 puts the system, and the most bytes each part may take.  The
  * firmware takes the first MiB of the memory, the device tree the half MiB
  * after it less 4 KiB that the firmware may add to it, the kernel begins at
- * 2 MiB, and the ramdisk ends below the loader at 0xBF000000.  The kernel's
- * file has no limit of its own, because it carries its symbols; the memory it
- * takes is bounded by the check of its ELF headers (16 MiB).
+ * 2 MiB, and the ramdisk ends below the loader at 0xBF000000.  The file of an
+ * ELF kernel has no limit of its own, because it carries its symbols; the
+ * memory it takes is bounded by the check of its headers (16 MiB).  A Linux
+ * Image, its file and its memory, may reach up to the ramdisk.
  */
 #define MP1_SBI_ADDRESS			0x80000000ULL
 #define MP1_SBI_MAX_BYTES		1048576U
@@ -92,8 +93,10 @@
 #define MP1_RAMDISK_ADDRESS		0x88000000ULL
 #define MP1_RAMDISK_MAX_BYTES		922746880U
 #define MP1_CONFIG_MAX_BYTES		4096U
+#define MP1_IMAGE_MAX_BYTES		(MP1_RAMDISK_ADDRESS - MP1_KERNEL_ADDRESS)
 
-/* The memory the two stages use. */
+/* The memory the two stages use, from where the ROM loads stage 1. */
+#define MP1_LOADER_ADDRESS		0xBF000000ULL
 #define MP1_RECORD_ADDRESS		0xBF010000UL
 #define MP1_STAGE2_LOAD			0xBF020000UL
 

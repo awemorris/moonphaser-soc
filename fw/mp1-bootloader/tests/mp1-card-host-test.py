@@ -1004,6 +1004,23 @@ def test_linux(work, program, inputs):
         expect_status(tool("disk", *arguments(kernel), "--boot-mib", 256, files / (name + ".img")), 0,
                       "disk with an Image at the limit, %s" % name)
 
+    refused("an image_size of all ones", "would end at",
+            arguments(make_image(files / "huge", 0xffffffffffffffff)))
+
+    # The header's text_offset, at byte 8, and its flags, at byte 24, whose bit
+    # 0 says big endian.
+    for name, at, value, message in (
+            ("offset-0", 8, 0, "the text_offset of the Linux Image is 0x0, not 0x200000"),
+            ("offset-4m", 8, 0x400000, "the text_offset of the Linux Image is 0x400000, not 0x200000"),
+            ("big-endian", 24, 1, "the Linux Image is big endian")):
+        data = bytearray(image.read_bytes()[:4096])
+        struct.pack_into("<Q", data, at, value)
+        refused("an Image with %s" % name, message, arguments(write(files / name, bytes(data))))
+    data = bytearray(image.read_bytes()[:4096])
+    struct.pack_into("<Q", data, 24, 0xe)
+    expect_status(tool("disk", *arguments(write(files / "flags", bytes(data))), files / "flags.img"), 0,
+                  "disk with an Image of other flags")
+
     # Without the second magic, or with less than the header, the file is not an Image.
     refused("a wrong magic2", "not a little-endian ELF64 file",
             arguments(write(files / "nomagic", image.read_bytes()[:56] + b"RSC\x06" + bytes(100))))

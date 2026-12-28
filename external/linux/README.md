@@ -106,8 +106,7 @@ sudo dd if=build/linux/card.img of=/dev/sdX bs=4M conv=fsync
 ```
 
 Replace `/dev/sdX` with the card's device, which must not be a disk you want to
-keep.  `fw/mp1-bootloader/README.md` describes the card and the loader; the
-loader of this revision does not read a Linux `Image`.
+keep.  `fw/mp1-bootloader/README.md` describes the card and the loader.
 
 ## Getting the sources
 

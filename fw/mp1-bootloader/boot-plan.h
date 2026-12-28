@@ -67,9 +67,9 @@ struct mp1_boot_target {
 
 /*
  * How the numbers of a failure are read, and so how its line is written: not
- * at all, as a line of the configuration file (number[0]), as a file of
- * number[0] bytes against a limit of number[1] bytes, or as a property of
- * number[0] bytes where number[1] bytes are needed.
+ * at all, as a line of the configuration file (number[0]), as a file, or a
+ * kernel in memory, of number[0] bytes against a limit of number[1] bytes, or
+ * as a property of number[0] bytes where number[1] bytes are needed.
  */
 enum mp1_boot_detail {
 	MP1_BOOT_DETAIL_NONE = 0,

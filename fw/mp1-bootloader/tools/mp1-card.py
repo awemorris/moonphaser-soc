@@ -21,10 +21,11 @@ zedbsd.cfg.  Without --config the configuration is the one line kernel=NAME.
 The configuration's kernel= must name the kernel on the card.
 
 The kernel is a little-endian ELF64 file for RISC-V, or a Linux Image for
-RISC-V.  An Image must give a size other than zero in its header and, placed at
-0x80200000 with the larger of that size and the file's, end at or before
-0x88000000.  Its command line, with what the loader adds, is at most 1023 bytes,
-as Linux keeps no more.
+RISC-V.  An Image must give a size other than zero and a text_offset of
+0x200000 in its header, not be big endian and, placed at 0x80200000 with the
+larger of that size and the file's, end at or before 0x88000000.  Its command
+line, with what the loader adds, is at most 1023 bytes, as Linux keeps no
+more.
 
 --partition adds a partition after the boot partition, in the order given; it
 may be given at most 15 times.  NAME is the partition's GPT name, TYPE a GPT
@@ -100,10 +101,13 @@ KERNEL_NAME = re.compile(r"[A-Za-z0-9_-]{1,8}(\.[A-Za-z0-9_-]{1,3})?")
 # The kernel is a little-endian ELF64 file for RISC-V ...
 ELF_RISCV = 243
 
-# ... or a Linux Image: its header has this mark at byte 56 and the size the
-# loaded kernel takes at byte 16.
+# ... or a Linux Image: its header has this mark at byte 56, how far into the
+# memory it goes at byte 8, the size the loaded kernel takes at byte 16 and
+# its flags at byte 24, whose bit 0 says that it is big endian.
 IMAGE_HEADER_BYTES = 64
 IMAGE_MAGIC2 = b"RSC\x05"
+IMAGE_TEXT_OFFSET = 0x200000
+IMAGE_BIG_ENDIAN = 0x1
 
 # Where the kernel goes, and the address after the last it may use: the
 # ramdisk is above.
@@ -316,7 +320,12 @@ def check_kernel(path: Path) -> tuple[int, bool]:
     with path.open("rb") as stream:
         head = stream.read(IMAGE_HEADER_BYTES)
     if len(head) == IMAGE_HEADER_BYTES and head[:4] != b"\x7fELF" and head[56:60] == IMAGE_MAGIC2:
-        image_size = struct.unpack_from("<Q", head, 16)[0]
+        text_offset, image_size, flags = struct.unpack_from("<QQQ", head, 8)
+        if flags & IMAGE_BIG_ENDIAN:
+            raise ToolError("%s: the Linux Image is big endian" % path)
+        if text_offset != IMAGE_TEXT_OFFSET:
+            raise ToolError("%s: the text_offset of the Linux Image is %#x, not %#x"
+                            % (path, text_offset, IMAGE_TEXT_OFFSET))
         if image_size == 0:
             raise ToolError("%s: the Linux Image does not say how large it is" % path)
         end = KERNEL_ADDRESS + max(image_size, size)
