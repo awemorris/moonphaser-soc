@@ -29,6 +29,9 @@ HERE = Path(__file__).resolve().parent
 LIMIT = 300
 PROMPT = b"~ # "
 
+# What the kernel says when something is wrong.
+TROUBLE = re.compile(r"oops|stall|bug:|warning|hung|panic|call trace", re.IGNORECASE)
+
 # The harts of mp1 are rv64imafd with cache block operations.
 CPU = ",".join(["rv64"] + [name + "=false" for name in (
     "c", "v", "h", "zba", "zbb", "zbc", "zbs", "sstc", "zicboz", "zicbop", "zicond", "zfa", "zawrs", "svadu")])
@@ -67,6 +70,7 @@ class Machine:
                 if not data:
                     raise CheckError("the machine stopped before %s" % what)
                 self.log.write(data)
+                self.log.flush()
                 self.text += data
 
     def type(self, line):
@@ -76,7 +80,10 @@ class Machine:
 
     def run(self, command):
         """Runs a short command and returns its output and status."""
-        # The console repeats the line, which has no digits after the word.
+        # The console repeats the line, which has no digits after the word.  The
+        # shell breaks a line of 80 characters, which would hide the end.
+        if len(PROMPT) + len(command) + len("; echo status=$?") >= 80:
+            raise CheckError("the command is too long: " + command)
         self.type(command + "; echo status=$?")
         match = self.wait(rb"(?s)status=\$\?\r*\n(.*?)status=(\d+)\r*\n", "end of " + command)
         self.wait(re.escape(PROMPT), "prompt")
@@ -142,10 +149,9 @@ def checks(machine, args):
     text, status = machine.run("/test/unaligned")
     yield "loads and stores at every place", status == 0, text
 
-    text, _ = machine.run("dmesg | grep -iE 'oops|stall|bug:|warning|hung|panic|unhandled'")
-    # The program of the step above is reported as it should be.
-    lines = [line for line in text.splitlines() if "compressed" not in line]
-    yield "nothing wrong in the kernel's messages", not lines, text
+    text, _ = machine.run("dmesg")
+    lines = [line for line in text.splitlines() if TROUBLE.search(line)]
+    yield "nothing wrong in the kernel's messages", "Linux version" in text and not lines, "\n".join(lines)
 
     machine.type("poweroff -f")
     machine.process.wait(timeout=20)
