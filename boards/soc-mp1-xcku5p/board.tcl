@@ -21,7 +21,6 @@ if {![info exists ::env(VIVADO_OPT_DIRECTIVE)] || $::env(VIVADO_OPT_DIRECTIVE) e
 # The log check needs every message of an ID, not Vivado's first 100.
 if {![info exists ::env(VIVADO_MSG_LIMIT)] || $::env(VIVADO_MSG_LIMIT) eq ""} {
 	set ::env(VIVADO_MSG_LIMIT) 100000
-	catch {set_param messaging.defaultLimit $::env(VIVADO_MSG_LIMIT)}
 }
 
 # Fan-out limit and maximum replica count for CPU reset replication.

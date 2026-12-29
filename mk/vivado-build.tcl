@@ -8,7 +8,7 @@
 # Environment variables:
 #   VIVADO_THREADS                   general.maxThreads (default 4).
 #   VIVADO_SYNTH_THREADS             synth.maxThreads (default 1; do not spawn parallel synth helpers).
-#   VIVADO_MSG_LIMIT                 messaging.defaultLimit per ID (unset = Vivado 100).
+#   VIVADO_MSG_LIMIT                 times a synthesis message ID is printed (unset = Vivado 100).
 #   VIVADO_RTL_ONLY                  1 = run synth_design -rtl only; no checkpoint written.
 #   VIVADO_SYNTH_ONLY                1 = stop after synth_design (+ reports), before P&R.
 #   VIVADO_REPORT_OPT                with VIVADO_SYNTH_ONLY=1, 1 = also run opt_design (default 0).
@@ -46,16 +46,16 @@ proc env_or {name default} {
 }
 
 # Apply VIVADO_MSG_LIMIT and TOP_DIR/waive.tcl; re-called after open_checkpoint
-# because open_checkpoint resets the active project context.
+# because open_checkpoint resets the active project context, and before
+# synth_design because board.tcl may have set VIVADO_MSG_LIMIT.
 proc apply_msg_settings {topdir} {
 	# VIVADO_MSG_LIMIT (unset = Vivado's 100 per message ID) raises the number
-	# of times each message ID is printed, so the log holds every warning and
-	# can be counted whole (the default limit hides the rest of an ID).
+	# of times these messages are printed, so the log holds every one of them
+	# and can be counted whole (the default limit hides the rest of an ID).
+	# messaging.defaultLimit is not set: with it, the later steps of the
+	# synthesis go back to 100 for the IDs named here as well.
 	if {[info exists ::env(VIVADO_MSG_LIMIT)] && $::env(VIVADO_MSG_LIMIT) ne ""} {
-		set_param messaging.defaultLimit $::env(VIVADO_MSG_LIMIT)
-		# The default does not reach these IDs, which name every register
-		# that synthesis removes or merges; each needs its own limit.
-		foreach id {8-3332 8-3333 8-3848 8-3886 8-6014} {
+		foreach id {8-689 8-3332 8-3333 8-3848 8-3886 8-3917 8-5546 8-6014 8-7129} {
 			set_msg_config -id "Synth $id" -limit $::env(VIVADO_MSG_LIMIT)
 		}
 		puts "vivado-build: message limit $::env(VIVADO_MSG_LIMIT) per ID"
@@ -221,6 +221,7 @@ if {$from_synth ne ""} {
 	if {[info exists ::env(VIVADO_CONTROL_SET_OPT_THRESHOLD)] && $::env(VIVADO_CONTROL_SET_OPT_THRESHOLD) ne ""} {
 		lappend synth_cmd -control_set_opt_threshold $::env(VIVADO_CONTROL_SET_OPT_THRESHOLD)
 	}
+	apply_msg_settings $topdir
 	if {[env_or VIVADO_RTL_ONLY 0]} {
 		# Elaboration only: the RTL messages (synth_design's first step) in a
 		# fraction of the synthesis's time; nothing is written.
