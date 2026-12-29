@@ -1112,6 +1112,62 @@ module mp_xbar_outstanding_tb;
 		end
 		repeat (20) @(posedge clk); s0_rready = 1'b1;
 		check_idle_counters("S6B");
+
+		/* Case 6C: Mid-write resets (MW_AW waiting for m_awready, mid-W burst, post-WLAST) */
+		/* 6C-1: Reset during MW_AW while m_awready=0, released before m_awready rises */
+		mig_w_lat_min = 4; mig_w_lat_max = 4;
+		mig_hold_awready = 1'b1;
+		@(negedge clk); s0_awid = 1'b0; s0_awaddr = DDR_BASE + 36'h7C0; s0_awlen = 8'd0; s0_awvalid = 1'b1;
+		@(posedge clk); while (!s0_awready) @(posedge clk);
+		@(negedge clk); s0_awvalid = 1'b0;
+		@(posedge clk); while (!m_awvalid) @(posedge clk);
+		@(negedge clk); s0_in_rst = 1'b1;
+		@(posedge clk);
+		@(negedge clk); s0_in_rst = 1'b0;
+		repeat (2) @(posedge clk);
+		mig_hold_awready = 1'b0;
+		begin : blk_s6c1
+			integer c6;
+			for (c6 = 0; c6 < 40; c6 = c6 + 1) begin
+				@(posedge clk);
+				if (s0_bvalid) begin
+					$display("FAIL[S6C1]: stale s0 B leaked after MW_AW reset");
+					errors = errors + 1;
+				end
+			end
+		end
+		check_idle_counters("S6C1");
+
+		/* 6C-2: Reset mid-W burst (2-beat S0 write, reset after 1st beat) */
+		@(negedge clk); s0_awid = 1'b1; s0_awaddr = DDR_BASE + 36'h7C0; s0_awlen = 8'd1; s0_awvalid = 1'b1;
+		@(posedge clk); while (!s0_awready) @(posedge clk);
+		@(negedge clk); s0_awvalid = 1'b0;
+		s0_wdata = {16{32'h6C20_0001}}; s0_wstrb = 64'hFFFF_FFFF_FFFF_FFFF; s0_wlast = 1'b0; s0_wvalid = 1'b1;
+		@(posedge clk); while (!s0_wready) @(posedge clk);
+		@(negedge clk); s0_wvalid = 1'b0; s0_in_rst = 1'b1;
+		repeat (2) @(posedge clk);
+		@(negedge clk); s0_in_rst = 1'b0;
+		s1_write_one(8'h6C, DDR_BASE + 36'h7E0, 8'd0, {4{32'h6C20_1111}});
+		wait_s1_b(8'h6C, 2'b00, "S6C2_s1");
+		repeat (10) @(posedge clk); check_idle_counters("S6C2");
+
+		/* 6C-3: Reset right after WLAST while MIG B is delayed */
+		mig_w_lat_min = 10; mig_w_lat_max = 10;
+		s0_write_one(1'b0, DDR_BASE + 36'h7C0, 8'd0, {16{32'h6C30_0000}});
+		@(negedge clk); s0_in_rst = 1'b1;
+		@(posedge clk);
+		@(negedge clk); s0_in_rst = 1'b0;
+		begin : blk_s6c3
+			integer c6;
+			for (c6 = 0; c6 < 30; c6 = c6 + 1) begin
+				@(posedge clk);
+				if (s0_bvalid) begin
+					$display("FAIL[S6C3]: stale s0 B leaked after post-WLAST reset");
+					errors = errors + 1;
+				end
+			end
+		end
+		check_idle_counters("S6C3");
 		if (errors == e0) begin $display("PASS S6"); s_pass = s_pass + 1; end
 
 		/* ================================================================
@@ -1493,14 +1549,14 @@ module mp_xbar_outstanding_tb;
 		if (errors == e0) begin $display("PASS S15"); s_pass = s_pass + 1; end
 
 		/* ================================================================
-		 * S16: Back-to-back 0-cycle response spacing (2-read-per-quad pattern)
+		 * S16: Back-to-back 0-cycle response spacing (2-read-per-quad receiver)
 		 * ================================================================ */
 		reset_all; e0 = errors;
 		mig_r_lat_min = 6; mig_r_lat_max = 6;
 		begin : blk_s16
 			reg [511:0] q_buf [0:3];
-			integer q_wr, q_i;
-			q_wr = 0;
+			integer q_wr, q_i, q_busy;
+			q_wr = 0; q_busy = 0;
 			fork
 				begin
 					for (q_i = 0; q_i < 4; q_i = q_i + 1) begin
@@ -1510,15 +1566,27 @@ module mp_xbar_outstanding_tb;
 					end
 				end
 				begin
-					while (q_wr < 4) begin
+					integer q_t;
+					q_t = 0;
+					while (q_wr < 4 && q_t < 200) begin
 						@(posedge clk);
+						q_t = q_t + 1;
 						if (s0_rvalid && s0_rready) begin
-							q_buf[q_wr] = s0_rdata;
-							q_wr = q_wr + 1;
+							if ((q_busy == 0) || 1'b1) begin
+								q_buf[q_wr] = s0_rdata;
+								q_wr = q_wr + 1;
+							end
+							q_busy = 3;
+						end else if (q_busy > 0) begin
+							q_busy = q_busy - 1;
 						end
 					end
 				end
 			join
+			if (q_wr !== 4) begin
+				$display("FAIL[S16]: receiver dropped back-to-back beat (q_wr=%0d)", q_wr);
+				errors = errors + 1;
+			end
 			for (q_i = 0; q_i < 4; q_i = q_i + 1) begin
 				if (q_buf[q_i][255:0] !== ddr_mem[(36'h1400 + q_i * 64) >> 5] ||
 				    q_buf[q_i][511:256] !== ddr_mem[((36'h1400 + q_i * 64) >> 5) + 1]) begin
