@@ -46,6 +46,35 @@ enum gpu_scene_timestamp_slot {
 	GPU_SCENE_TS_FLUSH
 };
 
+/* Memory-path operations profiled by --profile-mem. */
+enum gpu_scene_mem_op {
+	GPU_SCENE_MEM_OP_EMPTY = 0,
+	GPU_SCENE_MEM_OP_FILL,
+	GPU_SCENE_MEM_OP_COPY,
+	GPU_SCENE_MEM_OP_RECT,
+	GPU_SCENE_MEM_OP_COUNT
+};
+
+/*
+ * Parameters describing one timed BLT memory-path benchmark submission.
+ *
+ * Callers supply 8-byte aligned timestamp addresses for the start and end
+ * BOTTOM stamps, plus buffer addresses and dimensions for the chosen op.
+ */
+struct gpu_scene_mem_params {
+	enum gpu_scene_mem_op op;
+	uint64_t src_va;
+	uint64_t dst_va;
+	uint32_t size_bytes;
+	uint32_t fill_pattern;
+	uint32_t rect_pitch;
+	uint32_t rect_width;
+	uint32_t rect_height;
+	uint64_t ts0_va;
+	uint64_t ts1_va;
+	int invalidate_l2;
+};
+
 /*
  * Parameters controlling how one frame's command packets are edited.
  *
@@ -86,8 +115,12 @@ struct gpu_scene_res_saved {
 };
 
 const char *gpu_scene_variant_name(enum gpu_scene_variant variant);
+const char *gpu_scene_mem_op_name(enum gpu_scene_mem_op op);
 uint32_t gpu_scene_edit_frame_cmds(uint32_t *out_dwords, uint32_t max_dwords, const uint32_t *in_dwords, uint32_t in_count, const struct gpu_scene_edit_params *params);
 uint32_t gpu_scene_build_bg_capture_cmds(uint32_t *out_dwords, uint32_t max_dwords, const uint32_t *in_dwords, uint32_t in_count, uint64_t color_src_va, uint64_t bg_dst_va, uint32_t copy_bytes);
+uint32_t gpu_scene_build_copy_buffer_cmds(uint32_t *out_dwords, uint32_t max_dwords, uint64_t src_va, uint64_t dst_va, uint32_t copy_bytes);
+uint32_t gpu_scene_build_fill_buffer_cmds(uint32_t *out_dwords, uint32_t max_dwords, uint64_t dst_va, uint32_t fill_bytes, uint32_t pattern_data);
+uint32_t gpu_scene_build_mem_bench_cmds(uint32_t *out_dwords, uint32_t max_dwords, const struct gpu_scene_mem_params *params);
 int gpu_scene_apply_variant_resources(uint8_t *res_cpu, size_t res_bytes, enum gpu_scene_variant variant, struct gpu_scene_res_saved *saved);
 int gpu_scene_restore_variant_resources(uint8_t *res_cpu, size_t res_bytes, const struct gpu_scene_res_saved *saved);
 int gpu_scene_clear_timestamps(uint8_t *res_cpu, size_t res_bytes);

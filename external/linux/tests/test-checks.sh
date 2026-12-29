@@ -1069,6 +1069,99 @@ run_cpu_double_buffer_model(
 	return total_diffs;
 }
 
+static int
+check_mem_bench_streams(
+	const struct ghci_validate_ctx *vctx,
+	const struct gpu_scene_layout *layout,
+	int l2_mode)
+{
+	static const uint32_t mem_sizes[5] = { 4096U, 16384U, 65536U, 262144U, 1228800U };
+	static const uint32_t mem_offs[3] = { 0U, 64U, 4096U };
+	struct gpu_scene_mem_params mp;
+	uint32_t cmds[GPU_SCENE_MAX_CMD_DWORDS];
+	uint32_t op_i;
+	uint32_t sz_i;
+	uint32_t off_i;
+	uint32_t rows;
+	uint32_t edit_n;
+	uint32_t expect_n;
+	uint32_t ts_off;
+	int vret;
+
+	for (op_i = 0U; op_i < (uint32_t)GPU_SCENE_MEM_OP_COUNT; op_i++) {
+		for (sz_i = 0U; sz_i < 5U; sz_i++) {
+			for (off_i = 0U; off_i < 3U; off_i++) {
+				if (op_i == (uint32_t)GPU_SCENE_MEM_OP_EMPTY && (sz_i != 0U || off_i != 0U))
+					continue;
+				if (op_i == (uint32_t)GPU_SCENE_MEM_OP_RECT && off_i != 0U)
+					continue;
+				if ((op_i == (uint32_t)GPU_SCENE_MEM_OP_FILL || op_i == (uint32_t)GPU_SCENE_MEM_OP_COPY) &&
+				    sz_i != 4U && off_i != 0U)
+					continue;
+
+				rows = (mem_sizes[sz_i] + 1280U) / 2560U;
+				if (rows == 0U)
+					rows = 1U;
+
+				memset(&mp, 0, sizeof(mp));
+				mp.op = (enum gpu_scene_mem_op)op_i;
+				mp.src_va = TEST_BG_VA;
+				mp.dst_va = layout->color_va[0] + mem_offs[off_i];
+				mp.size_bytes = mem_sizes[sz_i];
+				mp.fill_pattern = 0x5A5A1234U;
+				mp.rect_pitch = 2560U;
+				mp.rect_width = 640U;
+				mp.rect_height = rows;
+				mp.ts0_va = layout->res_va + GPU_SCENE_OFF_TIMESTAMPS;
+				mp.ts1_va = layout->res_va + GPU_SCENE_OFF_TIMESTAMPS + GPU_SCENE_TIMESTAMP_STRIDE;
+				mp.invalidate_l2 = l2_mode;
+
+				edit_n = gpu_scene_build_mem_bench_cmds(cmds, GPU_SCENE_MAX_CMD_DWORDS, &mp);
+				expect_n = (l2_mode != 0 ? 4U : 0U) + 4U + 4U + 4U + 4U;
+				if (op_i == (uint32_t)GPU_SCENE_MEM_OP_FILL)
+					expect_n += 5U;
+				else if (op_i == (uint32_t)GPU_SCENE_MEM_OP_COPY)
+					expect_n += 8U;
+				else if (op_i == (uint32_t)GPU_SCENE_MEM_OP_RECT)
+					expect_n += 11U;
+				if (edit_n != expect_n) {
+					fprintf(stderr, "mem bench op=%s l2=%d got %u dwords, expected %u\n",
+						gpu_scene_mem_op_name(mp.op), l2_mode, edit_n, expect_n);
+					return -1;
+				}
+
+				/* Check ts0, WAIT_IDLE barrier (src BLT), and ts1 ordering. */
+				ts_off = (l2_mode != 0) ? 4U : 0U;
+				if (GHCI_HEADER_OPCODE(cmds[ts_off]) != GHCI_CMD_WRITE_TIMESTAMP ||
+				    cmds[ts_off + 3U] != GHCI_TIMESTAMP_STAGE_BOTTOM) {
+					fprintf(stderr, "mem bench missing leading BOTTOM ts0\n");
+					return -1;
+				}
+				if (GHCI_HEADER_OPCODE(cmds[edit_n - 12U]) != GHCI_CMD_BARRIER ||
+				    cmds[edit_n - 11U] != GHCI_STAGE_BLT ||
+				    cmds[edit_n - 9U] != GHCI_BARRIER_FLAG_WAIT_IDLE) {
+					fprintf(stderr, "mem bench missing BLT WAIT_IDLE barrier before ts1\n");
+					return -1;
+				}
+				if (GHCI_HEADER_OPCODE(cmds[edit_n - 8U]) != GHCI_CMD_WRITE_TIMESTAMP ||
+				    cmds[edit_n - 5U] != GHCI_TIMESTAMP_STAGE_BOTTOM) {
+					fprintf(stderr, "mem bench missing trailing BOTTOM ts1\n");
+					return -1;
+				}
+
+				vret = ghci_validate_packets_ctx(vctx, cmds, edit_n, true);
+				if (vret != 0) {
+					fprintf(stderr, "mem bench op=%s sz=%u off=%u l2=%d failed validator: %d\n",
+						gpu_scene_mem_op_name(mp.op), mem_sizes[sz_i], mem_offs[off_i], l2_mode, vret);
+					return -1;
+				}
+			}
+		}
+	}
+
+	return 0;
+}
+
 int
 main(void)
 {
@@ -1251,6 +1344,41 @@ main(void)
 				return 1;
 			}
 		}
+
+		/* Validate the standalone background-prime buffer copy stream. */
+		edit_n = gpu_scene_build_copy_buffer_cmds(edit_cmds,
+							  GPU_SCENE_MAX_CMD_DWORDS,
+							  TEST_BG_VA,
+							  layout.color_va[0],
+							  TEST_COPY_BYTES);
+		if (edit_n != 12U) {
+			fprintf(stderr, "prime copy buffer build returned %u dwords\n", edit_n);
+			return 1;
+		}
+		vret = ghci_validate_packets_ctx(&vctx, edit_cmds, edit_n, true);
+		if (vret != 0) {
+			fprintf(stderr, "prime copy buffer failed validator (l2=%d): %d\n", l2_mode, vret);
+			return 1;
+		}
+
+		/* Validate standalone fill-buffer poison stream and all --profile-mem streams. */
+		edit_n = gpu_scene_build_fill_buffer_cmds(edit_cmds,
+							  GPU_SCENE_MAX_CMD_DWORDS,
+							  layout.color_va[0],
+							  TEST_COPY_BYTES,
+							  0xD00D1234U);
+		if (edit_n != 9U) {
+			fprintf(stderr, "fill buffer build returned %u dwords\n", edit_n);
+			return 1;
+		}
+		vret = ghci_validate_packets_ctx(&vctx, edit_cmds, edit_n, true);
+		if (vret != 0) {
+			fprintf(stderr, "fill buffer failed validator (l2=%d): %d\n", l2_mode, vret);
+			return 1;
+		}
+
+		if (check_mem_bench_streams(&vctx, &layout, l2_mode) != 0)
+			return 1;
 	}
 
 	/* Negative flat-span check: an address past host_limit must fail with -ERANGE. */
@@ -1294,6 +1422,22 @@ main(void)
 	vret = ghci_validate_packets_ctx(&vctx, edit_cmds, edit_n, true);
 	if (vret != -ERANGE) {
 		fprintf(stderr, "expected -ERANGE for out-of-limit COPY_IMAGE flat span, got %d\n", vret);
+		return 1;
+	}
+
+	/* Negative flat-span check for CMD_FILL_BUFFER past host_limit. */
+	edit_n = gpu_scene_build_fill_buffer_cmds(edit_cmds,
+						  GPU_SCENE_MAX_CMD_DWORDS,
+						  TEST_HOST_LIMIT,
+						  4096U,
+						  0x12345678U);
+	if (edit_n == 0U) {
+		fprintf(stderr, "negative FILL_BUFFER build unexpectedly failed\n");
+		return 1;
+	}
+	vret = ghci_validate_packets_ctx(&vctx, edit_cmds, edit_n, true);
+	if (vret != -ERANGE) {
+		fprintf(stderr, "expected -ERANGE for out-of-limit FILL_BUFFER flat span, got %d\n", vret);
 		return 1;
 	}
 
