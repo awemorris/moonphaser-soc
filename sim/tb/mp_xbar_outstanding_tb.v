@@ -1555,7 +1555,7 @@ module mp_xbar_outstanding_tb;
 		mig_r_lat_min = 6; mig_r_lat_max = 6;
 		begin : blk_s16
 			reg [511:0] q_buf [0:3];
-			integer q_wr, q_i, q_busy;
+			integer q_wr, q_i, q_busy, q_t;
 			q_wr = 0; q_busy = 0;
 			fork
 				begin
@@ -1566,7 +1566,6 @@ module mp_xbar_outstanding_tb;
 					end
 				end
 				begin
-					integer q_t;
 					q_t = 0;
 					while (q_wr < 4 && q_t < 200) begin
 						@(posedge clk);
