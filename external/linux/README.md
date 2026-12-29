@@ -173,35 +173,69 @@ with one line that says where the first wrong thing was, and status 1.  It
 needs the rights of root, as the driver lets only root submit commands to a GPU
 with no memory protection.
 
-They also have `/bin/gpu-scene` (`tests/gpu-scene.c` and
-`tests/gpu-scene-render.c`), which opens `/dev/dri/card0`, chooses the
-preferred mode of the connected output, drives double-buffered page flips, and
-restores the original CRTC configuration on exit or on `SIGINT`/`SIGTERM`:
+They also have `/bin/gpu-scene` (`tests/gpu-scene.c`,
+`tests/gpu-scene-render.c`, and `tests/gpu-scene-ref.c`), which opens
+`/dev/dri/card0`, chooses the preferred mode of the connected output, drives
+double-buffered page flips, and restores the original CRTC configuration on
+exit or on `SIGINT`/`SIGTERM`:
 
 ```sh
 gpu-scene pattern                          # pure KMS dumb-buffer test pattern
 gpu-scene cube -n 120                      # GPU-rendered rotating 6-color cube
 gpu-scene torus -t 10 --save /tmp/out.ppm  # GPU-rendered smooth-shaded torus
+gpu-scene texcube -n 120                   # rotating textured cube (nearest texl)
+gpu-scene texcube-smooth -n 120            # rotating textured cube (interpolation of four texels in the shader)
 ```
 
 `pattern` uses only standard DRM/KMS dumb buffers and page-flip ioctls (no GHCI
 ioctls), drawing color bars, a grid, a moving square and a 1-pixel border.
-`cube` and `torus` render onto two `DRM_GHCI_BO_SCANOUT` buffers registered via
-`AddFB2` (`XRGB8888`), transforming vertices in a GSI1 vertex shader driven by
-`CMD_LOAD_CONST`; `torus` uses an indexed procedural mesh (512 vertices, 1024
-triangles).  Common options are `-d DEVICE` (default `/dev/dri/card0`),
-`-n FRAMES` (`0` runs until stopped), `-t SECONDS`, `--save FILE` (writes the
-last frame as binary P6 PPM) and `--hold` (keeps the last frame displayed until
-stopped).  Each run prints `gpu-scene: SHOWING <scene> <W>x<H>` after the first
-flip event, progress every five seconds
+`cube`, `torus`, `texcube`, and `texcube-smooth` render onto two
+`DRM_GHCI_BO_SCANOUT` buffers registered via `AddFB2` (`XRGB8888`), transforming
+vertices in a GSI1 vertex shader driven by `CMD_LOAD_CONST`; `torus` uses an
+indexed procedural mesh (512 vertices, 1024 triangles).  `texcube` and
+`texcube-smooth` draw six procedurally generated 64x64 linear `R8G8B8A8_UNORM`
+face textures (digits 1 to 6, per-face checkerboard colors, orthogonal U/V
+channel gradients, an outer frame, and red/green/blue/yellow corner markers) on
+the same rotation path as `cube`: `texcube` samples one texel with `texl`
+(nearest, ClampToEdge), while `texcube-smooth` performs interpolation of four
+texels in the shader using clamped integer `texf` lookups.
+
+Common options are `-d DEVICE` (default `/dev/dri/card0`), `-n FRAMES` (`0`
+runs until stopped), `-t SECONDS`, `--save FILE` (writes the last frame as
+binary P6 PPM) and `--hold` (keeps the last frame displayed until stopped).
+Each run prints `gpu-scene: SHOWING <scene> <W>x<H>` after the first flip
+event, progress every five seconds
 (`gpu-scene: <scene> frame N, F fps, gpu G ms`), and
 `gpu-scene: PASS <scene> N frames` after verifying non-background pixels on the
-first and last frames, or one error line and status 1.  All waits are capped at
-ten seconds.
+first and last frames, or one error line and status 1.  For `texcube-smooth`,
+output lines print `texcube-smooth (interpolation of four texels in the shader)`
+as `<scene>`.  All waits are capped at ten seconds.
 
-The GSI1 shader sources live in `tests/gpu-scene-vs.gsi1` and
-`tests/gpu-scene-fs.gsi1`.  The build compiles the pre-assembled header
-`tests/gpu-scene-shaders.h`; to regenerate it from a lumiere-gpu tree:
+Before printing `PASS`, `texcube` and `texcube-smooth` compare the last
+rendered framebuffer against an independent analytical ray-cube CPU reference
+and print one summary line:
+
+```text
+gpu-scene: COMPARE <scene> face <faces> pixels N skipped S bad B max-diff M PASS|FAIL
+```
+
+`face` lists the visible 1-based face numbers (`1..6`) that contributed
+compared pixels, `pixels` is the number of interior cube pixels compared,
+`skipped` counts cube pixels excluded because their 3x3 neighborhood crosses a
+silhouette or face seam (plus, for `texcube`, pixels within 1/16 texel of a
+texel edge), `bad` counts compared pixels exceeding the per-channel tolerance
+(±2 for `texcube`, ±3 for `texcube-smooth`), and `max-diff` is the largest
+per-channel absolute difference observed.  `COMPARE` passes when at least 99.9%
+of compared pixels are within tolerance, compared pixels cover at least 50% of
+all cube pixels, and at least two faces are visible.  On `FAIL`, up to four
+differing pixels are printed with coordinates, face number, expected RGB and
+actual RGB, `PASS` is omitted, and `gpu-scene` exits with status 1.
+
+The GSI1 shader sources live in `tests/gpu-scene-vs.gsi1`,
+`tests/gpu-scene-fs.gsi1`, `tests/gpu-scene-tex-vs.gsi1`,
+`tests/gpu-scene-tex-fs.gsi1`, and `tests/gpu-scene-tex-smooth-fs.gsi1`.  The
+build compiles the pre-assembled header `tests/gpu-scene-shaders.h`; to
+regenerate it from a lumiere-gpu tree:
 
 ```sh
 python3 external/linux/tests/gen-gpu-scene-shaders.py --ghci-source /path/to/lumiere-gpu
@@ -349,8 +383,9 @@ Publish the archive of the same build at the same place as the image.
 - tries the submodule check, the patching and the checks below on small files
   of its own;
 - with `GPU=1`, builds `gpu-check` and `gpu-scene` (and includes both in the
-  compressed-instruction check) and checks the kernel with the GPU's driver
-  instead of the one without it;
+  compressed-instruction check), runs the host textured-cube reference and
+  comparator tests (`tests/test-gpu-scene-ref.c`), and checks the kernel with
+  the GPU's driver instead of the one without it;
 - compares the `.config` of the kernel and of busybox with their fragments;
 - tries the addresses and memory types of page table entries with the uncached
   alias, with the functions of the patched headers compiled for the host;
