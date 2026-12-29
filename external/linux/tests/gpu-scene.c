@@ -13,8 +13,10 @@
  *
  * Options:
  *     -d DEVICE       DRM card device (default /dev/dri/card0)
- *     -n FRAMES       number of frames to flip (0 runs until stopped)
+ *     -n FRAMES       number of frames to flip (0 runs until stopped; default 20 with --profile)
  *     -t SECONDS      stop after SECONDS of monotonic time
+ *     --profile       profile seven packet variants with wall and GPU timestamps
+ *     --gpu-mhz N     override GPU timestamp clock in MHz for --profile
  *     --save FILE     write the last displayed frame as a binary PPM
  *     --hold          keep the last frame displayed until stopped
  *
@@ -28,6 +30,7 @@
 #include <poll.h>
 #include <signal.h>
 #include <stdarg.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -42,6 +45,7 @@
 #include "drm_mode.h"
 #include "ghci_cmd.h"
 #include "ghci_drm.h"
+#include "gpu-scene-edit.h"
 #include "gpu-scene-ref.h"
 #include "gpu-scene-render.h"
 
@@ -71,6 +75,11 @@
 #define TORUS_STEP_AX		0.019f
 #define TORUS_STEP_AY		0.023f
 #define INITIAL_CLEAR_XRGB	0xFF0A0F1FU
+#define PROFILE_DEFAULT_FRAMES	20UL
+#define PROFILE_TS_FRAMES	3U
+#define PROFILE_MAX_DIFFS	4U
+#define GPU_SCENE_DEFAULT_CLOCK_MHZ 200.0
+#define GPU_SCENE_DEFAULT_CLOCK_HZ  (GPU_SCENE_DEFAULT_CLOCK_MHZ * 1000000.0)
 
 /* Scenes selectable on the command line. */
 enum scene_kind {
@@ -116,12 +125,25 @@ struct ghci_buffer {
 /*
  * Queried GHCI device capabilities needed for 3D scene setup.
  *
- * Records whether L2 invalidation is supported and which depth attachment
- * format the hardware advertises.
+ * Records whether L2 invalidation is supported, which depth attachment format
+ * the hardware advertises, and the queried GPU clock rates in Hz.
  */
 struct ghci_caps_info {
 	int invalidate_l2;
 	uint8_t depth_format;
+	uint32_t gclk_hz;
+	uint64_t timestamp_hz;
+};
+
+/*
+ * One pixel mismatch recorded while checking a profiled variant against the
+ * full-render baseline framebuffer.
+ */
+struct profile_pixel_diff {
+	uint32_t x;
+	uint32_t y;
+	uint32_t exp_px;
+	uint32_t got_px;
 };
 
 /*
@@ -151,7 +173,10 @@ struct run_options {
 	enum scene_kind scene;
 	unsigned long max_frames;
 	double max_seconds;
+	double gpu_mhz;
 	int hold_last;
+	int profile;
+	int frames_set;
 };
 
 /* File descriptor of the opened DRM card device, or -1 before open. */
@@ -175,6 +200,9 @@ static volatile sig_atomic_t stop_requested = 0;
 static void handle_stop_signal(int signum);
 static void install_signal_handlers(void);
 static const char *scene_name(enum scene_kind kind);
+static const char *scene_short_name(enum scene_kind kind);
+static void scene_initial_angles(enum scene_kind kind, float *out_ax, float *out_ay);
+static uint32_t build_scene_frame_cmds(enum scene_kind kind, uint32_t *out_dwords, uint32_t max_dwords, const struct gpu_scene_layout *layout, uint32_t target_index, float angle_x, float angle_y);
 static const char *query_vm_state_name(void);
 static void restore_crtc(void);
 static void fail_errno(int err_no, const char *format, ...);
@@ -202,6 +230,11 @@ static void ghci_scanout_create(struct scanout_buffer *buf, uint32_t width, uint
 static void fill_buffer_solid(struct scanout_buffer *buf, uint32_t xrgb);
 static void check_ghci_vm_usable(void);
 static double submit_and_wait_ghci(const uint32_t *dwords, uint32_t count, const struct drm_ghci_submit_bo *bos, uint32_t bo_count);
+static void capture_background_buffer(enum scene_kind kind, const struct gpu_scene_layout *layout, const struct scanout_buffer *color0, const struct ghci_buffer *res_buf, const struct ghci_buffer *depth_buf, const struct ghci_buffer *bg_buf);
+static void copy_scanout_to_cpu(uint32_t *dst_pixels, const struct scanout_buffer *src);
+static uint64_t compare_scanout_to_cpu(const struct scanout_buffer *src, const uint32_t *ref_pixels, uint32_t *row_buf, struct profile_pixel_diff diffs[PROFILE_MAX_DIFFS], uint32_t *out_diff_count);
+static double resolve_gpu_clock_hz(const struct run_options *opts, const struct ghci_caps_info *caps, const char **out_source);
+static void run_gpu_profile(const struct run_options *opts);
 static void run_gpu_3d_scene(const struct run_options *opts);
 static void run_pattern_scene(const struct run_options *opts);
 static void usage_exit(void);
@@ -237,6 +270,8 @@ main(
 	/* Dispatch to the requested scene implementation. */
 	if (opts.scene == SCENE_PATTERN) {
 		run_pattern_scene(&opts);
+	} else if (opts.profile != 0) {
+		run_gpu_profile(&opts);
 	} else {
 		run_gpu_3d_scene(&opts);
 	}
@@ -306,6 +341,96 @@ scene_name(
 
 	/* Return a placeholder for an unset scene kind. */
 	return "unknown";
+}
+
+/* Returns the single-token command-line name of a scene kind. */
+static const char *
+scene_short_name(
+	enum scene_kind kind)
+{
+	/* Match each known scene kind to its single-token identifier. */
+	if (kind == SCENE_PATTERN)
+		return "pattern";
+	if (kind == SCENE_CUBE)
+		return "cube";
+	if (kind == SCENE_TORUS)
+		return "torus";
+	if (kind == SCENE_TEXCUBE)
+		return "texcube";
+	if (kind == SCENE_TEXCUBE_SMOOTH)
+		return "texcube-smooth";
+
+	/* Return a placeholder for an unset scene kind. */
+	return "unknown";
+}
+
+/* Returns the initial rotation angles used for frame 0 of a 3D scene. */
+static void
+scene_initial_angles(
+	enum scene_kind kind,
+	float *out_ax,
+	float *out_ay)
+{
+	/* Use the torus starting angles for torus and the cube angles for cube variants. */
+	if (kind == SCENE_TORUS) {
+		*out_ax = TORUS_START_AX;
+		*out_ay = TORUS_START_AY;
+	} else {
+		*out_ax = CUBE_START_AX;
+		*out_ay = CUBE_START_AY;
+	}
+}
+
+/* Builds one unedited 3D frame command stream for the requested scene kind. */
+static uint32_t
+build_scene_frame_cmds(
+	enum scene_kind kind,
+	uint32_t *out_dwords,
+	uint32_t max_dwords,
+	const struct gpu_scene_layout *layout,
+	uint32_t target_index,
+	float angle_x,
+	float angle_y)
+{
+	uint32_t count;
+
+	/* Dispatch to the matching DRM-independent command builder. */
+	if (kind == SCENE_TORUS) {
+		count = gpu_scene_build_torus_cmds(out_dwords,
+						   max_dwords,
+						   layout,
+						   target_index,
+						   angle_x,
+						   angle_y);
+	} else if (kind == SCENE_TEXCUBE) {
+		count = gpu_scene_build_texcube_cmds(out_dwords,
+						     max_dwords,
+						     layout,
+						     target_index,
+						     angle_x,
+						     angle_y);
+	} else if (kind == SCENE_TEXCUBE_SMOOTH) {
+		count = gpu_scene_build_texcube_smooth_cmds(out_dwords,
+							    max_dwords,
+							    layout,
+							    target_index,
+							    angle_x,
+							    angle_y);
+	} else {
+		count = gpu_scene_build_cube_cmds(out_dwords,
+						  max_dwords,
+						  layout,
+						  target_index,
+						  angle_x,
+						  angle_y);
+	}
+
+	/* Propagate overflow or invalid-argument errors cleanly. */
+	if (count == 0U)
+		return 0U;
+
+	/* Succeeded: return the emitted command dword count. */
+	return count;
 }
 
 /* Queries the GHCI VM state for error reporting, or returns "none" if inactive. */
@@ -1196,6 +1321,12 @@ query_ghci_device(
 	    (info.flags & DRM_GHCI_DEV_INFO_INLINE_SUBMIT) == 0)
 		fail_errno(ENOTSUP, "GHCI device does not support flat inline submit");
 
+	/* Capture queried GPU clock frequencies when present in the returned info struct. */
+	if (query.size >= offsetof(struct drm_ghci_dev_info, gclk_hz) + sizeof(info.gclk_hz))
+		out_caps->gclk_hz = info.gclk_hz;
+	if (query.size >= offsetof(struct drm_ghci_dev_info, timestamp_hz) + sizeof(info.timestamp_hz))
+		out_caps->timestamp_hz = info.timestamp_hz;
+
 	/* Query the GHCI capability block for cache and format feature flags. */
 	memset(caps, 0, sizeof(caps));
 	memset(&query, 0, sizeof(query));
@@ -1207,6 +1338,12 @@ query_ghci_device(
 	caps_dwords = query.size / 4U;
 	if (caps_dwords > GHCI_CAPS_MAX_DWORDS)
 		caps_dwords = GHCI_CAPS_MAX_DWORDS;
+
+	/* Fill clock rates from raw capability words if info omitted them. */
+	if (out_caps->gclk_hz == 0U && caps_dwords > GHCI_CAP_WORD_GCLK_HZ)
+		out_caps->gclk_hz = caps[GHCI_CAP_WORD_GCLK_HZ];
+	if (out_caps->timestamp_hz == 0ULL && caps_dwords > GHCI_CAP_WORD_TIMESTAMP_HZ)
+		out_caps->timestamp_hz = (uint64_t)caps[GHCI_CAP_WORD_TIMESTAMP_HZ];
 
 	l2_kib = caps[GHCI_CAP_WORD_MEM_CACHE_CFG] & 0xFFFFU;
 	if (l2_kib != 0 && (info.ghci_version & 0xFFFFU) >= VERSION_MINOR_1_1)
@@ -1436,6 +1573,641 @@ submit_and_wait_ghci(
 
 	/* Return the observed GPU execution time in milliseconds. */
 	return (double)(t1 - t0) / 1000000.0;
+}
+
+/* Renders only the background into color0 and copies it into bg_buf on the GPU. */
+static void
+capture_background_buffer(
+	enum scene_kind kind,
+	const struct gpu_scene_layout *layout,
+	const struct scanout_buffer *color0,
+	const struct ghci_buffer *res_buf,
+	const struct ghci_buffer *depth_buf,
+	const struct ghci_buffer *bg_buf)
+{
+	uint32_t base_cmds[GPU_SCENE_MAX_CMD_DWORDS];
+	uint32_t cap_cmds[GPU_SCENE_MAX_CMD_DWORDS];
+	struct drm_ghci_submit_bo bos[4];
+	uint32_t base_dwords;
+	uint32_t cap_dwords;
+	uint32_t bo_count;
+	uint64_t copy_bytes_u64;
+	float start_ax;
+	float start_ay;
+
+	/* Verify the copy byte length fits in a 32-bit CMD_COPY_BUFFER size field. */
+	copy_bytes_u64 = (uint64_t)color0->pitch * (uint64_t)color0->height;
+	if (copy_bytes_u64 == 0ULL || copy_bytes_u64 > 0xFFFFFFFFULL)
+		fail_errno(EINVAL, "invalid background copy size %llu", (unsigned long long)copy_bytes_u64);
+
+	/* Build a target-0 frame stream and edit it into background-render plus copy. */
+	scene_initial_angles(kind, &start_ax, &start_ay);
+	base_dwords = build_scene_frame_cmds(kind,
+					     base_cmds,
+					     GPU_SCENE_MAX_CMD_DWORDS,
+					     layout,
+					     0U,
+					     start_ax,
+					     start_ay);
+	if (base_dwords == 0U)
+		fail_errno(ENOMEM, "command buffer overflow building background base frame");
+
+	cap_dwords = gpu_scene_build_bg_capture_cmds(cap_cmds,
+						     GPU_SCENE_MAX_CMD_DWORDS,
+						     base_cmds,
+						     base_dwords,
+						     color0->gpu_addr,
+						     bg_buf->gpu_addr,
+						     (uint32_t)copy_bytes_u64);
+	if (cap_dwords == 0U)
+		fail_errno(ENOMEM, "command buffer overflow building background capture stream");
+
+	/* List color0, resource, background, and optional depth BOs for submission. */
+	memset(bos, 0, sizeof(bos));
+	bos[0].handle = color0->handle;
+	bos[0].flags = DRM_GHCI_SUBMIT_BO_READ | DRM_GHCI_SUBMIT_BO_WRITE;
+	bos[1].handle = res_buf->handle;
+	bos[1].flags = DRM_GHCI_SUBMIT_BO_READ;
+	bos[2].handle = bg_buf->handle;
+	bos[2].flags = DRM_GHCI_SUBMIT_BO_WRITE;
+	bo_count = 3U;
+	if (depth_buf->handle != 0U) {
+		bos[3].handle = depth_buf->handle;
+		bos[3].flags = DRM_GHCI_SUBMIT_BO_READ | DRM_GHCI_SUBMIT_BO_WRITE;
+		bo_count = 4U;
+	}
+
+	/* Execute the one-time background capture and wait until GPU is idle. */
+	(void)submit_and_wait_ghci(cap_cmds, cap_dwords, bos, bo_count);
+}
+
+/* Copies an entire scanout buffer into cached CPU memory in a single linear pass. */
+static void
+copy_scanout_to_cpu(
+	uint32_t *dst_pixels,
+	const struct scanout_buffer *src)
+{
+	uint32_t y;
+	size_t row_bytes;
+
+	row_bytes = (size_t)src->width * sizeof(uint32_t);
+
+	/* Read each uncached scanline once into contiguous cached host memory. */
+	for (y = 0U; y < src->height; y++) {
+		memcpy(dst_pixels + (size_t)y * (size_t)src->width,
+		       src->pixels + (size_t)y * (size_t)src->pitch,
+		       row_bytes);
+	}
+}
+
+/* Compares a scanout buffer against a cached reference image with one uncached read. */
+static uint64_t
+compare_scanout_to_cpu(
+	const struct scanout_buffer *src,
+	const uint32_t *ref_pixels,
+	uint32_t *row_buf,
+	struct profile_pixel_diff diffs[PROFILE_MAX_DIFFS],
+	uint32_t *out_diff_count)
+{
+	const uint32_t *ref_row;
+	uint64_t total_diffs;
+	uint32_t recorded;
+	uint32_t y;
+	uint32_t x;
+	size_t row_bytes;
+
+	total_diffs = 0ULL;
+	recorded = 0U;
+	row_bytes = (size_t)src->width * sizeof(uint32_t);
+
+	/* Copy each scanline once from uncached memory, then compare in CPU cache. */
+	for (y = 0U; y < src->height; y++) {
+		memcpy(row_buf, src->pixels + (size_t)y * (size_t)src->pitch, row_bytes);
+		ref_row = ref_pixels + (size_t)y * (size_t)src->width;
+
+		/* Scan every pixel in the cached row and record the first mismatches. */
+		for (x = 0U; x < src->width; x++) {
+			if (row_buf[x] != ref_row[x]) {
+				if (recorded < PROFILE_MAX_DIFFS) {
+					diffs[recorded].x = x;
+					diffs[recorded].y = y;
+					diffs[recorded].exp_px = ref_row[x];
+					diffs[recorded].got_px = row_buf[x];
+					recorded++;
+				}
+				total_diffs++;
+			}
+		}
+	}
+
+	*out_diff_count = recorded;
+
+	/* Return the total count of differing pixels across the whole frame. */
+	return total_diffs;
+}
+
+/* Resolves the GPU clock frequency in Hz used to convert timestamp cycles to ms. */
+static double
+resolve_gpu_clock_hz(
+	const struct run_options *opts,
+	const struct ghci_caps_info *caps,
+	const char **out_source)
+{
+	/* Explicit --gpu-mhz override takes priority over device queries and default. */
+	if (opts->gpu_mhz > 0.0) {
+		*out_source = "--gpu-mhz";
+		return opts->gpu_mhz * 1000000.0;
+	}
+
+	/* Prefer the constant-rate timestamp clock reported by GHCI device query. */
+	if (caps->timestamp_hz != 0ULL) {
+		*out_source = "query timestamp_hz";
+		return (double)caps->timestamp_hz;
+	}
+
+	/* Fall back to queried GPU core clock if timestamp_hz is zero. */
+	if (caps->gclk_hz != 0U) {
+		*out_source = "query gclk_hz";
+		return (double)caps->gclk_hz;
+	}
+
+	/* Fall back to the named default GPU clock constant when queries report 0. */
+	*out_source = "default GPU_SCENE_DEFAULT_CLOCK_MHZ";
+	return GPU_SCENE_DEFAULT_CLOCK_HZ;
+}
+
+/* Profiles all seven frame variants with wall-clock timing, GPU timestamps, and picture checks. */
+static void
+run_gpu_profile(
+	const struct run_options *opts)
+{
+	struct ghci_caps_info caps_info;
+	struct scanout_buffer color_bufs[BUFFER_COUNT];
+	struct ghci_buffer depth_buf;
+	struct ghci_buffer res_buf;
+	struct ghci_buffer bg_buf;
+	struct gpu_scene_layout layout;
+	struct gpu_scene_edit_params edit_params;
+	struct gpu_scene_res_saved res_saved;
+	struct drm_mode_crtc crtc;
+	struct drm_mode_crtc_page_flip flip;
+	struct drm_ghci_submit_bo submit_bos[4];
+	struct profile_pixel_diff diffs[PROFILE_MAX_DIFFS];
+	uint32_t base_cmds[GPU_SCENE_MAX_CMD_DWORDS];
+	uint32_t edit_cmds[GPU_SCENE_MAX_CMD_DWORDS];
+	uint64_t ts[GPU_SCENE_TIMESTAMP_COUNT];
+	uint32_t *full_pixels;
+	uint32_t *row_buf;
+	const char *short_name;
+	const char *var_name;
+	const char *clock_source;
+	uint32_t width;
+	uint32_t height;
+	uint32_t depth_pitch;
+	uint32_t front;
+	uint32_t back;
+	uint32_t base_dwords;
+	uint32_t edit_dwords;
+	uint32_t bo_count;
+	uint32_t conn_id;
+	uint32_t v;
+	uint32_t t;
+	uint32_t i;
+	uint32_t diff_rec;
+	uint64_t bg_bytes;
+	uint64_t flip_seq;
+	uint64_t diff_pixels;
+	unsigned long frames_per_variant;
+	unsigned long f;
+	double clock_hz;
+	double cycles_to_ms;
+	double wall_ms;
+	double wall_sum_ms;
+	double wall_min_ms;
+	double wall_avg_ms;
+	double gpu_total_ms;
+	double clears_ms;
+	double bg_ms;
+	double obj_ms;
+	double flush_ms;
+	float angle_x;
+	float angle_y;
+	int is_tex;
+	int fill_ret;
+	int res_ret;
+	int res_applied;
+	int picture_failed;
+
+	short_name = scene_short_name(opts->scene);
+	is_tex = 0;
+	if (opts->scene == SCENE_TEXCUBE || opts->scene == SCENE_TEXCUBE_SMOOTH)
+		is_tex = 1;
+	width = active_kms.mode.hdisplay;
+	height = active_kms.mode.vdisplay;
+	frames_per_variant = opts->max_frames > 0UL ? opts->max_frames : PROFILE_DEFAULT_FRAMES;
+	full_pixels = NULL;
+	row_buf = NULL;
+	res_applied = 0;
+	picture_failed = 0;
+	flip_seq = 0ULL;
+
+	memset(color_bufs, 0, sizeof(color_bufs));
+	memset(&depth_buf, 0, sizeof(depth_buf));
+	memset(&res_buf, 0, sizeof(res_buf));
+	memset(&bg_buf, 0, sizeof(bg_buf));
+	memset(&layout, 0, sizeof(layout));
+
+	/* Verify GHCI driver capabilities and create a VM. */
+	snprintf(current_stage, sizeof(current_stage), "querying GHCI device");
+	query_ghci_device(&caps_info);
+
+	clock_hz = resolve_gpu_clock_hz(opts, &caps_info, &clock_source);
+	cycles_to_ms = 1000.0 / clock_hz;
+
+	snprintf(current_stage, sizeof(current_stage), "creating GHCI VM");
+	ghci_vm_setup();
+
+	/* Allocate two scanout BOs, optional depth BO, static resource BO, and background BO. */
+	snprintf(current_stage, sizeof(current_stage), "creating GHCI scanout buffers");
+	for (i = 0U; i < BUFFER_COUNT; i++)
+		ghci_scanout_create(&color_bufs[i], width, height);
+
+	depth_pitch = (width * 4U + 63U) & ~63U;
+	if (caps_info.depth_format != 0U) {
+		snprintf(current_stage, sizeof(current_stage), "creating GHCI depth buffer");
+		ghci_buffer_create(&depth_buf, (uint64_t)depth_pitch * (uint64_t)height, 0U);
+	}
+
+	snprintf(current_stage, sizeof(current_stage), "creating GHCI resource buffer");
+	ghci_buffer_create(&res_buf, GPU_SCENE_RES_SIZE, 0U);
+
+	bg_bytes = (uint64_t)color_bufs[0].pitch * (uint64_t)height;
+	snprintf(current_stage, sizeof(current_stage), "creating GHCI background buffer");
+	ghci_buffer_create(&bg_buf, bg_bytes, 0U);
+
+	/* Allocate cached host buffers for storing full's picture and comparing scanlines. */
+	full_pixels = malloc((size_t)width * (size_t)height * sizeof(uint32_t));
+	if (full_pixels == NULL)
+		fail_errno(ENOMEM, "cannot allocate reference picture buffer");
+
+	row_buf = malloc((size_t)width * sizeof(uint32_t));
+	if (row_buf == NULL) {
+		free(full_pixels);
+		fail_errno(ENOMEM, "cannot allocate scanline comparison buffer");
+	}
+
+	/* Populate shaders, PSOs, render pass descriptors, and mesh buffers. */
+	layout.color_va[0] = color_bufs[0].gpu_addr;
+	layout.color_va[1] = color_bufs[1].gpu_addr;
+	layout.depth_va = depth_buf.gpu_addr;
+	layout.res_va = res_buf.gpu_addr;
+	layout.width = width;
+	layout.height = height;
+	layout.color_pitch = color_bufs[0].pitch;
+	layout.depth_pitch = depth_pitch;
+	layout.color_format = GHCI_FMT_B8G8R8A8_UNORM;
+	layout.depth_format = caps_info.depth_format;
+	layout.invalidate_l2 = caps_info.invalidate_l2;
+	layout.use_backface_cull = 1;
+
+	snprintf(current_stage, sizeof(current_stage), "initializing GPU scene resources");
+	fill_ret = gpu_scene_fill_resources(res_buf.pixels, (size_t)res_buf.size, &layout);
+	if (fill_ret != 0)
+		fail_errno(EINVAL, "failed to populate GPU scene resources");
+
+	if (is_tex != 0) {
+		fill_ret = gpu_scene_fill_tex_resources(res_buf.pixels, (size_t)res_buf.size, &layout);
+		if (fill_ret != 0)
+			fail_errno(EINVAL, "failed to populate textured cube resources");
+	}
+
+	/* Pre-render the background once into color buffer 0 and copy it into bg_buf. */
+	snprintf(current_stage, sizeof(current_stage), "capturing %s background buffer", short_name);
+	capture_background_buffer(opts->scene, &layout, &color_bufs[0], &res_buf, &depth_buf, &bg_buf);
+
+	/* Clear scanout buffer 0 and perform the initial CRTC modeset. */
+	snprintf(current_stage, sizeof(current_stage), "setting initial CRTC mode");
+	fill_buffer_solid(&color_bufs[0], INITIAL_CLEAR_XRGB);
+
+	conn_id = active_kms.connector_id;
+	memset(&crtc, 0, sizeof(crtc));
+	crtc.crtc_id = active_kms.crtc_id;
+	crtc.fb_id = color_bufs[0].fb_id;
+	crtc.x = 0;
+	crtc.y = 0;
+	crtc.set_connectors_ptr = (uint64_t)(uintptr_t)&conn_id;
+	crtc.count_connectors = 1;
+	crtc.mode = active_kms.mode;
+	crtc.mode_valid = 1;
+	must_drm_ioctl("DRM_IOCTL_MODE_SETCRTC", DRM_IOCTL_MODE_SETCRTC, &crtc);
+	active_kms.crtc_modified = 1;
+
+	/* Report the clock frequency used to convert GPU timestamp cycles to ms. */
+	printf("gpu-scene: clock %.2f MHz (%s)\n", clock_hz / 1000000.0, clock_source);
+	fflush(stdout);
+
+	/* Keep rotation fixed at each scene's starting angle across all variants. */
+	scene_initial_angles(opts->scene, &angle_x, &angle_y);
+	front = 0U;
+
+	/* Run each of the seven variants in order, restoring resources between variants. */
+	for (v = 0U; v < (uint32_t)GPU_SCENE_VARIANT_COUNT && !stop_requested; v++) {
+		var_name = gpu_scene_variant_name((enum gpu_scene_variant)v);
+		snprintf(current_stage, sizeof(current_stage), "profile %s %s setup", short_name, var_name);
+
+		res_ret = gpu_scene_apply_variant_resources(res_buf.pixels,
+							    (size_t)res_buf.size,
+							    (enum gpu_scene_variant)v,
+							    &res_saved);
+		if (res_ret != 0)
+			fail_errno(EINVAL, "failed applying resource overrides for %s", var_name);
+		res_applied = 1;
+
+		/* Pass 1: measure submit-to-completion wall time without timestamps. */
+		wall_sum_ms = 0.0;
+		wall_min_ms = 0.0;
+		for (f = 0UL; f < frames_per_variant && !stop_requested; f++) {
+			back = 1U - front;
+			snprintf(current_stage,
+				 sizeof(current_stage),
+				 "profile %s %s wall %lu",
+				 short_name,
+				 var_name,
+				 f);
+
+			base_dwords = build_scene_frame_cmds(opts->scene,
+							     base_cmds,
+							     GPU_SCENE_MAX_CMD_DWORDS,
+							     &layout,
+							     back,
+							     angle_x,
+							     angle_y);
+			if (base_dwords == 0U)
+				fail_errno(ENOMEM, "command buffer overflow building base frame");
+
+			memset(&edit_params, 0, sizeof(edit_params));
+			edit_params.variant = (enum gpu_scene_variant)v;
+			edit_params.bg_src_va = bg_buf.gpu_addr;
+			edit_params.color_dst_va = color_bufs[back].gpu_addr;
+			edit_params.copy_bytes = (uint32_t)bg_bytes;
+			edit_params.write_timestamps = 0;
+
+			edit_dwords = gpu_scene_edit_frame_cmds(edit_cmds,
+								GPU_SCENE_MAX_CMD_DWORDS,
+								base_cmds,
+								base_dwords,
+								&edit_params);
+			if (edit_dwords == 0U)
+				fail_errno(ENOMEM, "command buffer overflow editing %s frame", var_name);
+
+			/* Build BO submission list (res_buf is read-only without timestamps). */
+			memset(submit_bos, 0, sizeof(submit_bos));
+			submit_bos[0].handle = color_bufs[back].handle;
+			submit_bos[0].flags = DRM_GHCI_SUBMIT_BO_WRITE;
+			submit_bos[1].handle = res_buf.handle;
+			submit_bos[1].flags = DRM_GHCI_SUBMIT_BO_READ;
+			bo_count = 2U;
+			if (depth_buf.handle != 0U) {
+				submit_bos[bo_count].handle = depth_buf.handle;
+				submit_bos[bo_count].flags = DRM_GHCI_SUBMIT_BO_READ | DRM_GHCI_SUBMIT_BO_WRITE;
+				bo_count++;
+			}
+			if (v == (uint32_t)GPU_SCENE_VARIANT_COPY_BACKGROUND) {
+				submit_bos[bo_count].handle = bg_buf.handle;
+				submit_bos[bo_count].flags = DRM_GHCI_SUBMIT_BO_READ;
+				bo_count++;
+			}
+
+			/* Time GPU execution excluding page-flip wait. */
+			wall_ms = submit_and_wait_ghci(edit_cmds, edit_dwords, submit_bos, bo_count);
+			wall_sum_ms += wall_ms;
+			if (f == 0UL || wall_ms < wall_min_ms)
+				wall_min_ms = wall_ms;
+
+			/* Flip the completed frame to the display. */
+			memset(&flip, 0, sizeof(flip));
+			flip.crtc_id = active_kms.crtc_id;
+			flip.fb_id = color_bufs[back].fb_id;
+			flip.flags = DRM_MODE_PAGE_FLIP_EVENT;
+			flip.user_data = ++flip_seq;
+			must_drm_ioctl("DRM_IOCTL_MODE_PAGE_FLIP", DRM_IOCTL_MODE_PAGE_FLIP, &flip);
+			wait_flip_event(flip.user_data);
+
+			front = back;
+		}
+
+		/* Pass 2: draw three timestamped frames and keep the final frame's intervals. */
+		memset(ts, 0, sizeof(ts));
+		for (t = 0U; t < PROFILE_TS_FRAMES && !stop_requested; t++) {
+			back = 1U - front;
+			snprintf(current_stage,
+				 sizeof(current_stage),
+				 "profile %s %s ts %u",
+				 short_name,
+				 var_name,
+				 t);
+
+			base_dwords = build_scene_frame_cmds(opts->scene,
+							     base_cmds,
+							     GPU_SCENE_MAX_CMD_DWORDS,
+							     &layout,
+							     back,
+							     angle_x,
+							     angle_y);
+			if (base_dwords == 0U)
+				fail_errno(ENOMEM, "command buffer overflow building timestamp base frame");
+
+			memset(&edit_params, 0, sizeof(edit_params));
+			edit_params.variant = (enum gpu_scene_variant)v;
+			edit_params.bg_src_va = bg_buf.gpu_addr;
+			edit_params.color_dst_va = color_bufs[back].gpu_addr;
+			edit_params.copy_bytes = (uint32_t)bg_bytes;
+			edit_params.write_timestamps = 1;
+			edit_params.ts_base_va = layout.res_va + GPU_SCENE_OFF_TIMESTAMPS;
+			edit_params.ts_stride_bytes = GPU_SCENE_TIMESTAMP_STRIDE;
+
+			edit_dwords = gpu_scene_edit_frame_cmds(edit_cmds,
+								GPU_SCENE_MAX_CMD_DWORDS,
+								base_cmds,
+								base_dwords,
+								&edit_params);
+			if (edit_dwords == 0U)
+				fail_errno(ENOMEM, "command buffer overflow editing timestamped %s frame", var_name);
+
+			/* Clear all timestamp slots before submission so stale values cannot appear. */
+			res_ret = gpu_scene_clear_timestamps(res_buf.pixels, (size_t)res_buf.size);
+			if (res_ret != 0)
+				fail_errno(EINVAL, "failed clearing timestamp slots");
+
+			/* Mark res_buf writable because the GPU writes timestamps into it. */
+			memset(submit_bos, 0, sizeof(submit_bos));
+			submit_bos[0].handle = color_bufs[back].handle;
+			submit_bos[0].flags = DRM_GHCI_SUBMIT_BO_WRITE;
+			submit_bos[1].handle = res_buf.handle;
+			submit_bos[1].flags = DRM_GHCI_SUBMIT_BO_READ | DRM_GHCI_SUBMIT_BO_WRITE;
+			bo_count = 2U;
+			if (depth_buf.handle != 0U) {
+				submit_bos[bo_count].handle = depth_buf.handle;
+				submit_bos[bo_count].flags = DRM_GHCI_SUBMIT_BO_READ | DRM_GHCI_SUBMIT_BO_WRITE;
+				bo_count++;
+			}
+			if (v == (uint32_t)GPU_SCENE_VARIANT_COPY_BACKGROUND) {
+				submit_bos[bo_count].handle = bg_buf.handle;
+				submit_bos[bo_count].flags = DRM_GHCI_SUBMIT_BO_READ;
+				bo_count++;
+			}
+
+			(void)submit_and_wait_ghci(edit_cmds, edit_dwords, submit_bos, bo_count);
+
+			/* Load and verify monotonic non-zero timestamps written by the GPU. */
+			res_ret = gpu_scene_read_timestamps(res_buf.pixels, (size_t)res_buf.size, ts);
+			if (res_ret != 0)
+				fail_errno(EINVAL, "failed reading GPU timestamps");
+
+			for (i = 0U; i < GPU_SCENE_TIMESTAMP_COUNT; i++) {
+				if (ts[i] == 0ULL)
+					fail_errno(EIO, "%s timestamp %u was not written by GPU", var_name, i);
+				if (i > 0U && ts[i] < ts[i - 1U]) {
+					fail_errno(EIO,
+						   "%s timestamp %u went backwards (%llu < %llu)",
+						   var_name,
+						   i,
+						   (unsigned long long)ts[i],
+						   (unsigned long long)ts[i - 1U]);
+				}
+			}
+
+			/* Flip the completed timestamped frame to the display. */
+			memset(&flip, 0, sizeof(flip));
+			flip.crtc_id = active_kms.crtc_id;
+			flip.fb_id = color_bufs[back].fb_id;
+			flip.flags = DRM_MODE_PAGE_FLIP_EVENT;
+			flip.user_data = ++flip_seq;
+			must_drm_ioctl("DRM_IOCTL_MODE_PAGE_FLIP", DRM_IOCTL_MODE_PAGE_FLIP, &flip);
+			wait_flip_event(flip.user_data);
+
+			front = back;
+		}
+
+		/* Restore resource descriptors and PSOs while the GPU is idle. */
+		res_ret = gpu_scene_restore_variant_resources(res_buf.pixels,
+							      (size_t)res_buf.size,
+							      &res_saved);
+		if (res_ret != 0)
+			fail_errno(EINVAL, "failed restoring resources after %s", var_name);
+		res_applied = 0;
+
+		if (stop_requested)
+			break;
+
+		/* Compute averages and interval breakdown from the final timestamped frame. */
+		wall_avg_ms = wall_sum_ms / (double)frames_per_variant;
+		gpu_total_ms = (double)(ts[GPU_SCENE_TS_FLUSH] - ts[GPU_SCENE_TS_START]) * cycles_to_ms;
+		clears_ms = (double)(ts[GPU_SCENE_TS_CLEARS] - ts[GPU_SCENE_TS_START]) * cycles_to_ms;
+		bg_ms = (double)(ts[GPU_SCENE_TS_BACKGROUND] - ts[GPU_SCENE_TS_CLEARS]) * cycles_to_ms;
+		obj_ms = (double)(ts[GPU_SCENE_TS_OBJECT] - ts[GPU_SCENE_TS_BACKGROUND]) * cycles_to_ms;
+		flush_ms = (double)(ts[GPU_SCENE_TS_FLUSH] - ts[GPU_SCENE_TS_OBJECT]) * cycles_to_ms;
+
+		printf("gpu-scene: PROFILE %s %s frames %lu wall-avg %.2f ms wall-min %.2f ms gpu-total %.2f ms clears %.2f background %.2f object %.2f flush %.2f\n",
+		       short_name,
+		       var_name,
+		       frames_per_variant,
+		       wall_avg_ms,
+		       wall_min_ms,
+		       gpu_total_ms,
+		       clears_ms,
+		       bg_ms,
+		       obj_ms,
+		       flush_ms);
+		fflush(stdout);
+
+		/* Capture full's frame once in CPU memory; compare variants in a single read pass. */
+		if (v == (uint32_t)GPU_SCENE_VARIANT_FULL) {
+			snprintf(current_stage, sizeof(current_stage), "copying full %s picture", short_name);
+			copy_scanout_to_cpu(full_pixels, &color_bufs[front]);
+		} else if (v == (uint32_t)GPU_SCENE_VARIANT_NO_COLOR_CLEAR ||
+			   v == (uint32_t)GPU_SCENE_VARIANT_COPY_BACKGROUND) {
+			snprintf(current_stage, sizeof(current_stage), "comparing %s %s picture", short_name, var_name);
+			diff_rec = 0U;
+			diff_pixels = compare_scanout_to_cpu(&color_bufs[front],
+							     full_pixels,
+							     row_buf,
+							     diffs,
+							     &diff_rec);
+			printf("gpu-scene: PROFILE %s %s picture %s %llu\n",
+			       short_name,
+			       var_name,
+			       diff_pixels == 0ULL ? "same" : "differs",
+			       (unsigned long long)diff_pixels);
+			if (diff_pixels != 0ULL) {
+				picture_failed = 1;
+				for (i = 0U; i < diff_rec; i++) {
+					printf("gpu-scene: PROFILE %s %s diff %u (%u,%u) exp=0x%08x (%u,%u,%u) got=0x%08x (%u,%u,%u)\n",
+					       short_name,
+					       var_name,
+					       i,
+					       diffs[i].x,
+					       diffs[i].y,
+					       diffs[i].exp_px,
+					       (diffs[i].exp_px >> 16) & 0xFFU,
+					       (diffs[i].exp_px >> 8) & 0xFFU,
+					       diffs[i].exp_px & 0xFFU,
+					       diffs[i].got_px,
+					       (diffs[i].got_px >> 16) & 0xFFU,
+					       (diffs[i].got_px >> 8) & 0xFFU,
+					       diffs[i].got_px & 0xFFU);
+				}
+			}
+			fflush(stdout);
+		}
+	}
+
+	/* Ensure resource descriptors are restored if interrupted early. */
+	if (res_applied != 0)
+		(void)gpu_scene_restore_variant_resources(res_buf.pixels, (size_t)res_buf.size, &res_saved);
+
+	/* Save the final displayed frame as a PPM file if requested. */
+	if (opts->save_path != NULL && !stop_requested) {
+		snprintf(current_stage, sizeof(current_stage), "saving PPM %s", opts->save_path);
+		save_ppm_file(opts->save_path, &color_bufs[front]);
+	}
+
+	/* Keep the final frame visible until interrupted when --hold is given. */
+	if (opts->hold_last && !stop_requested) {
+		snprintf(current_stage, sizeof(current_stage), "holding final frame");
+		hold_until_stopped();
+	}
+
+	/* Restore the console CRTC and release all CPU and GPU buffers. */
+	restore_crtc();
+	free(row_buf);
+	free(full_pixels);
+	for (i = 0U; i < BUFFER_COUNT; i++)
+		scanout_buffer_destroy(&color_bufs[i]);
+	ghci_buffer_destroy(&bg_buf);
+	ghci_buffer_destroy(&depth_buf);
+	ghci_buffer_destroy(&res_buf);
+	ghci_vm_teardown();
+
+	/* Exit with status 1 if interrupted early or any picture comparison differed. */
+	if (stop_requested) {
+		if (drm_fd >= 0) {
+			close(drm_fd);
+			drm_fd = -1;
+		}
+		exit(1);
+	}
+	if (picture_failed != 0) {
+		if (drm_fd >= 0) {
+			close(drm_fd);
+			drm_fd = -1;
+		}
+		exit(1);
+	}
+
+	/* Report overall profiling success once all seven variants pass. */
+	printf("gpu-scene: PASS profile %s\n", short_name);
+	fflush(stdout);
 }
 
 /* Runs the GPU-rendered rotating 3D scene (cube) on GHCI scanout BOs. */
@@ -1948,7 +2720,7 @@ static void
 usage_exit(void)
 {
 	fprintf(stderr,
-		"usage: gpu-scene [-d DEVICE] [-n FRAMES] [-t SECONDS] [--save FILE] [--hold] <pattern|cube|torus|texcube|texcube-smooth>\n"
+		"usage: gpu-scene [-d DEVICE] [-n FRAMES] [-t SECONDS] [--profile] [--gpu-mhz N] [--save FILE] [--hold] <pattern|cube|torus|texcube|texcube-smooth>\n"
 		"  texcube-smooth: interpolation of four texels in the shader\n");
 	exit(1);
 }
@@ -1963,6 +2735,7 @@ parse_arguments(
 	const char *arg;
 	unsigned long count;
 	double secs;
+	double mhz;
 	char *end;
 	int i;
 
@@ -1986,6 +2759,7 @@ parse_arguments(
 			if (errno != 0 || end == argv[i] || *end != '\0')
 				usage_exit();
 			opts->max_frames = count;
+			opts->frames_set = 1;
 		} else if (strcmp(arg, "-t") == 0) {
 			if (i + 1 >= argc)
 				usage_exit();
@@ -1994,6 +2768,22 @@ parse_arguments(
 			if (errno != 0 || end == argv[i] || *end != '\0' || secs < 0.0)
 				usage_exit();
 			opts->max_seconds = secs;
+		} else if (strcmp(arg, "--profile") == 0) {
+			opts->profile = 1;
+		} else if (strcmp(arg, "--gpu-mhz") == 0) {
+			if (i + 1 >= argc)
+				usage_exit();
+			errno = 0;
+			mhz = strtod(argv[++i], &end);
+			if (errno != 0 || end == argv[i] || *end != '\0' || !(mhz > 0.0 && mhz < 1000000000.0))
+				usage_exit();
+			opts->gpu_mhz = mhz;
+		} else if (strncmp(arg, "--gpu-mhz=", 10) == 0) {
+			errno = 0;
+			mhz = strtod(arg + 10, &end);
+			if (errno != 0 || end == arg + 10 || *end != '\0' || !(mhz > 0.0 && mhz < 1000000000.0))
+				usage_exit();
+			opts->gpu_mhz = mhz;
 		} else if (strcmp(arg, "--save") == 0) {
 			if (i + 1 >= argc)
 				usage_exit();
@@ -2021,7 +2811,13 @@ parse_arguments(
 		}
 	}
 
-	/* Require exactly one scene name. */
+	/* Require exactly one scene name and reject incompatible profile arguments. */
 	if (opts->scene == SCENE_NONE)
 		usage_exit();
+	if (opts->profile != 0 && opts->scene == SCENE_PATTERN)
+		usage_exit();
+	if (opts->profile != 0 && opts->frames_set != 0 && opts->max_frames == 0UL)
+		usage_exit();
+	if (opts->profile != 0 && opts->frames_set == 0)
+		opts->max_frames = PROFILE_DEFAULT_FRAMES;
 }
