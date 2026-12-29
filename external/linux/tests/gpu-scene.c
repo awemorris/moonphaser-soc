@@ -10,6 +10,7 @@
  * directly against the kernel DRM/KMS and GHCI ioctl headers without libdrm.
  *
  *     gpu-scene [options] <pattern|cube|torus|texcube|texcube-smooth>
+ *     gpu-scene [-d DEVICE] --profile-mem
  *
  * Options:
  *     -d DEVICE       DRM card device (default /dev/dri/card0)
@@ -17,6 +18,7 @@
  *     -t SECONDS      stop after SECONDS of monotonic time
  *     --profile       profile packet variants with wall and GPU timestamps
  *     --check-fast    compare fast-path frames against full-render reference
+ *     --profile-mem   measure GPU memory-path fill, copy, and rect cycles
  *     --gpu-mhz N     override GPU timestamp clock in MHz for --profile
  *     --background=M  background path for 3D scenes: copy (default) or draw
  *     --depth=M       depth test policy: auto (default), on, or off
@@ -84,6 +86,16 @@
 #define PROFILE_MAX_DIFFS	4U
 #define CHECK_FAST_DEFAULT_FRAMES 24UL
 #define CHECK_FAST_JUMP_STEP	37UL
+#define MEM_BENCH_ITERS		5U
+#define MEM_BENCH_BO_BYTES	(4U * 1024U * 1024U)
+#define MEM_BENCH_TS_BYTES	4096U
+#define MEM_BENCH_TS_STRIDE	64U
+#define MEM_BENCH_RECT_WIDTH	640U
+#define MEM_BENCH_RECT_PITCH	2560U
+#define MEM_BENCH_DELTA_ALIGN	0x200000ULL
+#define MEM_BENCH_MAX_BYTES	1228800U
+#define MEM_BENCH_CHUNK_BYTES	4096U
+#define MEM_BENCH_CMD_DWORDS	64U
 #define GPU_SCENE_DEFAULT_CLOCK_MHZ 200.0
 #define GPU_SCENE_DEFAULT_CLOCK_HZ  (GPU_SCENE_DEFAULT_CLOCK_MHZ * 1000000.0)
 
@@ -206,7 +218,11 @@ struct run_options {
 	int hold_last;
 	int profile;
 	int check_fast;
+	int profile_mem;
 	int frames_set;
+	int time_opt_set;
+	int gpu_mhz_set;
+	int bg_opt_set;
 	int depth_opt_set;
 	int region_opt_set;
 };
@@ -272,6 +288,12 @@ static void copy_scanout_to_cpu(uint32_t *dst_pixels, const struct scanout_buffe
 static uint64_t compare_scanout_to_cpu(const struct scanout_buffer *src, const uint32_t *ref_pixels, uint32_t *row_buf, struct profile_pixel_diff diffs[PROFILE_MAX_DIFFS], uint32_t *out_diff_count);
 static uint64_t compare_two_buffers_cached(const uint8_t *fast_pixels, uint32_t fast_pitch, const uint8_t *ref_pixels, uint32_t ref_pitch, uint32_t width, uint32_t height, uint32_t *fast_row, uint32_t *ref_row, struct profile_pixel_diff diffs[PROFILE_MAX_DIFFS], uint32_t *out_diff_count);
 static double resolve_gpu_clock_hz(const struct run_options *opts, const struct ghci_caps_info *caps, const char **out_source);
+static uint32_t mem_bench_src_word(uint32_t word_index);
+static void mem_bench_pre_poison(const struct ghci_buffer *dst_bo, uint64_t dst_off, uint32_t bytes, uint32_t pattern);
+static int mem_bench_verify_fill(const uint8_t *dst_pixels, uint32_t bytes, uint32_t expected_word, uint32_t *chunk_buf, uint32_t *out_bad_off, uint32_t *out_got_word);
+static int mem_bench_verify_copy(const uint8_t *dst_pixels, const uint32_t *src_cached, uint32_t bytes, uint32_t *chunk_buf, uint32_t *out_bad_off, uint32_t *out_exp_word, uint32_t *out_got_word);
+static int mem_bench_run_case(const char *disp_str, enum gpu_scene_mem_op op, uint32_t bytes, uint32_t rect_rows, uint64_t dst_off, const struct ghci_buffer *src_bo, const struct ghci_buffer *dst_bo, const struct ghci_buffer *ts_bo, const uint32_t *src_cached, uint32_t *chunk_buf, int invalidate_l2, int do_verify, uint32_t case_seq);
+static void run_gpu_profile_mem(void);
 static void run_gpu_profile(const struct run_options *opts);
 static void run_gpu_check_fast(const struct run_options *opts);
 static void run_gpu_3d_scene(const struct run_options *opts);
@@ -306,8 +328,10 @@ main(
 	snprintf(current_stage, sizeof(current_stage), "discovering KMS output");
 	setup_kms_output();
 
-	/* Dispatch to the requested scene implementation. */
-	if (opts.scene == SCENE_PATTERN) {
+	/* Dispatch to the requested scene or benchmark implementation. */
+	if (opts.profile_mem != 0) {
+		run_gpu_profile_mem();
+	} else if (opts.scene == SCENE_PATTERN) {
 		run_pattern_scene(&opts);
 	} else if (opts.profile != 0) {
 		run_gpu_profile(&opts);
@@ -2925,6 +2949,628 @@ run_gpu_check_fast(
 	fflush(stdout);
 }
 
+/* Generates a deterministic non-constant 32-bit pattern word for memory tests. */
+static uint32_t
+mem_bench_src_word(
+	uint32_t word_index)
+{
+	uint32_t value;
+
+	/* Mix the index so every 4-byte word in the source buffer is distinct. */
+	value = 0x13579BDFU ^ (word_index * 0x9E3779B9U);
+	value ^= value >> 15;
+	value *= 0x2C1B3C6DU;
+	value ^= value >> 12;
+
+	/* Return the scrambled 32-bit word. */
+	return value;
+}
+
+/* Pre-fills a destination region on the GPU so subsequent copy checks detect misses. */
+static void
+mem_bench_pre_poison(
+	const struct ghci_buffer *dst_bo,
+	uint64_t dst_off,
+	uint32_t bytes,
+	uint32_t pattern)
+{
+	uint32_t cmds[32];
+	struct drm_ghci_submit_bo bo;
+	uint32_t count;
+
+	/* Build the standalone GPU fill + flush command stream. */
+	count = gpu_scene_build_fill_buffer_cmds(cmds,
+						 32U,
+						 dst_bo->gpu_addr + dst_off,
+						 bytes,
+						 pattern);
+	if (count == 0U)
+		fail_errno(EINVAL, "failed building memory benchmark pre-poison fill");
+
+	/* Submit the poison fill and wait for GPU completion. */
+	memset(&bo, 0, sizeof(bo));
+	bo.handle = dst_bo->handle;
+	bo.flags = DRM_GHCI_SUBMIT_BO_WRITE;
+	(void)submit_and_wait_ghci(cmds, count, &bo, 1U);
+}
+
+/* Verifies via cached chunk reads that every 32-bit word matches expected_word. */
+static int
+mem_bench_verify_fill(
+	const uint8_t *dst_pixels,
+	uint32_t bytes,
+	uint32_t expected_word,
+	uint32_t *chunk_buf,
+	uint32_t *out_bad_off,
+	uint32_t *out_got_word)
+{
+	uint32_t off;
+	uint32_t chunk;
+	uint32_t words;
+	uint32_t i;
+
+	/* Copy sequential 4 KiB slices into cached host memory before checking words. */
+	off = 0U;
+	while (off < bytes) {
+		chunk = bytes - off;
+		if (chunk > MEM_BENCH_CHUNK_BYTES)
+			chunk = MEM_BENCH_CHUNK_BYTES;
+
+		memcpy(chunk_buf, dst_pixels + off, chunk);
+		words = chunk / 4U;
+
+		/* Inspect every word in the cached chunk for mismatch against expected_word. */
+		for (i = 0U; i < words; i++) {
+			if (chunk_buf[i] != expected_word) {
+				*out_bad_off = off + i * 4U;
+				*out_got_word = chunk_buf[i];
+				return -1;
+			}
+		}
+
+		off += chunk;
+	}
+
+	/* Succeeded: every word in the filled range matched expected_word. */
+	return 0;
+}
+
+/* Verifies via cached chunk reads that every 32-bit word matches src_cached. */
+static int
+mem_bench_verify_copy(
+	const uint8_t *dst_pixels,
+	const uint32_t *src_cached,
+	uint32_t bytes,
+	uint32_t *chunk_buf,
+	uint32_t *out_bad_off,
+	uint32_t *out_exp_word,
+	uint32_t *out_got_word)
+{
+	uint32_t off;
+	uint32_t chunk;
+	uint32_t words;
+	uint32_t base_word;
+	uint32_t i;
+
+	/* Copy sequential 4 KiB slices into cached host memory before comparing words. */
+	off = 0U;
+	while (off < bytes) {
+		chunk = bytes - off;
+		if (chunk > MEM_BENCH_CHUNK_BYTES)
+			chunk = MEM_BENCH_CHUNK_BYTES;
+
+		memcpy(chunk_buf, dst_pixels + off, chunk);
+		words = chunk / 4U;
+		base_word = off / 4U;
+
+		/* Compare every word in the cached chunk against the reference source array. */
+		for (i = 0U; i < words; i++) {
+			if (chunk_buf[i] != src_cached[base_word + i]) {
+				*out_bad_off = off + i * 4U;
+				*out_exp_word = src_cached[base_word + i];
+				*out_got_word = chunk_buf[i];
+				return -1;
+			}
+		}
+
+		off += chunk;
+	}
+
+	/* Succeeded: every copied word matched src_cached identically. */
+	return 0;
+}
+
+/* Times one --profile-mem case over 5 runs, prints its MEM line, and optionally verifies data. */
+static int
+mem_bench_run_case(
+	const char *disp_str,
+	enum gpu_scene_mem_op op,
+	uint32_t bytes,
+	uint32_t rect_rows,
+	uint64_t dst_off,
+	const struct ghci_buffer *src_bo,
+	const struct ghci_buffer *dst_bo,
+	const struct ghci_buffer *ts_bo,
+	const uint32_t *src_cached,
+	uint32_t *chunk_buf,
+	int invalidate_l2,
+	int do_verify,
+	uint32_t case_seq)
+{
+	struct gpu_scene_mem_params params;
+	struct drm_ghci_submit_bo submit_bos[3];
+	uint32_t cmds[MEM_BENCH_CMD_DWORDS];
+	volatile uint32_t *ts0_slot;
+	volatile uint32_t *ts1_slot;
+	const char *op_name;
+	uint64_t src_dst_delta;
+	uint64_t ts0;
+	uint64_t ts1;
+	uint64_t delta_cyc;
+	uint64_t min_cyc;
+	uint64_t max_cyc;
+	uint32_t cmd_count;
+	uint32_t bo_count;
+	uint32_t iter;
+	uint32_t fill_word;
+	uint32_t poison_word;
+	uint32_t bad_off;
+	uint32_t exp_word;
+	uint32_t got_word;
+	double per64;
+	int verify_ret;
+
+	op_name = gpu_scene_mem_op_name(op);
+	src_dst_delta = 0ULL;
+	if (op == GPU_SCENE_MEM_OP_COPY || op == GPU_SCENE_MEM_OP_RECT)
+		src_dst_delta = (dst_bo->gpu_addr + dst_off) - src_bo->gpu_addr;
+
+	/* Poison the destination region before timed copy/rect runs when verifying. */
+	if (do_verify != 0 && (op == GPU_SCENE_MEM_OP_COPY || op == GPU_SCENE_MEM_OP_RECT)) {
+		snprintf(current_stage, sizeof(current_stage), "profile-mem %s %s %u poison", disp_str, op_name, bytes);
+		poison_word = 0xD00D0000U ^ (case_seq * 0x0101U);
+		mem_bench_pre_poison(dst_bo, dst_off, bytes, poison_word);
+	}
+
+	ts0_slot = (volatile uint32_t *)(void *)(ts_bo->pixels + 0U);
+	ts1_slot = (volatile uint32_t *)(void *)(ts_bo->pixels + MEM_BENCH_TS_STRIDE);
+	min_cyc = 0ULL;
+	max_cyc = 0ULL;
+	fill_word = 0x5A000000U ^ (case_seq * 0x00010101U);
+
+	/* Execute five timed GPU submissions and track min/max cycle counts. */
+	for (iter = 0U; iter < MEM_BENCH_ITERS && !stop_requested; iter++) {
+		/* Use a distinct fill word on the final iteration so verification confirms fresh writes. */
+		if (iter + 1U == MEM_BENCH_ITERS)
+			fill_word = (0x5A000000U ^ (case_seq * 0x00010101U)) ^ 0x00FF00FFU;
+		else
+			fill_word = 0x5A000000U ^ (case_seq * 0x00010101U);
+
+		/* Zero both 64-byte-spaced timestamp slots before submission. */
+		ts0_slot[0] = 0U;
+		ts0_slot[1] = 0U;
+		ts1_slot[0] = 0U;
+		ts1_slot[1] = 0U;
+
+		memset(&params, 0, sizeof(params));
+		params.op = op;
+		params.src_va = src_bo->gpu_addr;
+		params.dst_va = dst_bo->gpu_addr + dst_off;
+		params.size_bytes = bytes;
+		params.fill_pattern = fill_word;
+		params.rect_pitch = MEM_BENCH_RECT_PITCH;
+		params.rect_width = MEM_BENCH_RECT_WIDTH;
+		params.rect_height = rect_rows;
+		params.ts0_va = ts_bo->gpu_addr + 0ULL;
+		params.ts1_va = ts_bo->gpu_addr + (uint64_t)MEM_BENCH_TS_STRIDE;
+		params.invalidate_l2 = invalidate_l2;
+
+		snprintf(current_stage, sizeof(current_stage), "profile-mem %s %s %u iter %u", disp_str, op_name, bytes, iter);
+		cmd_count = gpu_scene_build_mem_bench_cmds(cmds, MEM_BENCH_CMD_DWORDS, &params);
+		if (cmd_count == 0U)
+			fail_errno(EINVAL, "failed building memory benchmark commands for %s", op_name);
+
+		/* Register timestamp and data BOs required for this submission. */
+		memset(submit_bos, 0, sizeof(submit_bos));
+		submit_bos[0].handle = ts_bo->handle;
+		submit_bos[0].flags = DRM_GHCI_SUBMIT_BO_WRITE;
+		bo_count = 1U;
+		if (op == GPU_SCENE_MEM_OP_FILL || op == GPU_SCENE_MEM_OP_COPY || op == GPU_SCENE_MEM_OP_RECT) {
+			submit_bos[bo_count].handle = dst_bo->handle;
+			submit_bos[bo_count].flags = DRM_GHCI_SUBMIT_BO_WRITE;
+			bo_count++;
+		}
+		if (op == GPU_SCENE_MEM_OP_COPY || op == GPU_SCENE_MEM_OP_RECT) {
+			submit_bos[bo_count].handle = src_bo->handle;
+			submit_bos[bo_count].flags = DRM_GHCI_SUBMIT_BO_READ;
+			bo_count++;
+		}
+
+		(void)submit_and_wait_ghci(cmds, cmd_count, submit_bos, bo_count);
+
+		/* Load both 64-bit timestamps and compute elapsed cycles. */
+		ts0 = (uint64_t)ts0_slot[0] | ((uint64_t)ts0_slot[1] << 32);
+		ts1 = (uint64_t)ts1_slot[0] | ((uint64_t)ts1_slot[1] << 32);
+		if (ts0 == 0ULL || ts1 < ts0) {
+			fail_errno(EIO,
+				   "invalid GPU memory benchmark timestamps (%llu -> %llu)",
+				   (unsigned long long)ts0,
+				   (unsigned long long)ts1);
+		}
+
+		delta_cyc = ts1 - ts0;
+		if (iter == 0U || delta_cyc < min_cyc)
+			min_cyc = delta_cyc;
+		if (iter == 0U || delta_cyc > max_cyc)
+			max_cyc = delta_cyc;
+	}
+
+	/* Stop early without reporting incomplete stats if interrupted by a signal. */
+	if (stop_requested)
+		return -1;
+
+	/* Format cycles per 64 bytes from the minimum cycle count. */
+	per64 = 0.0;
+	if (bytes > 0U)
+		per64 = (double)min_cyc / ((double)bytes / 64.0);
+
+	printf("gpu-scene: MEM display %s op %s bytes %u dst-offset %llu src-dst-delta 0x%llx min %llu max %llu cycles per64 %.1f\n",
+	       disp_str,
+	       op_name,
+	       bytes,
+	       (unsigned long long)dst_off,
+	       (unsigned long long)src_dst_delta,
+	       (unsigned long long)min_cyc,
+	       (unsigned long long)max_cyc,
+	       per64);
+	fflush(stdout);
+
+	/* Verify transferred bytes or fill words once on the CPU when requested. */
+	if (do_verify != 0) {
+		bad_off = 0U;
+		exp_word = 0U;
+		got_word = 0U;
+		verify_ret = 0;
+
+		if (op == GPU_SCENE_MEM_OP_FILL) {
+			snprintf(current_stage, sizeof(current_stage), "profile-mem %s fill %u verify", disp_str, bytes);
+			exp_word = fill_word;
+			verify_ret = mem_bench_verify_fill(dst_bo->pixels + dst_off,
+							   bytes,
+							   exp_word,
+							   chunk_buf,
+							   &bad_off,
+							   &got_word);
+		} else if (op == GPU_SCENE_MEM_OP_COPY || op == GPU_SCENE_MEM_OP_RECT) {
+			snprintf(current_stage, sizeof(current_stage), "profile-mem %s %s %u verify", disp_str, op_name, bytes);
+			verify_ret = mem_bench_verify_copy(dst_bo->pixels + dst_off,
+							   src_cached,
+							   bytes,
+							   chunk_buf,
+							   &bad_off,
+							   &exp_word,
+							   &got_word);
+		}
+
+		if (verify_ret != 0) {
+			printf("gpu-scene: MEM FAIL display %s op %s bytes %u dst-offset %llu offset 0x%x exp=0x%08x got=0x%08x\n",
+			       disp_str,
+			       op_name,
+			       bytes,
+			       (unsigned long long)dst_off,
+			       bad_off,
+			       exp_word,
+			       got_word);
+			fflush(stdout);
+			return -1;
+		}
+	}
+
+	/* Succeeded: all 5 iterations and optional CPU verification passed. */
+	return 0;
+}
+
+/* Measures GPU memory-path fill, copy, and rect cycles with display on and off. */
+static void
+run_gpu_profile_mem(void)
+{
+	static const uint32_t bench_sizes[5] = {
+		4096U,
+		16384U,
+		65536U,
+		262144U,
+		1228800U
+	};
+	static const uint64_t extra_dst_offsets[2] = {
+		64ULL,
+		4096ULL
+	};
+	static const uint64_t delta_shifts[3] = {
+		0ULL,
+		8192ULL,
+		65536ULL
+	};
+	struct ghci_caps_info caps_info;
+	struct scanout_buffer disp_buf;
+	struct ghci_buffer bo_a;
+	struct ghci_buffer bo_b;
+	struct ghci_buffer ts_buf;
+	struct ghci_buffer *src_bo;
+	struct ghci_buffer *dst_bo;
+	struct drm_mode_crtc crtc;
+	uint32_t *src_cached;
+	uint32_t *chunk_buf;
+	const char *disp_str;
+	uint64_t base_delta;
+	uint64_t rem;
+	uint64_t align_off;
+	uint32_t width;
+	uint32_t height;
+	uint32_t conn_id;
+	uint32_t word_count;
+	uint32_t case_seq;
+	uint32_t rows;
+	uint32_t rect_bytes;
+	uint32_t s;
+	uint32_t i;
+	int disp_pass;
+	int case_ret;
+	int any_failed;
+
+	width = active_kms.mode.hdisplay;
+	height = active_kms.mode.vdisplay;
+	src_cached = NULL;
+	chunk_buf = NULL;
+	any_failed = 0;
+	case_seq = 1U;
+
+	memset(&disp_buf, 0, sizeof(disp_buf));
+	memset(&bo_a, 0, sizeof(bo_a));
+	memset(&bo_b, 0, sizeof(bo_b));
+	memset(&ts_buf, 0, sizeof(ts_buf));
+
+	/* Verify GHCI driver capabilities and create a VM. */
+	snprintf(current_stage, sizeof(current_stage), "querying GHCI device");
+	query_ghci_device(&caps_info);
+
+	snprintf(current_stage, sizeof(current_stage), "creating GHCI VM");
+	ghci_vm_setup();
+
+	/* Allocate a scanout buffer for the display-on pass plus two 4 MiB data BOs and timestamp BO. */
+	snprintf(current_stage, sizeof(current_stage), "creating display scanout buffer");
+	ghci_scanout_create(&disp_buf, width, height);
+	fill_buffer_solid(&disp_buf, INITIAL_CLEAR_XRGB);
+
+	snprintf(current_stage, sizeof(current_stage), "creating memory benchmark buffers");
+	ghci_buffer_create(&bo_a, MEM_BENCH_BO_BYTES, 0U);
+	ghci_buffer_create(&bo_b, MEM_BENCH_BO_BYTES, 0U);
+	ghci_buffer_create(&ts_buf, MEM_BENCH_TS_BYTES, 0U);
+
+	/* Order src_bo below dst_bo so GPU address deltas are positive and non-overlapping. */
+	if (bo_a.gpu_addr <= bo_b.gpu_addr) {
+		src_bo = &bo_a;
+		dst_bo = &bo_b;
+	} else {
+		src_bo = &bo_b;
+		dst_bo = &bo_a;
+	}
+
+	/* Compute the dst_bo offset whose GPU address minus src_bo is a 2 MiB multiple. */
+	base_delta = dst_bo->gpu_addr - src_bo->gpu_addr;
+	rem = base_delta & (MEM_BENCH_DELTA_ALIGN - 1ULL);
+	align_off = (MEM_BENCH_DELTA_ALIGN - rem) & (MEM_BENCH_DELTA_ALIGN - 1ULL);
+	if ((align_off & 3ULL) != 0ULL ||
+	    align_off + delta_shifts[2] + (uint64_t)MEM_BENCH_MAX_BYTES > (uint64_t)MEM_BENCH_BO_BYTES) {
+		fail_errno(EINVAL, "cannot align memory benchmark buffer delta within 4 MiB BO");
+	}
+
+	/* Allocate cached host source and verification staging buffers. */
+	src_cached = malloc(MEM_BENCH_MAX_BYTES);
+	if (src_cached == NULL)
+		fail_errno(ENOMEM, "cannot allocate cached source reference buffer");
+
+	chunk_buf = malloc(MEM_BENCH_CHUNK_BYTES);
+	if (chunk_buf == NULL) {
+		free(src_cached);
+		fail_errno(ENOMEM, "cannot allocate cached verify chunk buffer");
+	}
+
+	/* Populate the source pattern once in cached memory and copy it linearly to src_bo. */
+	snprintf(current_stage, sizeof(current_stage), "initializing source pattern buffer");
+	word_count = MEM_BENCH_MAX_BYTES / 4U;
+	for (i = 0U; i < word_count; i++)
+		src_cached[i] = mem_bench_src_word(i);
+	memcpy(src_bo->pixels, src_cached, MEM_BENCH_MAX_BYTES);
+
+	/* Run the entire measurement suite with display scanout enabled, then with CRTC disabled. */
+	for (disp_pass = 0; disp_pass < 2 && !stop_requested; disp_pass++) {
+		conn_id = active_kms.connector_id;
+		memset(&crtc, 0, sizeof(crtc));
+		crtc.crtc_id = active_kms.crtc_id;
+
+		if (disp_pass == 0) {
+			disp_str = "on";
+			snprintf(current_stage, sizeof(current_stage), "enabling CRTC for display-on pass");
+			crtc.fb_id = disp_buf.fb_id;
+			crtc.x = 0U;
+			crtc.y = 0U;
+			crtc.set_connectors_ptr = (uint64_t)(uintptr_t)&conn_id;
+			crtc.count_connectors = 1U;
+			crtc.mode = active_kms.mode;
+			crtc.mode_valid = 1U;
+			must_drm_ioctl("DRM_IOCTL_MODE_SETCRTC(on)", DRM_IOCTL_MODE_SETCRTC, &crtc);
+		} else {
+			disp_str = "off";
+			snprintf(current_stage, sizeof(current_stage), "disabling CRTC for display-off pass");
+			crtc.fb_id = 0U;
+			crtc.set_connectors_ptr = 0ULL;
+			crtc.count_connectors = 0U;
+			crtc.mode_valid = 0U;
+			must_drm_ioctl("DRM_IOCTL_MODE_SETCRTC(off)", DRM_IOCTL_MODE_SETCRTC, &crtc);
+		}
+		active_kms.crtc_modified = 1;
+
+		/* Measure the barrier-only empty baseline first without subtracting it from later rows. */
+		case_ret = mem_bench_run_case(disp_str,
+					      GPU_SCENE_MEM_OP_EMPTY,
+					      0U,
+					      0U,
+					      0ULL,
+					      src_bo,
+					      dst_bo,
+					      &ts_buf,
+					      src_cached,
+					      chunk_buf,
+					      caps_info.invalidate_l2,
+					      0,
+					      case_seq++);
+		if (case_ret != 0)
+			any_failed = 1;
+
+		/* Measure fill across all five transfer sizes at dst-offset 0, verifying once per size. */
+		for (s = 0U; s < 5U && !stop_requested; s++) {
+			case_ret = mem_bench_run_case(disp_str,
+						      GPU_SCENE_MEM_OP_FILL,
+						      bench_sizes[s],
+						      0U,
+						      0ULL,
+						      src_bo,
+						      dst_bo,
+						      &ts_buf,
+						      src_cached,
+						      chunk_buf,
+						      caps_info.invalidate_l2,
+						      disp_pass == 0 ? 1 : 0,
+						      case_seq++);
+			if (case_ret != 0)
+				any_failed = 1;
+		}
+
+		/* Measure 1228800-byte fill at dst-offset 64 and 4096 bytes. */
+		for (i = 0U; i < 2U && !stop_requested; i++) {
+			case_ret = mem_bench_run_case(disp_str,
+						      GPU_SCENE_MEM_OP_FILL,
+						      MEM_BENCH_MAX_BYTES,
+						      0U,
+						      extra_dst_offsets[i],
+						      src_bo,
+						      dst_bo,
+						      &ts_buf,
+						      src_cached,
+						      chunk_buf,
+						      caps_info.invalidate_l2,
+						      disp_pass == 0 ? 1 : 0,
+						      case_seq++);
+			if (case_ret != 0)
+				any_failed = 1;
+		}
+
+		/* Measure copy across all five transfer sizes at dst-offset 0, verifying once per size. */
+		for (s = 0U; s < 5U && !stop_requested; s++) {
+			case_ret = mem_bench_run_case(disp_str,
+						      GPU_SCENE_MEM_OP_COPY,
+						      bench_sizes[s],
+						      0U,
+						      0ULL,
+						      src_bo,
+						      dst_bo,
+						      &ts_buf,
+						      src_cached,
+						      chunk_buf,
+						      caps_info.invalidate_l2,
+						      disp_pass == 0 ? 1 : 0,
+						      case_seq++);
+			if (case_ret != 0)
+				any_failed = 1;
+		}
+
+		/* Measure 1228800-byte copy at dst-offset 64 and 4096 bytes. */
+		for (i = 0U; i < 2U && !stop_requested; i++) {
+			case_ret = mem_bench_run_case(disp_str,
+						      GPU_SCENE_MEM_OP_COPY,
+						      MEM_BENCH_MAX_BYTES,
+						      0U,
+						      extra_dst_offsets[i],
+						      src_bo,
+						      dst_bo,
+						      &ts_buf,
+						      src_cached,
+						      chunk_buf,
+						      caps_info.invalidate_l2,
+						      disp_pass == 0 ? 1 : 0,
+						      case_seq++);
+			if (case_ret != 0)
+				any_failed = 1;
+		}
+
+		/* Measure 1228800-byte copy with src-dst GPU delta aligned to 2 MiB, +8192, and +65536. */
+		for (i = 0U; i < 3U && !stop_requested; i++) {
+			case_ret = mem_bench_run_case(disp_str,
+						      GPU_SCENE_MEM_OP_COPY,
+						      MEM_BENCH_MAX_BYTES,
+						      0U,
+						      align_off + delta_shifts[i],
+						      src_bo,
+						      dst_bo,
+						      &ts_buf,
+						      src_cached,
+						      chunk_buf,
+						      caps_info.invalidate_l2,
+						      disp_pass == 0 ? 1 : 0,
+						      case_seq++);
+			if (case_ret != 0)
+				any_failed = 1;
+		}
+
+		/* Measure rect (CMD_COPY_IMAGE, 640 px wide, pitch 2560) across the five target sizes. */
+		for (s = 0U; s < 5U && !stop_requested; s++) {
+			rows = (bench_sizes[s] + (MEM_BENCH_RECT_PITCH / 2U)) / MEM_BENCH_RECT_PITCH;
+			if (rows == 0U)
+				rows = 1U;
+			rect_bytes = rows * MEM_BENCH_RECT_PITCH;
+
+			case_ret = mem_bench_run_case(disp_str,
+						      GPU_SCENE_MEM_OP_RECT,
+						      rect_bytes,
+						      rows,
+						      0ULL,
+						      src_bo,
+						      dst_bo,
+						      &ts_buf,
+						      src_cached,
+						      chunk_buf,
+						      caps_info.invalidate_l2,
+						      disp_pass == 0 ? 1 : 0,
+						      case_seq++);
+			if (case_ret != 0)
+				any_failed = 1;
+		}
+	}
+
+	/* Restore the console CRTC before freeing the scanout and benchmark buffers. */
+	restore_crtc();
+	free(chunk_buf);
+	free(src_cached);
+	scanout_buffer_destroy(&disp_buf);
+	ghci_buffer_destroy(&ts_buf);
+	ghci_buffer_destroy(&bo_b);
+	ghci_buffer_destroy(&bo_a);
+	ghci_vm_teardown();
+
+	/* Exit with status 1 if interrupted or any CPU data verification failed. */
+	if (stop_requested || any_failed != 0) {
+		if (drm_fd >= 0) {
+			close(drm_fd);
+			drm_fd = -1;
+		}
+		exit(1);
+	}
+
+	/* Report overall memory profiling success. */
+	printf("gpu-scene: PASS profile-mem\n");
+	fflush(stdout);
+}
+
 /* Runs the GPU-rendered rotating 3D scene on GHCI scanout BOs. */
 static void
 run_gpu_3d_scene(
@@ -3530,6 +4176,7 @@ usage_exit(void)
 {
 	fprintf(stderr,
 		"usage: gpu-scene [-d DEVICE] [-n FRAMES] [-t SECONDS] [--profile] [--check-fast] [--gpu-mhz N] [--background=copy|draw] [--depth=auto|on|off] [--region=object|full] [--save FILE] [--hold] <pattern|cube|torus|texcube|texcube-smooth>\n"
+		"       gpu-scene [-d DEVICE] --profile-mem\n"
 		"  texcube-smooth: interpolation of four texels in the shader\n");
 	exit(1);
 }
@@ -3583,10 +4230,13 @@ parse_arguments(
 			if (errno != 0 || end == argv[i] || *end != '\0' || secs < 0.0)
 				usage_exit();
 			opts->max_seconds = secs;
+			opts->time_opt_set = 1;
 		} else if (strcmp(arg, "--profile") == 0) {
 			opts->profile = 1;
 		} else if (strcmp(arg, "--check-fast") == 0) {
 			opts->check_fast = 1;
+		} else if (strcmp(arg, "--profile-mem") == 0) {
+			opts->profile_mem = 1;
 		} else if (strcmp(arg, "--gpu-mhz") == 0) {
 			if (i + 1 >= argc)
 				usage_exit();
@@ -3595,12 +4245,14 @@ parse_arguments(
 			if (errno != 0 || end == argv[i] || *end != '\0' || !(mhz > 0.0 && mhz < 1000000000.0))
 				usage_exit();
 			opts->gpu_mhz = mhz;
+			opts->gpu_mhz_set = 1;
 		} else if (strncmp(arg, "--gpu-mhz=", 10) == 0) {
 			errno = 0;
 			mhz = strtod(arg + 10, &end);
 			if (errno != 0 || end == arg + 10 || *end != '\0' || !(mhz > 0.0 && mhz < 1000000000.0))
 				usage_exit();
 			opts->gpu_mhz = mhz;
+			opts->gpu_mhz_set = 1;
 		} else if (strcmp(arg, "--background") == 0 || strncmp(arg, "--background=", 13) == 0) {
 			if (strcmp(arg, "--background") == 0) {
 				if (i + 1 >= argc)
@@ -3616,6 +4268,7 @@ parse_arguments(
 			} else {
 				usage_exit();
 			}
+			opts->bg_opt_set = 1;
 		} else if (strcmp(arg, "--depth") == 0 || strncmp(arg, "--depth=", 8) == 0) {
 			if (strcmp(arg, "--depth") == 0) {
 				if (i + 1 >= argc)
@@ -3675,6 +4328,24 @@ parse_arguments(
 		} else {
 			usage_exit();
 		}
+	}
+
+	/* Validate --profile-mem independently: it takes no scene name or render options. */
+	if (opts->profile_mem != 0) {
+		if (opts->scene != SCENE_NONE ||
+		    opts->profile != 0 ||
+		    opts->check_fast != 0 ||
+		    opts->frames_set != 0 ||
+		    opts->time_opt_set != 0 ||
+		    opts->gpu_mhz_set != 0 ||
+		    opts->bg_opt_set != 0 ||
+		    opts->depth_opt_set != 0 ||
+		    opts->region_opt_set != 0 ||
+		    opts->save_path != NULL ||
+		    opts->hold_last != 0) {
+			usage_exit();
+		}
+		return;
 	}
 
 	/* Require exactly one scene name and reject incompatible option combinations. */

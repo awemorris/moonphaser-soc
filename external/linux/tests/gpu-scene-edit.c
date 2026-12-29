@@ -61,6 +61,7 @@ struct stream_scan {
 };
 
 static void writer_append(struct edit_writer *writer, const void *packet, uint32_t dwords);
+static void writer_emit_fill_buffer(struct edit_writer *writer, uint64_t dst_va, uint32_t size_bytes, uint32_t pattern_data);
 static void writer_emit_copy_buffer(struct edit_writer *writer, uint64_t src_va, uint64_t dst_va, uint32_t size_bytes);
 static void writer_emit_copy_image(struct edit_writer *writer, uint64_t src_va, uint64_t dst_va, uint32_t pitch_bytes, const struct gpu_scene_rect *rect);
 static void writer_emit_barrier(struct edit_writer *writer, uint32_t src_stage, uint32_t dst_stage, uint32_t flags);
@@ -104,6 +105,30 @@ gpu_scene_variant_name(
 		return "copy-object";
 	case GPU_SCENE_VARIANT_COPY_OBJECT_NO_DEPTH:
 		return "copy-object-no-depth";
+	default:
+		return "unknown";
+	}
+}
+
+/*
+ * Returns the canonical log name for one --profile-mem operation.
+ *
+ * Returns "unknown" when the enum value is outside the defined operations.
+ */
+const char *
+gpu_scene_mem_op_name(
+	enum gpu_scene_mem_op op)
+{
+	/* Map each defined memory operation to its fixed token name. */
+	switch (op) {
+	case GPU_SCENE_MEM_OP_EMPTY:
+		return "empty";
+	case GPU_SCENE_MEM_OP_FILL:
+		return "fill";
+	case GPU_SCENE_MEM_OP_COPY:
+		return "copy";
+	case GPU_SCENE_MEM_OP_RECT:
+		return "rect";
 	default:
 		return "unknown";
 	}
@@ -487,6 +512,170 @@ gpu_scene_build_copy_buffer_cmds(
 }
 
 /*
+ * Builds a standalone GPU buffer-fill command stream followed by a BLT flush
+ * barrier for initializing destination memory before timed copy checks.
+ *
+ * Returns the number of output dwords written, or 0 on error or overflow.
+ */
+uint32_t
+gpu_scene_build_fill_buffer_cmds(
+	uint32_t *out_dwords,
+	uint32_t max_dwords,
+	uint64_t dst_va,
+	uint32_t fill_bytes,
+	uint32_t pattern_data)
+{
+	struct edit_writer writer;
+
+	/* Validate output storage, destination alignment, and 4-byte aligned length. */
+	if (out_dwords == NULL || max_dwords == 0U)
+		return 0U;
+	if (dst_va == 0ULL || (dst_va & 3ULL) != 0ULL)
+		return 0U;
+	if (fill_bytes == 0U || (fill_bytes & 3U) != 0U)
+		return 0U;
+
+	/* Emit the buffer fill and a trailing BLT drain and cache flush barrier. */
+	writer.dwords = out_dwords;
+	writer.capacity = max_dwords;
+	writer.count = 0U;
+	writer.overflow = 0;
+
+	writer_emit_fill_buffer(&writer, dst_va, fill_bytes, pattern_data);
+	writer_emit_barrier(&writer,
+			    GHCI_STAGE_BLT,
+			    GHCI_STAGE_BLT,
+			    GHCI_BARRIER_FLAG_WAIT_IDLE |
+			    GHCI_BARRIER_FLAG_FLUSH_L1_DATA |
+			    GHCI_BARRIER_FLAG_FLUSH_L2);
+
+	/* Fail cleanly if the output buffer could not hold both packets. */
+	if (writer.overflow != 0)
+		return 0U;
+
+	/* Succeeded: return the emitted command dword count. */
+	return writer.count;
+}
+
+/*
+ * Builds one timed memory-path benchmark command stream bracketed by two
+ * BOTTOM timestamps with a BLT WAIT_IDLE barrier between the op and ts1.
+ *
+ * Returns the number of output dwords written, or 0 on invalid arguments or
+ * output buffer overflow.
+ */
+uint32_t
+gpu_scene_build_mem_bench_cmds(
+	uint32_t *out_dwords,
+	uint32_t max_dwords,
+	const struct gpu_scene_mem_params *params)
+{
+	struct edit_writer writer;
+	struct gpu_scene_rect rect;
+
+	/* Validate output storage, parameter block, and timestamp target addresses. */
+	if (out_dwords == NULL || max_dwords == 0U || params == NULL)
+		return 0U;
+	if ((uint32_t)params->op >= (uint32_t)GPU_SCENE_MEM_OP_COUNT)
+		return 0U;
+	if (params->ts0_va == 0ULL || params->ts1_va == 0ULL || params->ts0_va == params->ts1_va)
+		return 0U;
+	if ((params->ts0_va & 7ULL) != 0ULL || (params->ts1_va & 7ULL) != 0ULL)
+		return 0U;
+
+	/* Validate operation-specific addresses, alignment, and dimensions. */
+	if (params->op == GPU_SCENE_MEM_OP_FILL) {
+		if (params->dst_va == 0ULL || (params->dst_va & 3ULL) != 0ULL)
+			return 0U;
+		if (params->size_bytes == 0U || (params->size_bytes & 3U) != 0U)
+			return 0U;
+	} else if (params->op == GPU_SCENE_MEM_OP_COPY) {
+		if (params->src_va == 0ULL || params->dst_va == 0ULL)
+			return 0U;
+		if ((params->src_va & 3ULL) != 0ULL || (params->dst_va & 3ULL) != 0ULL)
+			return 0U;
+		if (params->size_bytes == 0U || (params->size_bytes & 3U) != 0U)
+			return 0U;
+	} else if (params->op == GPU_SCENE_MEM_OP_RECT) {
+		if (params->src_va == 0ULL || params->dst_va == 0ULL)
+			return 0U;
+		if ((params->src_va & 3ULL) != 0ULL || (params->dst_va & 3ULL) != 0ULL)
+			return 0U;
+		if (params->rect_pitch == 0U || (params->rect_pitch & 3U) != 0U)
+			return 0U;
+		if (params->rect_width == 0U || params->rect_height == 0U)
+			return 0U;
+		if (params->rect_width > 0xFFFFU || params->rect_height > 0xFFFFU)
+			return 0U;
+		if ((uint64_t)params->rect_width * 4ULL > (uint64_t)params->rect_pitch)
+			return 0U;
+	}
+
+	/* Prepare the bounded command writer over out_dwords. */
+	writer.dwords = out_dwords;
+	writer.capacity = max_dwords;
+	writer.count = 0U;
+	writer.overflow = 0;
+
+	/* Invalidate L2 before the first timestamp when the GPU exposes an L2 cache. */
+	if (params->invalidate_l2 != 0) {
+		writer_emit_barrier(&writer,
+				    GHCI_STAGE_BLT,
+				    GHCI_STAGE_BLT,
+				    GHCI_BARRIER_FLAG_WAIT_IDLE |
+				    GHCI_BARRIER_FLAG_INVAL_L2);
+	}
+
+	/* Write the start timestamp immediately before the measured operation. */
+	writer_emit_timestamp(&writer, params->ts0_va);
+
+	/* Emit the measured BLT operation, or nothing for the empty baseline. */
+	if (params->op == GPU_SCENE_MEM_OP_FILL) {
+		writer_emit_fill_buffer(&writer,
+					params->dst_va,
+					params->size_bytes,
+					params->fill_pattern);
+	} else if (params->op == GPU_SCENE_MEM_OP_COPY) {
+		writer_emit_copy_buffer(&writer,
+					params->src_va,
+					params->dst_va,
+					params->size_bytes);
+	} else if (params->op == GPU_SCENE_MEM_OP_RECT) {
+		rect.x = 0U;
+		rect.y = 0U;
+		rect.width = params->rect_width;
+		rect.height = params->rect_height;
+		writer_emit_copy_image(&writer,
+				       params->src_va,
+				       params->dst_va,
+				       params->rect_pitch,
+				       &rect);
+	}
+
+	/* Wait for BLT idle before recording the closing timestamp. */
+	writer_emit_barrier(&writer,
+			    GHCI_STAGE_BLT,
+			    GHCI_STAGE_BLT,
+			    GHCI_BARRIER_FLAG_WAIT_IDLE);
+	writer_emit_timestamp(&writer, params->ts1_va);
+
+	/* Flush caches after ts1 so CPU checks observe written data without skewing timing. */
+	writer_emit_barrier(&writer,
+			    GHCI_STAGE_BLT,
+			    GHCI_STAGE_BLT,
+			    GHCI_BARRIER_FLAG_WAIT_IDLE |
+			    GHCI_BARRIER_FLAG_FLUSH_L1_DATA |
+			    GHCI_BARRIER_FLAG_FLUSH_L2);
+
+	/* Fail cleanly if the output array overflowed. */
+	if (writer.overflow != 0)
+		return 0U;
+
+	/* Succeeded: return the emitted command dword count. */
+	return writer.count;
+}
+
+/*
  * Saves mutable render-pass attachment ops and PSO depth-stencil words from
  * the resource buffer, then patches them for the requested variant.
  *
@@ -692,6 +881,25 @@ writer_append(
 
 	memcpy(&writer->dwords[writer->count], packet, (size_t)dwords * sizeof(uint32_t));
 	writer->count += dwords;
+}
+
+/* Emits a 5-dword GHCI CMD_FILL_BUFFER packet filling memory with one 32-bit pattern. */
+static void
+writer_emit_fill_buffer(
+	struct edit_writer *writer,
+	uint64_t dst_va,
+	uint32_t size_bytes,
+	uint32_t pattern_data)
+{
+	GhciCmdFillBuffer pkt;
+
+	memset(&pkt, 0, sizeof(pkt));
+	pkt.header = GHCI_MAKE_HEADER(GHCI_CMD_FILL_BUFFER, 5U, 0U);
+	pkt.dst_va_lo = (uint32_t)dst_va;
+	pkt.dst_va_hi = (uint32_t)(dst_va >> 32);
+	pkt.size_bytes = size_bytes;
+	pkt.pattern_data = pattern_data;
+	writer_append(writer, &pkt, 5U);
 }
 
 /* Emits an 8-dword GHCI CMD_COPY_BUFFER packet between two GPU addresses. */
