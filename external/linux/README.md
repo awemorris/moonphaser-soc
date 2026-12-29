@@ -174,10 +174,10 @@ needs the rights of root, as the driver lets only root submit commands to a GPU
 with no memory protection.
 
 They also have `/bin/gpu-scene` (`tests/gpu-scene.c`,
-`tests/gpu-scene-render.c`, and `tests/gpu-scene-ref.c`), which opens
-`/dev/dri/card0`, chooses the preferred mode of the connected output, drives
-double-buffered page flips, and restores the original CRTC configuration on
-exit or on `SIGINT`/`SIGTERM`:
+`tests/gpu-scene-render.c`, `tests/gpu-scene-edit.c`, and
+`tests/gpu-scene-ref.c`), which opens `/dev/dri/card0`, chooses the preferred
+mode of the connected output, drives double-buffered page flips, and restores
+the original CRTC configuration on exit or on `SIGINT`/`SIGTERM`:
 
 ```sh
 gpu-scene pattern                          # pure KMS dumb-buffer test pattern
@@ -185,6 +185,8 @@ gpu-scene cube -n 120                      # GPU-rendered rotating 6-color cube
 gpu-scene torus -t 10 --save /tmp/out.ppm  # GPU-rendered smooth-shaded torus
 gpu-scene texcube -n 120                   # rotating textured cube (nearest texl)
 gpu-scene texcube-smooth -n 120            # rotating textured cube (interpolation of four texels in the shader)
+gpu-scene --background=draw texcube -n 120 # redraw background quad each frame instead of copying
+gpu-scene --profile -n 20 texcube          # measure per-stage timing across seven variants
 ```
 
 `pattern` uses only standard DRM/KMS dumb buffers and page-flip ioctls (no GHCI
@@ -201,15 +203,61 @@ the same rotation path as `cube`: `texcube` samples one texel with `texl`
 texels in the shader using clamped integer `texf` lookups.
 
 Common options are `-d DEVICE` (default `/dev/dri/card0`), `-n FRAMES` (`0`
-runs until stopped), `-t SECONDS`, `--save FILE` (writes the last frame as
-binary P6 PPM) and `--hold` (keeps the last frame displayed until stopped).
-Each run prints `gpu-scene: SHOWING <scene> <W>x<H>` after the first flip
+runs until stopped; default `20` with `--profile`), `-t SECONDS`,
+`--background=copy|draw` (default `copy`), `--profile`, `--gpu-mhz N`,
+`--save FILE` (writes the last frame as binary P6 PPM) and `--hold` (keeps the
+last frame displayed until stopped).  For 3D scenes, `--background=copy` renders
+the background gradient once on the GPU into color buffer 0, copies it into a
+dedicated background buffer with the same row pitch, and then replaces each
+frame's color clear and background draw with `CMD_COPY_BUFFER` plus a BLT
+barrier before `CMD_BEGIN_RENDER_PASS`; if allocating the background buffer
+fails, `gpu-scene` exits with an error instead of falling back to `draw`.
+`--background=draw` submits the original unedited command stream with full-screen
+background rendering every frame.
+
+Each normal run prints `gpu-scene: SHOWING <scene> <W>x<H>` after the first flip
 event, progress every five seconds
 (`gpu-scene: <scene> frame N, F fps, gpu G ms`), and
 `gpu-scene: PASS <scene> N frames` after verifying non-background pixels on the
 first and last frames, or one error line and status 1.  For `texcube-smooth`,
-output lines print `texcube-smooth (interpolation of four texels in the shader)`
-as `<scene>`.  All waits are capped at ten seconds.
+normal output lines print
+`texcube-smooth (interpolation of four texels in the shader)` as `<scene>`.
+All waits are capped at ten seconds.
+
+With `--profile`, `gpu-scene` fixes the rotation at the scene's starting angle
+and runs seven packet variants in order (`full`, `clears`, `background`,
+`object`, `no-color-clear`, `no-depth`, and `copy-background`) on `cube`,
+`torus`, `texcube`, or `texcube-smooth`.  For each variant it first times `N`
+frames (`-n FRAMES`, default `20`) without timestamps from submit to GPU
+completion (still page-flipping each frame, with flip wait excluded from wall
+time), then renders three additional frames with five `CMD_WRITE_TIMESTAMP`
+(`BOTTOM`) stamps (frame start, after `CMD_BEGIN_RENDER_PASS`, after the
+background draw slot, before `CMD_END_RENDER_PASS`, and after the final barrier)
+and reports the last frame's intervals.  Cycles are converted to milliseconds
+using `--gpu-mhz N` if given, otherwise the queried device `timestamp_hz` or
+`gclk_hz`, or `200 MHz` if neither is reported (printed once as
+`gpu-scene: clock <MHz> MHz (<source>)`).  Each variant prints one line using
+the single-token scene name:
+
+```text
+gpu-scene: PROFILE <scene> <variant> frames N wall-avg A ms wall-min M ms gpu-total T ms clears C background B object O flush F
+```
+
+`wall-avg` and `wall-min` are the average and minimum host submit-to-completion
+times across the `N` untimestamped frames; `gpu-total`, `clears`, `background`,
+`object`, and `flush` are GPU timestamp intervals in milliseconds (`clears`
+includes `CMD_COPY_BUFFER` and its barrier in `copy-background`).  For
+`no-color-clear` and `copy-background`, the last frame is compared
+pixel-for-pixel against a cached CPU copy of `full` and prints:
+
+```text
+gpu-scene: PROFILE <scene> <variant> picture same|differs N
+```
+
+If any pixels differ, up to four mismatch coordinates with expected and actual
+values are printed, the remaining variants still run, and `gpu-scene` exits with
+status 1 without printing `PASS`.  Otherwise it prints
+`gpu-scene: PASS profile <scene>` and exits with status 0.
 
 Before printing `PASS`, `texcube` and `texcube-smooth` compare the last
 rendered framebuffer against an independent analytical ray-cube CPU reference
@@ -384,8 +432,9 @@ Publish the archive of the same build at the same place as the image.
   of its own;
 - with `GPU=1`, builds `gpu-check` and `gpu-scene` (and includes both in the
   compressed-instruction check), runs the host textured-cube reference and
-  comparator tests (`tests/test-gpu-scene-ref.c`), and checks the kernel with
-  the GPU's driver instead of the one without it;
+  comparator tests (`tests/test-gpu-scene-ref.c`) and the host `gpu-scene`
+  packet-editing and GHCI validator checks (`tests/test-checks.sh`), and checks
+  the kernel with the GPU's driver instead of the one without it;
 - compares the `.config` of the kernel and of busybox with their fragments;
 - tries the addresses and memory types of page table entries with the uncached
   alias, with the functions of the patched headers compiled for the host;
