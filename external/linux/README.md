@@ -40,6 +40,9 @@ make -C external/linux -j4 check   # the same, then the tests on the host
 | `test-modules` | `linux-test/lib/test_riscv_uncached_alias.ko`, from a kernel built with `linux-patches/test.config` too |
 | `musl` | musl in `musl/` |
 | `runtime` | the compiler runtime, `runtime/libmp1rt.a`, and `bin/mp1-linux-cc` |
+| `musl-shared` | shared musl sysroot in `musl-shared/` (`usr/include/`, `usr/lib/`, `lib/ld-musl-riscv64.so.1`) |
+| `runtime-shared` | the PIC compiler runtime, `runtime-shared/libmp1rt-pic.a`, and `bin/mp1-linux-cc-shared` |
+| `headers` | the userland kernel headers in `linux-headers/` |
 | `busybox` | `busybox/busybox` |
 | `rootfs` | `rootfs.cpio.gz` |
 | `dtb` | `card/mp1.dtb` |
@@ -64,6 +67,21 @@ build/linux/bin/mp1-linux-cc -O2 -o hello hello.c
 `mp1-linux-cc` is the cross gcc for `rv64imafd_zicsr_zifencei`, linking
 statically with musl and with a compiler runtime compiled from the sources of
 `external/zedBSD` in place of `libgcc`.  It compiles C only.
+
+For dynamically linked programs and shared libraries, build `musl-shared` and
+`runtime-shared` (neither is called from `all` or `card`) and use
+`mp1-linux-cc-shared`, which compiles C only and supports `-shared`, PIE (the
+default), `-no-pie`, `-static` and `-static-pie`:
+
+```sh
+build/linux/bin/mp1-linux-cc-shared -O2 -fPIC -shared -Wl,-soname,libfoo.so -o libfoo.so foo.c
+build/linux/bin/mp1-linux-cc-shared -O2 -o app app.c -L. -lfoo
+```
+
+Programs that need a larger default thread stack than musl's 128 KiB pass
+`-Wl,-z,stack-size=N` when linking.  On the board, install
+`musl-shared/usr/lib/libc.so` at `/usr/lib/libc.so` and
+`/lib/ld-musl-riscv64.so.1` as a symlink to `../usr/lib/libc.so`.
 
 The configuration of the kernel is `linux-patches/mp1.config`, the whole of
 what is chosen: the build makes `.config` from it with `allnoconfig` and stops

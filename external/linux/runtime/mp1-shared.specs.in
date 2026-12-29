@@ -1,0 +1,43 @@
+# Moonphaser SoC
+# Copyright (C) 2026 Awe Morris
+#
+# SPDX-License-Identifier: Zlib
+
+# The specs of gcc for mp1-linux-cc-shared: the headers and libraries of the
+# shared musl sysroot, the PIC compiler runtime in place of libgcc, and the
+# dynamic linker of musl.  The host's libgcc, crtbegin*.o and crtend*.o have
+# compressed instructions and are not used.  One wrapper handles -shared, PIE
+# (the default), -no-pie, -static and -static-pie.  The form is that of the
+# specs of the musl-gcc wrapper of musl.
+
+%rename cpp_options old_cpp_options
+
+*cpp_options:
+-nostdinc -isystem @MUSL@/usr/include -isystem include%s %(old_cpp_options)
+
+*cc1:
+%(cc1_cpu) -nostdinc -isystem @MUSL@/usr/include -isystem include%s
+
+*link_libgcc:
+-L@MUSL@/usr/lib
+
+*libgcc:
+@RTLIB@
+
+*startfile:
+%{!shared:%{static:@MUSL@/usr/lib/crt1.o;static-pie:@MUSL@/usr/lib/rcrt1.o;no-pie:@MUSL@/usr/lib/crt1.o;:@MUSL@/usr/lib/Scrt1.o}} @MUSL@/usr/lib/crti.o
+
+*esp_link:
+
+
+*esp_options:
+
+
+*esp_cpp_options:
+
+
+*endfile:
+@MUSL@/usr/lib/crtn.o
+
+*link:
+-nostdlib -m elf64lriscv --no-relax %{!shared:%{!static:%{!static-pie:-dynamic-linker /lib/ld-musl-riscv64.so.1}}} %{shared:-shared} %{static:-static} %{static-pie:-static -pie --no-dynamic-linker} %{rdynamic:-export-dynamic}
