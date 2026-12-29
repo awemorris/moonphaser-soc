@@ -162,6 +162,7 @@ gpu_scene_fill_tex_resources(
 	const struct gpu_scene_layout *layout)
 {
 	GhciPipelineState pso_tex;
+	GhciPipelineState pso_tex_smooth;
 	GhciTextureDescriptor tex_descs[GPU_SCENE_TEX_FACES];
 	GhciSamplerDescriptor samp_desc;
 	struct gpu_scene_vertex texcube_verts[GPU_SCENE_CUBE_VERTICES];
@@ -171,13 +172,21 @@ gpu_scene_fill_tex_resources(
 	if (res_cpu == NULL || layout == NULL || res_bytes < GPU_SCENE_RES_SIZE)
 		return -1;
 
-	/* Copy pre-assembled vertex and nearest-sampling fragment shaders. */
+	/* Copy pre-assembled vertex and textured fragment shaders. */
 	memcpy(res_cpu + GPU_SCENE_OFF_TEX_VS, gpu_scene_tex_vs_words, sizeof(gpu_scene_tex_vs_words));
 	memcpy(res_cpu + GPU_SCENE_OFF_TEX_FS, gpu_scene_tex_fs_words, sizeof(gpu_scene_tex_fs_words));
+	memcpy(res_cpu + GPU_SCENE_OFF_TEX_SMOOTH_FS,
+	       gpu_scene_tex_smooth_fs_words,
+	       sizeof(gpu_scene_tex_smooth_fs_words));
 
-	/* Build the graphics pipeline state object for nearest-sampled texcube. */
+	/* Build pipeline state objects for nearest and 4-texel shader interpolation. */
 	init_tex_pipeline_state(&pso_tex, layout, GPU_SCENE_OFF_TEX_FS, GPU_SCENE_TEX_FS_REGS);
+	init_tex_pipeline_state(&pso_tex_smooth,
+				layout,
+				GPU_SCENE_OFF_TEX_SMOOTH_FS,
+				GPU_SCENE_TEX_SMOOTH_FS_REGS);
 	memcpy(res_cpu + GPU_SCENE_OFF_PSO_TEX, &pso_tex, sizeof(pso_tex));
+	memcpy(res_cpu + GPU_SCENE_OFF_PSO_TEX_SMOOTH, &pso_tex_smooth, sizeof(pso_tex_smooth));
 
 	/* Populate six 32-byte texture descriptors and one 16-byte sampler descriptor. */
 	init_tex_descriptors(tex_descs, layout);
@@ -277,6 +286,39 @@ gpu_scene_build_texcube_cmds(
 					 angle_x,
 					 angle_y,
 					 GPU_SCENE_OFF_PSO_TEX);
+	if (count == 0U)
+		return 0U;
+
+	/* Succeeded: return the emitted command dword count. */
+	return count;
+}
+
+/*
+ * Builds one frame's GHCI command stream for texcube-smooth, which performs
+ * interpolation of four texels in the shader.
+ *
+ * Returns the number of 32-bit command dwords written, or 0 on error or
+ * insufficient output buffer capacity.
+ */
+uint32_t
+gpu_scene_build_texcube_smooth_cmds(
+	uint32_t *out_dwords,
+	uint32_t max_dwords,
+	const struct gpu_scene_layout *layout,
+	uint32_t target_index,
+	float angle_x,
+	float angle_y)
+{
+	uint32_t count;
+
+	/* Emit the textured cube frame referencing the 4-texel shader PSO. */
+	count = build_texcube_frame_cmds(out_dwords,
+					 max_dwords,
+					 layout,
+					 target_index,
+					 angle_x,
+					 angle_y,
+					 GPU_SCENE_OFF_PSO_TEX_SMOOTH);
 	if (count == 0U)
 		return 0U;
 

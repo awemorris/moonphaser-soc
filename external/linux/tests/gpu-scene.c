@@ -9,7 +9,7 @@
  * Display and 3D scene program for Linux KMS and the GHCI GPU driver, written
  * directly against the kernel DRM/KMS and GHCI ioctl headers without libdrm.
  *
- *     gpu-scene [options] <pattern|cube|torus|texcube>
+ *     gpu-scene [options] <pattern|cube|torus|texcube|texcube-smooth>
  *
  * Options:
  *     -d DEVICE       DRM card device (default /dev/dri/card0)
@@ -19,7 +19,8 @@
  *     --hold          keep the last frame displayed until stopped
  *
  * The pattern scene uses only standard KMS dumb buffers and page flips so that
- * it works on any KMS driver.
+ * it works on any KMS driver.  texcube-smooth performs interpolation of four
+ * texels in the shader.
  */
 
 #include <errno.h>
@@ -77,7 +78,8 @@ enum scene_kind {
 	SCENE_PATTERN,
 	SCENE_CUBE,
 	SCENE_TORUS,
-	SCENE_TEXCUBE
+	SCENE_TEXCUBE,
+	SCENE_TEXCUBE_SMOOTH
 };
 
 /*
@@ -299,6 +301,8 @@ scene_name(
 		return "torus";
 	if (kind == SCENE_TEXCUBE)
 		return "texcube";
+	if (kind == SCENE_TEXCUBE_SMOOTH)
+		return "texcube-smooth (interpolation of four texels in the shader)";
 
 	/* Return a placeholder for an unset scene kind. */
 	return "unknown";
@@ -1479,10 +1483,12 @@ run_gpu_3d_scene(
 	int fill_ret;
 	int cmp_ret;
 	int is_tex;
+	int is_smooth;
 	uint32_t i;
 
 	name = scene_name(opts->scene);
-	is_tex = (opts->scene == SCENE_TEXCUBE);
+	is_smooth = (opts->scene == SCENE_TEXCUBE_SMOOTH);
+	is_tex = (opts->scene == SCENE_TEXCUBE || is_smooth != 0);
 	width = active_kms.mode.hdisplay;
 	height = active_kms.mode.vdisplay;
 	memset(color_bufs, 0, sizeof(color_bufs));
@@ -1601,6 +1607,15 @@ run_gpu_3d_scene(
 								  back,
 								  angle_x,
 								  angle_y);
+		} else if (opts->scene == SCENE_TEXCUBE_SMOOTH) {
+			angle_x = CUBE_START_AX + (float)frames_done * CUBE_STEP_AX;
+			angle_y = CUBE_START_AY + (float)frames_done * CUBE_STEP_AY;
+			cmd_dwords = gpu_scene_build_texcube_smooth_cmds(cmds,
+									 GPU_SCENE_MAX_CMD_DWORDS,
+									 &layout,
+									 back,
+									 angle_x,
+									 angle_y);
 		} else {
 			angle_x = CUBE_START_AX + (float)frames_done * CUBE_STEP_AX;
 			angle_y = CUBE_START_AY + (float)frames_done * CUBE_STEP_AY;
@@ -1712,7 +1727,7 @@ run_gpu_3d_scene(
 						    color_bufs[front].pitch,
 						    last_angle_x,
 						    last_angle_y,
-						    0,
+						    is_smooth,
 						    &cmp_res);
 		if (cmp_ret != 0)
 			fail_errno(ENOMEM, "CPU reference comparison failed");
@@ -1933,7 +1948,8 @@ static void
 usage_exit(void)
 {
 	fprintf(stderr,
-		"usage: gpu-scene [-d DEVICE] [-n FRAMES] [-t SECONDS] [--save FILE] [--hold] <pattern|cube|torus|texcube>\n");
+		"usage: gpu-scene [-d DEVICE] [-n FRAMES] [-t SECONDS] [--save FILE] [--hold] <pattern|cube|torus|texcube|texcube-smooth>\n"
+		"  texcube-smooth: interpolation of four texels in the shader\n");
 	exit(1);
 }
 
@@ -1995,6 +2011,8 @@ parse_arguments(
 				opts->scene = SCENE_TORUS;
 			} else if (strcmp(arg, "texcube") == 0) {
 				opts->scene = SCENE_TEXCUBE;
+			} else if (strcmp(arg, "texcube-smooth") == 0) {
+				opts->scene = SCENE_TEXCUBE_SMOOTH;
 			} else {
 				usage_exit();
 			}
