@@ -16,6 +16,7 @@
 #include <string.h>
 
 #include "ghci_cmd.h"
+#include "gpu-scene-ref.h"
 #include "gpu-scene-render.h"
 #include "gpu-scene-shaders.h"
 
@@ -31,6 +32,12 @@
 #define LIGHT_DIFFUSE		0.72f
 #define CONST_COUNT_DWORDS	21U
 #define BG_DIFF_THRESHOLD	16
+#define TEX_SWIZZLE_RGBA	((2U << 0) | (3U << 3) | (4U << 6) | (5U << 9))
+#define SAMP_ADDR_CLAMP_EDGE	2U
+#define TEX_DESC_STRIDE_BYTES	32U
+#define TEX_DESC_TABLE_16B	2U
+#define SAMP_DESC_TABLE_16B	1U
+#define CUBE_FACE_VERTICES	6U
 
 /*
  * Growable command-packet buffer writing into caller-owned storage.
@@ -53,21 +60,30 @@ static void cmd_emit_scissor(struct cmd_writer *writer, uint32_t width, uint32_t
 static void cmd_emit_bind_pipeline(struct cmd_writer *writer, uint64_t pso_va);
 static void cmd_emit_bind_vb0(struct cmd_writer *writer, uint64_t vb_va, uint32_t size_bytes, uint32_t stride_bytes);
 static void cmd_emit_bind_ib_u16(struct cmd_writer *writer, uint64_t ib_va);
+static void cmd_emit_bind_desc_table(struct cmd_writer *writer, uint64_t table_va, uint16_t set_index, uint16_t table_size_16b, uint16_t flags);
 static void cmd_emit_load_const(struct cmd_writer *writer, uint32_t offset_dwords, const uint32_t *data, uint32_t count_dwords);
 static void cmd_emit_begin_rp(struct cmd_writer *writer, const struct gpu_scene_layout *layout, uint32_t target_index);
 static void cmd_emit_draw(struct cmd_writer *writer, uint32_t vertex_count);
+static void cmd_emit_draw_first(struct cmd_writer *writer, uint32_t vertex_count, uint32_t first_vertex);
 static void cmd_emit_draw_indexed(struct cmd_writer *writer, uint32_t index_count);
 static void cmd_emit_end_rp(struct cmd_writer *writer);
 static void init_pipeline_state(GhciPipelineState *pso, const struct gpu_scene_layout *layout, int enable_depth, int enable_cull);
+static void init_tex_pipeline_state(GhciPipelineState *pso, const struct gpu_scene_layout *layout, uint64_t fs_offset, uint32_t fs_regs);
+static void init_tex_descriptors(GhciTextureDescriptor descs[GPU_SCENE_TEX_FACES], const struct gpu_scene_layout *layout);
+static void init_sampler_descriptor(GhciSamplerDescriptor *samp);
 static void init_render_pass_desc(GhciRenderPassDesc *rp, const struct gpu_scene_layout *layout, uint32_t target_index);
 static void set_vertex(struct gpu_scene_vertex *vtx, float px, float py, float pz, float pw, float nx, float ny, float nz, float cr, float cg, float cb);
 static void fill_background_vertices(struct gpu_scene_vertex *verts);
 static void write_cube_face(struct gpu_scene_vertex *out, const float corners[4][3], const float normal[3], const float color[3]);
+static void write_texcube_face(struct gpu_scene_vertex *out, const float corners[4][3], const float normal[3]);
 static void fill_cube_vertices(struct gpu_scene_vertex *verts);
+static void fill_texcube_vertices(struct gpu_scene_vertex *verts);
 static void fill_torus_mesh(struct gpu_scene_vertex *verts, uint16_t *indices);
 static uint32_t build_3d_frame_cmds(uint32_t *out_dwords, uint32_t max_dwords, const struct gpu_scene_layout *layout, uint32_t target_index, float angle_x, float angle_y, int use_torus);
+static uint32_t build_texcube_frame_cmds(uint32_t *out_dwords, uint32_t max_dwords, const struct gpu_scene_layout *layout, uint32_t target_index, float angle_x, float angle_y, uint64_t pso_offset);
 static void build_bg_constants(uint32_t out_const[CONST_COUNT_DWORDS]);
 static void build_3d_constants(uint32_t out_const[CONST_COUNT_DWORDS], float aspect, float angle_x, float angle_y);
+static void build_3d_constants_lit(uint32_t out_const[CONST_COUNT_DWORDS], float aspect, float angle_x, float angle_y, float ambient, float diffuse);
 static int abs_diff_int(int a, int b);
 
 /*
@@ -131,6 +147,59 @@ gpu_scene_fill_resources(
 }
 
 /*
+ * Populates the textured-cube shaders, PSOs, texture and sampler descriptors,
+ * UV vertex buffer, and six 64x64 RGBA8 face textures inside the upper half
+ * of the resource buffer.
+ *
+ * Callers must call gpu_scene_fill_resources first so shared background and
+ * render pass descriptors are initialized.  Returns 0 on success or -1 on
+ * invalid arguments.
+ */
+int
+gpu_scene_fill_tex_resources(
+	uint8_t *res_cpu,
+	size_t res_bytes,
+	const struct gpu_scene_layout *layout)
+{
+	GhciPipelineState pso_tex;
+	GhciTextureDescriptor tex_descs[GPU_SCENE_TEX_FACES];
+	GhciSamplerDescriptor samp_desc;
+	struct gpu_scene_vertex texcube_verts[GPU_SCENE_CUBE_VERTICES];
+	int ret;
+
+	/* Refuse an undersized resource buffer before touching memory. */
+	if (res_cpu == NULL || layout == NULL || res_bytes < GPU_SCENE_RES_SIZE)
+		return -1;
+
+	/* Copy pre-assembled vertex and nearest-sampling fragment shaders. */
+	memcpy(res_cpu + GPU_SCENE_OFF_TEX_VS, gpu_scene_tex_vs_words, sizeof(gpu_scene_tex_vs_words));
+	memcpy(res_cpu + GPU_SCENE_OFF_TEX_FS, gpu_scene_tex_fs_words, sizeof(gpu_scene_tex_fs_words));
+
+	/* Build the graphics pipeline state object for nearest-sampled texcube. */
+	init_tex_pipeline_state(&pso_tex, layout, GPU_SCENE_OFF_TEX_FS, GPU_SCENE_TEX_FS_REGS);
+	memcpy(res_cpu + GPU_SCENE_OFF_PSO_TEX, &pso_tex, sizeof(pso_tex));
+
+	/* Populate six 32-byte texture descriptors and one 16-byte sampler descriptor. */
+	init_tex_descriptors(tex_descs, layout);
+	memcpy(res_cpu + GPU_SCENE_OFF_TEX_DESC, tex_descs, sizeof(tex_descs));
+
+	init_sampler_descriptor(&samp_desc);
+	memcpy(res_cpu + GPU_SCENE_OFF_SAMP_DESC, &samp_desc, sizeof(samp_desc));
+
+	/* Build the 36 cube vertices carrying face UVs in col.xy. */
+	fill_texcube_vertices(texcube_verts);
+	memcpy(res_cpu + GPU_SCENE_OFF_VB_TEXCUBE, texcube_verts, sizeof(texcube_verts));
+
+	/* Generate all six 64x64 linear RGBA8 face textures in memory. */
+	ret = gpu_scene_fill_all_textures(res_cpu + GPU_SCENE_OFF_TEX_BASE, GPU_SCENE_TEX_ALL_BYTES);
+	if (ret != 0)
+		return -1;
+
+	/* Succeeded: all textured-cube GPU resources are populated. */
+	return 0;
+}
+
+/*
  * Builds one frame's GHCI command stream for the rotating 3D cube scene.
  *
  * Returns the number of 32-bit command dwords written, or 0 on error or
@@ -175,6 +244,39 @@ gpu_scene_build_torus_cmds(
 
 	/* Emit the indexed torus command stream using the shared 3D frame builder. */
 	count = build_3d_frame_cmds(out_dwords, max_dwords, layout, target_index, angle_x, angle_y, 1);
+	if (count == 0U)
+		return 0U;
+
+	/* Succeeded: return the emitted command dword count. */
+	return count;
+}
+
+/*
+ * Builds one frame's GHCI command stream for the nearest-sampled textured
+ * cube scene (texcube).
+ *
+ * Returns the number of 32-bit command dwords written, or 0 on error or
+ * insufficient output buffer capacity.
+ */
+uint32_t
+gpu_scene_build_texcube_cmds(
+	uint32_t *out_dwords,
+	uint32_t max_dwords,
+	const struct gpu_scene_layout *layout,
+	uint32_t target_index,
+	float angle_x,
+	float angle_y)
+{
+	uint32_t count;
+
+	/* Emit the textured cube frame referencing the nearest-sampling PSO. */
+	count = build_texcube_frame_cmds(out_dwords,
+					 max_dwords,
+					 layout,
+					 target_index,
+					 angle_x,
+					 angle_y,
+					 GPU_SCENE_OFF_PSO_TEX);
 	if (count == 0U)
 		return 0U;
 
@@ -384,6 +486,26 @@ cmd_emit_bind_ib_u16(
 	cmd_append(writer, &pkt, 4U);
 }
 
+/* Emits a GHCI CMD_BIND_DESCRIPTOR_TABLE packet for texture or sampler tables. */
+static void
+cmd_emit_bind_desc_table(
+	struct cmd_writer *writer,
+	uint64_t table_va,
+	uint16_t set_index,
+	uint16_t table_size_16b,
+	uint16_t flags)
+{
+	GhciCmdBindDescriptorTable pkt;
+
+	memset(&pkt, 0, sizeof(pkt));
+	pkt.header = GHCI_MAKE_HEADER(GHCI_CMD_BIND_DESCRIPTOR_TABLE, 4U, flags);
+	pkt.table_va_lo = (uint32_t)table_va;
+	pkt.table_va_hi = (uint32_t)(table_va >> 32);
+	pkt.set_index = set_index;
+	pkt.table_size_16b = table_size_16b;
+	cmd_append(writer, &pkt, 4U);
+}
+
 /* Emits a GHCI CMD_LOAD_CONST packet writing dwords into the constant bank. */
 static void
 cmd_emit_load_const(
@@ -435,11 +557,21 @@ cmd_emit_begin_rp(
 	cmd_append(writer, &pkt, 10U);
 }
 
-/* Emits a non-indexed GHCI CMD_DRAW packet. */
+/* Emits a non-indexed GHCI CMD_DRAW packet starting at vertex 0. */
 static void
 cmd_emit_draw(
 	struct cmd_writer *writer,
 	uint32_t vertex_count)
+{
+	cmd_emit_draw_first(writer, vertex_count, 0U);
+}
+
+/* Emits a non-indexed GHCI CMD_DRAW packet starting at first_vertex. */
+static void
+cmd_emit_draw_first(
+	struct cmd_writer *writer,
+	uint32_t vertex_count,
+	uint32_t first_vertex)
 {
 	GhciCmdDraw pkt;
 
@@ -447,7 +579,7 @@ cmd_emit_draw(
 	pkt.header = GHCI_MAKE_HEADER(GHCI_CMD_DRAW, 5U, 0U);
 	pkt.vertex_count = vertex_count;
 	pkt.instance_count = 1U;
-	pkt.first_vertex = 0U;
+	pkt.first_vertex = first_vertex;
 	pkt.first_instance = 0U;
 	cmd_append(writer, &pkt, 5U);
 }
@@ -531,6 +663,74 @@ init_pipeline_state(
 						   0U,
 						   GHCI_VERTEX_INPUT_RATE_VERTEX,
 						   32U);
+}
+
+/* Initializes one 128-byte GhciPipelineState for textured-cube rendering. */
+static void
+init_tex_pipeline_state(
+	GhciPipelineState *pso,
+	const struct gpu_scene_layout *layout,
+	uint64_t fs_offset,
+	uint32_t fs_regs)
+{
+	init_pipeline_state(pso, layout, layout->depth_format != 0, layout->use_backface_cull);
+	pso->vs_code_va = layout->res_va + GPU_SCENE_OFF_TEX_VS;
+	pso->fs_code_va = layout->res_va + fs_offset;
+	pso->shader_resource_limits = GPU_SCENE_TEX_VS_REGS |
+				      (fs_regs << 8) |
+				      (GPU_SCENE_TEX_VARYING_VEC4 << 24);
+}
+
+/* Initializes the six 32-byte linear RGBA8 64x64 texture descriptors. */
+static void
+init_tex_descriptors(
+	GhciTextureDescriptor descs[GPU_SCENE_TEX_FACES],
+	const struct gpu_scene_layout *layout)
+{
+	uint32_t face;
+
+	memset(descs, 0, sizeof(GhciTextureDescriptor) * GPU_SCENE_TEX_FACES);
+
+	/* Populate each 32-byte face descriptor with reserved fields left 0. */
+	for (face = 0U; face < GPU_SCENE_TEX_FACES; face++) {
+		descs[face].base_address = layout->res_va +
+					   GPU_SCENE_OFF_TEX_BASE +
+					   (uint64_t)face * GPU_SCENE_TEX_BYTES;
+		descs[face].width = (uint16_t)GPU_SCENE_TEX_SIZE;
+		descs[face].height = (uint16_t)GPU_SCENE_TEX_SIZE;
+		descs[face].depth = 1U;
+		descs[face].format = GHCI_FMT_R8G8B8A8_UNORM;
+		descs[face].mip_levels = 1U;
+		descs[face].row_pitch_bytes = GPU_SCENE_TEX_PITCH;
+		descs[face].slice_pitch_bytes = 0U;
+		descs[face].sample_count = 1U;
+		descs[face].dimension = GHCI_TEX_DIM_2D;
+		descs[face].flags = 0U;
+		descs[face].component_swizzle = TEX_SWIZZLE_RGBA;
+	}
+}
+
+/* Initializes one 16-byte nearest ClampToEdge sampler descriptor. */
+static void
+init_sampler_descriptor(
+	GhciSamplerDescriptor *samp)
+{
+	memset(samp, 0, sizeof(*samp));
+	samp->min_filter = 0U;
+	samp->mag_filter = 0U;
+	samp->mipmap_mode = 0U;
+	samp->address_mode_u = SAMP_ADDR_CLAMP_EDGE;
+	samp->address_mode_v = SAMP_ADDR_CLAMP_EDGE;
+	samp->address_mode_w = SAMP_ADDR_CLAMP_EDGE;
+	samp->compare_enable = 0U;
+	samp->compare_op = 0U;
+	samp->lod_bias_fx8 = 0;
+	samp->min_lod_fx4 = 0U;
+	samp->max_lod_fx4 = 0U;
+	samp->max_anisotropy = 1U;
+	samp->border_color_type = 0U;
+	samp->border_color_idx = 0U;
+	samp->unnormalized_coords = 0U;
 }
 
 /* Initializes one 192-byte GhciRenderPassDesc for color target 0 or 1. */
@@ -638,6 +838,30 @@ write_cube_face(
 		   normal[0], normal[1], normal[2], color[0], color[1], color[2]);
 }
 
+/* Emits two CCW triangles for one textured cube face with (0, 0) at top-left. */
+static void
+write_texcube_face(
+	struct gpu_scene_vertex *out,
+	const float corners[4][3],
+	const float normal[3])
+{
+	/* Triangle 0: bottom-left (0,1), bottom-right (1,1), top-right (1,0). */
+	set_vertex(&out[0], corners[0][0], corners[0][1], corners[0][2], 1.0f,
+		   normal[0], normal[1], normal[2], 0.0f, 1.0f, 0.0f);
+	set_vertex(&out[1], corners[1][0], corners[1][1], corners[1][2], 1.0f,
+		   normal[0], normal[1], normal[2], 1.0f, 1.0f, 0.0f);
+	set_vertex(&out[2], corners[2][0], corners[2][1], corners[2][2], 1.0f,
+		   normal[0], normal[1], normal[2], 1.0f, 0.0f, 0.0f);
+
+	/* Triangle 1: bottom-left (0,1), top-right (1,0), top-left (0,0). */
+	set_vertex(&out[3], corners[0][0], corners[0][1], corners[0][2], 1.0f,
+		   normal[0], normal[1], normal[2], 0.0f, 1.0f, 0.0f);
+	set_vertex(&out[4], corners[2][0], corners[2][1], corners[2][2], 1.0f,
+		   normal[0], normal[1], normal[2], 1.0f, 0.0f, 0.0f);
+	set_vertex(&out[5], corners[3][0], corners[3][1], corners[3][2], 1.0f,
+		   normal[0], normal[1], normal[2], 0.0f, 0.0f, 0.0f);
+}
+
 /* Builds the 36 vertices of a 6-color cube with outward normals and CCW winding. */
 static void
 fill_cube_vertices(
@@ -699,6 +923,63 @@ fill_cube_vertices(
 	write_cube_face(&verts[18], neg_x, n_nx, c_nx);
 	write_cube_face(&verts[24], pos_y, n_py, c_py);
 	write_cube_face(&verts[30], neg_y, n_ny, c_ny);
+}
+
+/* Builds the 36 vertices of a textured cube with outward UVs in col.xy. */
+static void
+fill_texcube_vertices(
+	struct gpu_scene_vertex *verts)
+{
+	static const float pos_z[4][3] = {
+		{ -CUBE_HALF_SIZE, -CUBE_HALF_SIZE,  CUBE_HALF_SIZE },
+		{  CUBE_HALF_SIZE, -CUBE_HALF_SIZE,  CUBE_HALF_SIZE },
+		{  CUBE_HALF_SIZE,  CUBE_HALF_SIZE,  CUBE_HALF_SIZE },
+		{ -CUBE_HALF_SIZE,  CUBE_HALF_SIZE,  CUBE_HALF_SIZE }
+	};
+	static const float neg_z[4][3] = {
+		{  CUBE_HALF_SIZE, -CUBE_HALF_SIZE, -CUBE_HALF_SIZE },
+		{ -CUBE_HALF_SIZE, -CUBE_HALF_SIZE, -CUBE_HALF_SIZE },
+		{ -CUBE_HALF_SIZE,  CUBE_HALF_SIZE, -CUBE_HALF_SIZE },
+		{  CUBE_HALF_SIZE,  CUBE_HALF_SIZE, -CUBE_HALF_SIZE }
+	};
+	static const float pos_x[4][3] = {
+		{  CUBE_HALF_SIZE, -CUBE_HALF_SIZE,  CUBE_HALF_SIZE },
+		{  CUBE_HALF_SIZE, -CUBE_HALF_SIZE, -CUBE_HALF_SIZE },
+		{  CUBE_HALF_SIZE,  CUBE_HALF_SIZE, -CUBE_HALF_SIZE },
+		{  CUBE_HALF_SIZE,  CUBE_HALF_SIZE,  CUBE_HALF_SIZE }
+	};
+	static const float neg_x[4][3] = {
+		{ -CUBE_HALF_SIZE, -CUBE_HALF_SIZE, -CUBE_HALF_SIZE },
+		{ -CUBE_HALF_SIZE, -CUBE_HALF_SIZE,  CUBE_HALF_SIZE },
+		{ -CUBE_HALF_SIZE,  CUBE_HALF_SIZE,  CUBE_HALF_SIZE },
+		{ -CUBE_HALF_SIZE,  CUBE_HALF_SIZE, -CUBE_HALF_SIZE }
+	};
+	static const float pos_y[4][3] = {
+		{ -CUBE_HALF_SIZE,  CUBE_HALF_SIZE,  CUBE_HALF_SIZE },
+		{  CUBE_HALF_SIZE,  CUBE_HALF_SIZE,  CUBE_HALF_SIZE },
+		{  CUBE_HALF_SIZE,  CUBE_HALF_SIZE, -CUBE_HALF_SIZE },
+		{ -CUBE_HALF_SIZE,  CUBE_HALF_SIZE, -CUBE_HALF_SIZE }
+	};
+	static const float neg_y[4][3] = {
+		{ -CUBE_HALF_SIZE, -CUBE_HALF_SIZE, -CUBE_HALF_SIZE },
+		{  CUBE_HALF_SIZE, -CUBE_HALF_SIZE, -CUBE_HALF_SIZE },
+		{  CUBE_HALF_SIZE, -CUBE_HALF_SIZE,  CUBE_HALF_SIZE },
+		{ -CUBE_HALF_SIZE, -CUBE_HALF_SIZE,  CUBE_HALF_SIZE }
+	};
+	static const float n_pz[3] = {  0.0f,  0.0f,  1.0f };
+	static const float n_nz[3] = {  0.0f,  0.0f, -1.0f };
+	static const float n_px[3] = {  1.0f,  0.0f,  0.0f };
+	static const float n_nx[3] = { -1.0f,  0.0f,  0.0f };
+	static const float n_py[3] = {  0.0f,  1.0f,  0.0f };
+	static const float n_ny[3] = {  0.0f, -1.0f,  0.0f };
+
+	/* Populate all six cube faces matching face order 1..6. */
+	write_texcube_face(&verts[0],  pos_z, n_pz);
+	write_texcube_face(&verts[6],  neg_z, n_nz);
+	write_texcube_face(&verts[12], pos_x, n_px);
+	write_texcube_face(&verts[18], neg_x, n_nx);
+	write_texcube_face(&verts[24], pos_y, n_py);
+	write_texcube_face(&verts[30], neg_y, n_ny);
 }
 
 /* Generates the smooth-normal parametric torus vertex and uint16 index buffers. */
@@ -878,6 +1159,116 @@ build_3d_frame_cmds(
 	return writer.count;
 }
 
+/* Emits one complete textured-cube frame binding each face descriptor per draw. */
+static uint32_t
+build_texcube_frame_cmds(
+	uint32_t *out_dwords,
+	uint32_t max_dwords,
+	const struct gpu_scene_layout *layout,
+	uint32_t target_index,
+	float angle_x,
+	float angle_y,
+	uint64_t pso_offset)
+{
+	struct cmd_writer writer;
+	uint32_t bg_const[CONST_COUNT_DWORDS];
+	uint32_t mesh_const[CONST_COUNT_DWORDS];
+	uint32_t inval_flags;
+	uint32_t face;
+	uint64_t face_desc_va;
+	float aspect;
+
+	/* Reject invalid pointers or target indices. */
+	if (out_dwords == NULL || layout == NULL || target_index > 1U || layout->height == 0)
+		return 0U;
+
+	/* Initialize the command writer over the caller's packet array. */
+	writer.dwords = out_dwords;
+	writer.capacity = max_dwords;
+	writer.count = 0U;
+	writer.overflow = 0;
+
+	/* Invalidate texture and descriptor caches (plus L2 when present) before sampling. */
+	inval_flags = GHCI_BARRIER_FLAG_WAIT_IDLE |
+		      GHCI_BARRIER_FLAG_INVAL_TEX |
+		      GHCI_BARRIER_FLAG_INVAL_DESCRIPTOR;
+	if (layout->invalidate_l2)
+		inval_flags |= GHCI_BARRIER_FLAG_INVAL_L2;
+	cmd_emit_barrier(&writer,
+			 GHCI_STAGE_BLT,
+			 GHCI_STAGE_VF | GHCI_STAGE_VS | GHCI_STAGE_FS,
+			 inval_flags);
+
+	/* Set viewport and scissor to the full target framebuffer. */
+	cmd_emit_viewport(&writer, layout->width, layout->height);
+	cmd_emit_scissor(&writer, layout->width, layout->height);
+
+	/* Begin the render pass, clearing color and depth attachments. */
+	cmd_emit_begin_rp(&writer, layout, target_index);
+
+	/* Draw the dark vertical-gradient background quad without depth writes. */
+	build_bg_constants(bg_const);
+	cmd_emit_bind_pipeline(&writer, layout->res_va + GPU_SCENE_OFF_PSO_BG);
+	cmd_emit_bind_vb0(&writer,
+			  layout->res_va + GPU_SCENE_OFF_VB_BG,
+			  GPU_SCENE_BG_VERTICES * GPU_SCENE_VERTEX_BYTES,
+			  GPU_SCENE_VERTEX_BYTES);
+	cmd_emit_load_const(&writer, 0U, bg_const, CONST_COUNT_DWORDS);
+	cmd_emit_draw(&writer, GPU_SCENE_BG_VERTICES);
+
+	/* Compute per-frame MVP and weak-lighting constants for the textured cube. */
+	aspect = (float)layout->width / (float)layout->height;
+	build_3d_constants_lit(mesh_const,
+			       aspect,
+			       angle_x,
+			       angle_y,
+			       GPU_SCENE_TEX_AMBIENT,
+			       GPU_SCENE_TEX_DIFFUSE);
+	cmd_emit_bind_pipeline(&writer, layout->res_va + pso_offset);
+	cmd_emit_load_const(&writer, 0U, mesh_const, CONST_COUNT_DWORDS);
+	cmd_emit_bind_vb0(&writer,
+			  layout->res_va + GPU_SCENE_OFF_VB_TEXCUBE,
+			  GPU_SCENE_CUBE_VERTICES * GPU_SCENE_VERTEX_BYTES,
+			  GPU_SCENE_VERTEX_BYTES);
+
+	/* Bind the shared nearest ClampToEdge sampler table to graphics set 0. */
+	cmd_emit_bind_desc_table(&writer,
+				 layout->res_va + GPU_SCENE_OFF_SAMP_DESC,
+				 0U,
+				 SAMP_DESC_TABLE_16B,
+				 (uint16_t)(GHCI_BIND_DESC_FLAG_INVAL_CACHE |
+					    GHCI_BIND_DESC_FLAG_TABLE_KIND));
+
+	/* Rebind each face's 32-byte texture descriptor at slot 0 and draw its 6 vertices. */
+	for (face = 0U; face < GPU_SCENE_TEX_FACES; face++) {
+		face_desc_va = layout->res_va +
+			       GPU_SCENE_OFF_TEX_DESC +
+			       (uint64_t)face * TEX_DESC_STRIDE_BYTES;
+		cmd_emit_bind_desc_table(&writer,
+					 face_desc_va,
+					 0U,
+					 TEX_DESC_TABLE_16B,
+					 (uint16_t)GHCI_BIND_DESC_FLAG_INVAL_CACHE);
+		cmd_emit_draw_first(&writer, CUBE_FACE_VERTICES, face * CUBE_FACE_VERTICES);
+	}
+
+	/* Close the render pass and flush ROP writes out to memory. */
+	cmd_emit_end_rp(&writer);
+	cmd_emit_barrier(&writer,
+			 GHCI_STAGE_ROP,
+			 GHCI_STAGE_ROP | GHCI_STAGE_BLT,
+			 GHCI_BARRIER_FLAG_WAIT_IDLE |
+			 GHCI_BARRIER_FLAG_FLUSH_L1_DATA |
+			 GHCI_BARRIER_FLAG_FLUSH_L2);
+
+	/* Report overflow as zero dwords written. */
+	if (writer.overflow)
+		return 0U;
+
+	/* Succeeded: return the number of emitted command dwords. */
+	return writer.count;
+}
+
 /* Fills constant bank values for an unlit clip-space background quad draw. */
 static void
 build_bg_constants(
@@ -903,13 +1294,26 @@ build_bg_constants(
 		out_const[i] = float_bits(vals[i]);
 }
 
-/* Computes MVP matrix rows and object-space light constants for one frame. */
+/* Computes MVP matrix rows and default light constants for cube and torus. */
 static void
 build_3d_constants(
 	uint32_t out_const[CONST_COUNT_DWORDS],
 	float aspect,
 	float angle_x,
 	float angle_y)
+{
+	build_3d_constants_lit(out_const, aspect, angle_x, angle_y, LIGHT_AMBIENT, LIGHT_DIFFUSE);
+}
+
+/* Computes MVP matrix rows and object-space light constants with caller lighting. */
+static void
+build_3d_constants_lit(
+	uint32_t out_const[CONST_COUNT_DWORDS],
+	float aspect,
+	float angle_x,
+	float angle_y,
+	float ambient,
+	float diffuse)
 {
 	float vals[CONST_COUNT_DWORDS];
 	float cx;
@@ -991,8 +1395,8 @@ build_3d_constants(
 	vals[16] = lo[0];
 	vals[17] = lo[1];
 	vals[18] = lo[2];
-	vals[19] = LIGHT_AMBIENT;
-	vals[20] = LIGHT_DIFFUSE;
+	vals[19] = ambient;
+	vals[20] = diffuse;
 
 	/* Convert all 21 constant floats to IEEE-754 dwords. */
 	for (i = 0; i < CONST_COUNT_DWORDS; i++)

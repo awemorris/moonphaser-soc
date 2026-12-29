@@ -20,8 +20,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
-/* Total byte size of the static resource buffer holding shaders, PSOs, RPs, and meshes. */
-#define GPU_SCENE_RES_SIZE		131072U
+/* Total byte size of the static resource buffer holding shaders, PSOs, RPs, meshes, descriptors, and textures. */
+#define GPU_SCENE_RES_SIZE		262144U
 
 /* 256-byte aligned sub-object offsets inside the static resource buffer. */
 #define GPU_SCENE_OFF_VS		0x00000U
@@ -34,6 +34,15 @@
 #define GPU_SCENE_OFF_VB_CUBE		0x02800U
 #define GPU_SCENE_OFF_VB_TORUS		0x04000U
 #define GPU_SCENE_OFF_IB_TORUS		0x18000U
+#define GPU_SCENE_OFF_TEX_VS		0x20000U
+#define GPU_SCENE_OFF_TEX_FS		0x21000U
+#define GPU_SCENE_OFF_TEX_SMOOTH_FS	0x22000U
+#define GPU_SCENE_OFF_PSO_TEX		0x23000U
+#define GPU_SCENE_OFF_PSO_TEX_SMOOTH	0x23100U
+#define GPU_SCENE_OFF_TEX_DESC		0x23200U
+#define GPU_SCENE_OFF_SAMP_DESC		0x23300U
+#define GPU_SCENE_OFF_VB_TEXCUBE	0x23400U
+#define GPU_SCENE_OFF_TEX_BASE		0x24000U
 
 /* Vertex stride in bytes: position vec4, normal vec4, color vec4. */
 #define GPU_SCENE_VERTEX_BYTES		48U
@@ -89,8 +98,10 @@ struct gpu_scene_vertex {
 };
 
 int gpu_scene_fill_resources(uint8_t *res_cpu, size_t res_bytes, const struct gpu_scene_layout *layout);
+int gpu_scene_fill_tex_resources(uint8_t *res_cpu, size_t res_bytes, const struct gpu_scene_layout *layout);
 uint32_t gpu_scene_build_cube_cmds(uint32_t *out_dwords, uint32_t max_dwords, const struct gpu_scene_layout *layout, uint32_t target_index, float angle_x, float angle_y);
 uint32_t gpu_scene_build_torus_cmds(uint32_t *out_dwords, uint32_t max_dwords, const struct gpu_scene_layout *layout, uint32_t target_index, float angle_x, float angle_y);
+uint32_t gpu_scene_build_texcube_cmds(uint32_t *out_dwords, uint32_t max_dwords, const struct gpu_scene_layout *layout, uint32_t target_index, float angle_x, float angle_y);
 uint64_t gpu_scene_count_3d_foreground(const uint8_t *pixels, uint32_t width, uint32_t height, uint32_t pitch);
 
 #endif /* GPU_SCENE_RENDER_H */

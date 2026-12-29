@@ -9,7 +9,7 @@
  * Display and 3D scene program for Linux KMS and the GHCI GPU driver, written
  * directly against the kernel DRM/KMS and GHCI ioctl headers without libdrm.
  *
- *     gpu-scene [options] <pattern|cube|torus>
+ *     gpu-scene [options] <pattern|cube|torus|texcube>
  *
  * Options:
  *     -d DEVICE       DRM card device (default /dev/dri/card0)
@@ -41,6 +41,7 @@
 #include "drm_mode.h"
 #include "ghci_cmd.h"
 #include "ghci_drm.h"
+#include "gpu-scene-ref.h"
 #include "gpu-scene-render.h"
 
 #define DEVICE_DEFAULT		"/dev/dri/card0"
@@ -75,7 +76,8 @@ enum scene_kind {
 	SCENE_NONE = 0,
 	SCENE_PATTERN,
 	SCENE_CUBE,
-	SCENE_TORUS
+	SCENE_TORUS,
+	SCENE_TEXCUBE
 };
 
 /*
@@ -295,6 +297,8 @@ scene_name(
 		return "cube";
 	if (kind == SCENE_TORUS)
 		return "torus";
+	if (kind == SCENE_TEXCUBE)
+		return "texcube";
 
 	/* Return a placeholder for an unset scene kind. */
 	return "unknown";
@@ -1443,6 +1447,8 @@ run_gpu_3d_scene(
 	struct drm_mode_crtc crtc;
 	struct drm_mode_crtc_page_flip flip;
 	struct drm_ghci_submit_bo submit_bos[3];
+	struct gpu_scene_compare_result cmp_res;
+	char faces_str[32];
 	uint32_t cmds[GPU_SCENE_MAX_CMD_DWORDS];
 	uint32_t cmd_dwords;
 	uint32_t bo_count;
@@ -1466,12 +1472,17 @@ run_gpu_3d_scene(
 	double fps;
 	float angle_x;
 	float angle_y;
+	float last_angle_x;
+	float last_angle_y;
 	const char *name;
 	int shown;
 	int fill_ret;
+	int cmp_ret;
+	int is_tex;
 	uint32_t i;
 
 	name = scene_name(opts->scene);
+	is_tex = (opts->scene == SCENE_TEXCUBE);
 	width = active_kms.mode.hdisplay;
 	height = active_kms.mode.vdisplay;
 	memset(color_bufs, 0, sizeof(color_bufs));
@@ -1519,6 +1530,13 @@ run_gpu_3d_scene(
 	if (fill_ret != 0)
 		fail_errno(EINVAL, "failed to populate GPU scene resources");
 
+	/* Populate textured-cube shaders, descriptors, and procedural textures when needed. */
+	if (is_tex != 0) {
+		fill_ret = gpu_scene_fill_tex_resources(res_buf.pixels, (size_t)res_buf.size, &layout);
+		if (fill_ret != 0)
+			fail_errno(EINVAL, "failed to populate textured cube resources");
+	}
+
 	/* Clear scanout buffer 0 and perform the initial CRTC modeset. */
 	snprintf(current_stage, sizeof(current_stage), "setting initial CRTC mode");
 	fill_buffer_solid(&color_bufs[0], INITIAL_CLEAR_XRGB);
@@ -1542,6 +1560,8 @@ run_gpu_3d_scene(
 	report_gpu_ms = 0.0;
 	first_nonbg = 0;
 	last_nonbg = 0;
+	last_angle_x = CUBE_START_AX;
+	last_angle_y = CUBE_START_AY;
 	shown = 0;
 	start_ns = monotonic_ns();
 	report_ns = start_ns;
@@ -1562,7 +1582,7 @@ run_gpu_3d_scene(
 		/* Record the active stage before building the per-frame command stream. */
 		snprintf(current_stage, sizeof(current_stage), "%s frame %lu build", name, frames_done);
 
-		/* Compute rotation angles and build commands for cube or torus. */
+		/* Compute rotation angles and build commands for the requested 3D scene. */
 		if (opts->scene == SCENE_TORUS) {
 			angle_x = TORUS_START_AX + (float)frames_done * TORUS_STEP_AX;
 			angle_y = TORUS_START_AY + (float)frames_done * TORUS_STEP_AY;
@@ -1572,6 +1592,15 @@ run_gpu_3d_scene(
 								back,
 								angle_x,
 								angle_y);
+		} else if (opts->scene == SCENE_TEXCUBE) {
+			angle_x = CUBE_START_AX + (float)frames_done * CUBE_STEP_AX;
+			angle_y = CUBE_START_AY + (float)frames_done * CUBE_STEP_AY;
+			cmd_dwords = gpu_scene_build_texcube_cmds(cmds,
+								  GPU_SCENE_MAX_CMD_DWORDS,
+								  &layout,
+								  back,
+								  angle_x,
+								  angle_y);
 		} else {
 			angle_x = CUBE_START_AX + (float)frames_done * CUBE_STEP_AX;
 			angle_y = CUBE_START_AY + (float)frames_done * CUBE_STEP_AY;
@@ -1584,6 +1613,9 @@ run_gpu_3d_scene(
 		}
 		if (cmd_dwords == 0U)
 			fail_errno(ENOMEM, "command buffer overflow building frame");
+
+		last_angle_x = angle_x;
+		last_angle_y = angle_y;
 
 		/* List all BOs referenced by the command stream for flat-mode submission. */
 		memset(submit_bos, 0, sizeof(submit_bos));
@@ -1669,6 +1701,61 @@ run_gpu_3d_scene(
 	if (opts->save_path != NULL) {
 		snprintf(current_stage, sizeof(current_stage), "saving PPM %s", opts->save_path);
 		save_ppm_file(opts->save_path, &color_bufs[front]);
+	}
+
+	/* Verify the final rendered frame against the independent CPU reference. */
+	if (is_tex != 0) {
+		snprintf(current_stage, sizeof(current_stage), "comparing final %s frame", name);
+		cmp_ret = gpu_scene_compare_texcube(color_bufs[front].pixels,
+						    color_bufs[front].width,
+						    color_bufs[front].height,
+						    color_bufs[front].pitch,
+						    last_angle_x,
+						    last_angle_y,
+						    0,
+						    &cmp_res);
+		if (cmp_ret != 0)
+			fail_errno(ENOMEM, "CPU reference comparison failed");
+
+		gpu_scene_format_face_list(cmp_res.face_mask, faces_str, sizeof(faces_str));
+		printf("gpu-scene: COMPARE %s face %s pixels %llu skipped %llu bad %llu max-diff %u %s\n",
+		       name,
+		       faces_str,
+		       (unsigned long long)cmp_res.compared_pixels,
+		       (unsigned long long)cmp_res.skipped_pixels,
+		       (unsigned long long)cmp_res.bad_pixels,
+		       cmp_res.max_diff,
+		       cmp_res.passed != 0 ? "PASS" : "FAIL");
+		fflush(stdout);
+
+		if (cmp_res.passed == 0) {
+			for (i = 0U; i < cmp_res.diff_count; i++) {
+				printf("gpu-scene: COMPARE diff %u (%u,%u) face %u exp=(%u,%u,%u) got=(%u,%u,%u)\n",
+				       i,
+				       cmp_res.diffs[i].x,
+				       cmp_res.diffs[i].y,
+				       (unsigned int)cmp_res.diffs[i].face,
+				       (unsigned int)cmp_res.diffs[i].exp_rgb[0],
+				       (unsigned int)cmp_res.diffs[i].exp_rgb[1],
+				       (unsigned int)cmp_res.diffs[i].exp_rgb[2],
+				       (unsigned int)cmp_res.diffs[i].got_rgb[0],
+				       (unsigned int)cmp_res.diffs[i].got_rgb[1],
+				       (unsigned int)cmp_res.diffs[i].got_rgb[2]);
+			}
+			fflush(stdout);
+
+			restore_crtc();
+			for (i = 0U; i < BUFFER_COUNT; i++)
+				scanout_buffer_destroy(&color_bufs[i]);
+			ghci_buffer_destroy(&depth_buf);
+			ghci_buffer_destroy(&res_buf);
+			ghci_vm_teardown();
+			if (drm_fd >= 0) {
+				close(drm_fd);
+				drm_fd = -1;
+			}
+			exit(1);
+		}
 	}
 
 	/* Keep the final frame visible until interrupted when --hold is given. */
@@ -1846,7 +1933,7 @@ static void
 usage_exit(void)
 {
 	fprintf(stderr,
-		"usage: gpu-scene [-d DEVICE] [-n FRAMES] [-t SECONDS] [--save FILE] [--hold] <pattern|cube|torus>\n");
+		"usage: gpu-scene [-d DEVICE] [-n FRAMES] [-t SECONDS] [--save FILE] [--hold] <pattern|cube|torus|texcube>\n");
 	exit(1);
 }
 
@@ -1906,6 +1993,8 @@ parse_arguments(
 				opts->scene = SCENE_CUBE;
 			} else if (strcmp(arg, "torus") == 0) {
 				opts->scene = SCENE_TORUS;
+			} else if (strcmp(arg, "texcube") == 0) {
+				opts->scene = SCENE_TEXCUBE;
 			} else {
 				usage_exit();
 			}

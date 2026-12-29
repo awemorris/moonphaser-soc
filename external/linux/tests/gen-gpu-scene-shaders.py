@@ -69,6 +69,14 @@ def main():
         default=os.path.join(here, "gpu-scene-fs.gsi1"),
         help="Fragment shader GSI1 source file")
     parser.add_argument(
+        "--tex-vs",
+        default=os.path.join(here, "gpu-scene-tex-vs.gsi1"),
+        help="Textured vertex shader GSI1 source file")
+    parser.add_argument(
+        "--tex-fs",
+        default=os.path.join(here, "gpu-scene-tex-fs.gsi1"),
+        help="Nearest textured fragment shader GSI1 source file")
+    parser.add_argument(
         "--out",
         default=os.path.join(here, "gpu-scene-shaders.h"),
         help="Output C header path")
@@ -77,6 +85,8 @@ def main():
     gsi1asm = load_assembler(args.ghci_source)
     vs_dwords = encode_dwords(gsi1asm, args.vs)
     fs_dwords = encode_dwords(gsi1asm, args.fs)
+    tex_vs_dwords = encode_dwords(gsi1asm, args.tex_vs)
+    tex_fs_dwords = encode_dwords(gsi1asm, args.tex_fs)
 
     header = """/*
  * Moonphaser SoC
@@ -88,8 +98,8 @@ def main():
 /*
  * Pre-assembled GSI1 shader binaries for gpu-scene.
  *
- * Generated from external/linux/tests/gpu-scene-vs.gsi1 and
- * external/linux/tests/gpu-scene-fs.gsi1.
+ * Generated from external/linux/tests/gpu-scene-vs.gsi1,
+ * gpu-scene-fs.gsi1, gpu-scene-tex-vs.gsi1, and gpu-scene-tex-fs.gsi1.
  *
  * Regenerate with:
  *     /usr/bin/python3 external/linux/tests/gen-gpu-scene-shaders.py \\
@@ -101,9 +111,16 @@ def main():
 
 #include <stdint.h>
 
-#define GPU_SCENE_VS_REGS\t20U
-#define GPU_SCENE_FS_REGS\t16U
-#define GPU_SCENE_VARYING_VEC4\t1U
+#define GPU_SCENE_VS_REGS\t\t20U
+#define GPU_SCENE_FS_REGS\t\t16U
+#define GPU_SCENE_VARYING_VEC4\t\t1U
+#define GPU_SCENE_TEX_VS_REGS\t\t20U
+#define GPU_SCENE_TEX_FS_REGS\t\t24U
+#define GPU_SCENE_TEX_VARYING_VEC4\t1U
+
+%s
+
+%s
 
 %s
 
@@ -111,14 +128,16 @@ def main():
 
 #endif /* GPU_SCENE_SHADERS_H */
 """ % (format_array("gpu_scene_vs_words", vs_dwords),
-       format_array("gpu_scene_fs_words", fs_dwords))
+       format_array("gpu_scene_fs_words", fs_dwords),
+       format_array("gpu_scene_tex_vs_words", tex_vs_dwords),
+       format_array("gpu_scene_tex_fs_words", tex_fs_dwords))
 
     with open(args.out, "w", encoding="utf-8") as stream:
         stream.write(header)
 
-    print("gen-gpu-scene-shaders: VS %d insns (%d bytes), FS %d insns (%d bytes) -> %s" % (
-        len(vs_dwords) // 2, len(vs_dwords) * 4,
-        len(fs_dwords) // 2, len(fs_dwords) * 4,
+    print("gen-gpu-scene-shaders: VS %d insns, FS %d insns, TEX_VS %d insns, TEX_FS %d insns -> %s" % (
+        len(vs_dwords) // 2, len(fs_dwords) // 2,
+        len(tex_vs_dwords) // 2, len(tex_fs_dwords) // 2,
         args.out))
     return 0
 
