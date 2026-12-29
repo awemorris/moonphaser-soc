@@ -154,8 +154,9 @@ RT_SOURCES := $(addprefix $(ZEDBSD)/src/libc/,softfloat.c softfloat128.c \
 CC_MP1 := $(OUTDIR)/bin/mp1-linux-cc
 SAMPLE := $(OUTDIR)/sample/sample
 GPU_CHECK := $(OUTDIR)/sample/gpu-check
+GPU_SCENE := $(OUTDIR)/sample/gpu-scene
 ifeq ($(GPU),1)
-GPU_PROGRAMS := $(GPU_CHECK)
+GPU_PROGRAMS := $(GPU_CHECK) $(GPU_SCENE)
 endif
 UNALIGNED := $(OUTDIR)/sample/unaligned
 SWITCH := $(OUTDIR)/sample/switch
@@ -210,7 +211,11 @@ CARD_DIR := $(OUTDIR)/card
 CARD_TOOL := $(ROOT)/fw/mp1-bootloader/tools/mp1-card.py
 STAGE_TOOL := $(ROOT)/fw/mp1-bootloader/tools/mp1-stage.py
 # The arguments of the kernel, name=value only: the loader takes no other.
+ifeq ($(GPU),1)
+CMDLINE ?= console=tty0 console=ttyS0,115200 earlycon=sbi rdinit=/init panic=10
+else
 CMDLINE ?= console=ttyS0,115200 earlycon=sbi rdinit=/init panic=10
+endif
 export CARD_CMDLINE = $(CMDLINE)
 CARD_BASE_ARGS = --stage1 $(FW_OUT)/stage1.bin --stage2 $(FW_OUT)/stage2.bin --sbi $(FW_OUT)/sbi.bin \
 	--dtb $(CARD_DIR)/mp1.dtb --kernel $(IMAGE) --kernel-name Image
@@ -234,7 +239,11 @@ ifneq ($(words x$(CARD_EXT4)x),1)
 $(error CARD_EXT4 must be one path without spaces)
 endif
 CARD_EXT4_PATH := $(abspath $(CARD_EXT4))
+ifeq ($(GPU),1)
+CMDLINE_EXT4 ?= console=tty0 console=ttyS0,115200 earlycon=sbi root=/dev/mmcblk0p2 rootfstype=ext4 rootwait=30 panic=10
+else
 CMDLINE_EXT4 ?= console=ttyS0,115200 earlycon=sbi root=/dev/mmcblk0p2 rootfstype=ext4 rootwait=30 panic=10
+endif
 export CARD_CMDLINE_EXT4 = $(CMDLINE_EXT4)
 CARD_EXT4_ARGS = $(CARD_BASE_ARGS) --config $(CARD_DIR)/zedbsd-ext4.cfg \
 	--partition linux-root,linux,$(ROOTFS_EXT4)
@@ -434,7 +443,8 @@ $(ROOTFS_DIR)/.inputs: FORCE $(BB_BUILT) $(SAMPLE) $(GPU_PROGRAMS) $(GEN_INIT_CP
 	@mkdir -p $(@D)
 	@{ $(CPIO_LIST) $(LINUX_DIR)/rootfs/init $(BUSYBOX) $(BB_OBJ)/busybox.links $(SAMPLE) \
 		$(LINUX_DIR)/rootfs/udhcpc.script $(ROOTFS_LICENSES) && \
-		$(if $(GPU_PROGRAMS),echo 'file /bin/gpu-check $(GPU_CHECK) 0755 0 0',:); } > $(@D)/list.new
+		$(if $(GPU_PROGRAMS),echo 'file /bin/gpu-check $(GPU_CHECK) 0755 0 0' && \
+		echo 'file /bin/gpu-scene $(GPU_SCENE) 0755 0 0',:); } > $(@D)/list.new
 	@$(call keep,$(@D)/list)
 	@{ sha256sum < $(@D)/list; awk '$$1 == "file" { print $$3 }' $(@D)/list | xargs sha256sum; \
 		sha256sum < $(GEN_INIT_CPIO); git -C $(LINUX_DIR)/linux log -1 --format=%ct; } > $@.new
@@ -558,6 +568,19 @@ $(GPU_CHECK): $(LINUX_DIR)/tests/gpu-check.c $(CC_MP1) $(HDRS)/.installed $(GPU_
 	@mkdir -p $(@D)
 	$(CC_MP1) -O2 -Wall -Wextra -Werror -idirafter $(HDRS)/include -idirafter $(HDRS)/include/drm \
 		-I$(GHCI_DRIVER)/include/uapi/drm -I$(GHCI_SRC)/include $< -o $@
+
+# The KMS and 3D scene program: uses the DRM uapi headers and the GHCI headers
+# without libdrm.
+$(GPU_SCENE).inputs: FORCE
+	@mkdir -p $(@D)
+	@{ echo '$(GHCI_SRC)'; cat $(GHCI_DRIVER)/include/uapi/drm/ghci_drm.h $(GHCI_SRC)/include/ghci_cmd.h | \
+		sha256sum; } > $@.new
+	@$(call keep,$@)
+
+$(GPU_SCENE): $(LINUX_DIR)/tests/gpu-scene.c $(CC_MP1) $(HDRS)/.installed $(GPU_SCENE).inputs
+	@mkdir -p $(@D)
+	$(CC_MP1) -O2 -Wall -Wextra -Werror -idirafter $(HDRS)/include -idirafter $(HDRS)/include/drm \
+		-I$(GHCI_DRIVER)/include/uapi/drm -I$(GHCI_SRC)/include $< -lm -o $@
 
 # The last line fails on a warning of the builds above, and on a missing log.
 $(UNALIGNED) $(SWITCH): $(OUTDIR)/sample/%: $(LINUX_DIR)/tests/qemu/%.c $(CC_MP1)
