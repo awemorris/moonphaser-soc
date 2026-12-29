@@ -577,10 +577,13 @@ $(GPU_SCENE).inputs: FORCE
 		sha256sum; } > $@.new
 	@$(call keep,$@)
 
-$(GPU_SCENE): $(LINUX_DIR)/tests/gpu-scene.c $(CC_MP1) $(HDRS)/.installed $(GPU_SCENE).inputs
+$(GPU_SCENE): $(LINUX_DIR)/tests/gpu-scene.c $(LINUX_DIR)/tests/gpu-scene-render.c \
+		$(LINUX_DIR)/tests/gpu-scene-render.h $(LINUX_DIR)/tests/gpu-scene-shaders.h \
+		$(CC_MP1) $(HDRS)/.installed $(GPU_SCENE).inputs
 	@mkdir -p $(@D)
 	$(CC_MP1) -O2 -Wall -Wextra -Werror -idirafter $(HDRS)/include -idirafter $(HDRS)/include/drm \
-		-I$(GHCI_DRIVER)/include/uapi/drm -I$(GHCI_SRC)/include $< -lm -o $@
+		-I$(GHCI_DRIVER)/include/uapi/drm -I$(GHCI_SRC)/include \
+		$(LINUX_DIR)/tests/gpu-scene.c $(LINUX_DIR)/tests/gpu-scene-render.c -lm -o $@
 
 # The last line fails on a warning of the builds above, and on a missing log.
 $(UNALIGNED) $(SWITCH): $(OUTDIR)/sample/%: $(LINUX_DIR)/tests/qemu/%.c $(CC_MP1)

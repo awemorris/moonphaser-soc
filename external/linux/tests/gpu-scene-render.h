@@ -1,0 +1,91 @@
+/*
+ * Moonphaser SoC
+ * Copyright (C) 2026 Awe Morris
+ *
+ * SPDX-License-Identifier: Zlib
+ */
+
+/*
+ * DRM-independent GHCI 1.0 command and resource builder for gpu-scene.
+ *
+ * This module writes shader binaries, pipeline state objects, render pass
+ * descriptors, and mesh buffers into a caller-provided memory block and
+ * builds per-frame GHCI command streams against caller-provided GPU addresses.
+ * It compiles both for the target Linux binary and for host RTL simulations.
+ */
+
+#ifndef GPU_SCENE_RENDER_H
+#define GPU_SCENE_RENDER_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+/* Total byte size of the static resource buffer holding shaders, PSOs, RPs, and meshes. */
+#define GPU_SCENE_RES_SIZE		131072U
+
+/* 256-byte aligned sub-object offsets inside the static resource buffer. */
+#define GPU_SCENE_OFF_VS		0x00000U
+#define GPU_SCENE_OFF_FS		0x01000U
+#define GPU_SCENE_OFF_PSO_BG		0x02000U
+#define GPU_SCENE_OFF_PSO_3D		0x02100U
+#define GPU_SCENE_OFF_RP0		0x02200U
+#define GPU_SCENE_OFF_RP1		0x02300U
+#define GPU_SCENE_OFF_VB_BG		0x02400U
+#define GPU_SCENE_OFF_VB_CUBE		0x02800U
+#define GPU_SCENE_OFF_VB_TORUS		0x04000U
+#define GPU_SCENE_OFF_IB_TORUS		0x18000U
+
+/* Vertex stride in bytes: position vec4, normal vec4, color vec4. */
+#define GPU_SCENE_VERTEX_BYTES		48U
+#define GPU_SCENE_BG_VERTICES		6U
+#define GPU_SCENE_CUBE_VERTICES		36U
+
+/* Maximum command dwords emitted for a single 3D frame. */
+#define GPU_SCENE_MAX_CMD_DWORDS	256U
+
+/* Background vertical gradient endpoints in normalized [0, 1] RGB. */
+#define GPU_SCENE_BG_TOP_R		0.04f
+#define GPU_SCENE_BG_TOP_G		0.06f
+#define GPU_SCENE_BG_TOP_B		0.12f
+#define GPU_SCENE_BG_BOT_R		0.10f
+#define GPU_SCENE_BG_BOT_G		0.14f
+#define GPU_SCENE_BG_BOT_B		0.22f
+
+/* Packed RGBA8 fallback clear color matching the top of the gradient. */
+#define GPU_SCENE_CLEAR_RGBA		0xFF1F0F0AU
+
+/*
+ * GPU address and framebuffer layout shared between the DRM driver path and
+ * host RTL simulation harnesses.
+ */
+struct gpu_scene_layout {
+	uint64_t color_va[2];
+	uint64_t depth_va;
+	uint64_t res_va;
+	uint32_t width;
+	uint32_t height;
+	uint32_t color_pitch;
+	uint32_t depth_pitch;
+	uint8_t color_format;
+	uint8_t depth_format;
+	int invalidate_l2;
+	int use_backface_cull;
+};
+
+/*
+ * Single vertex stored in GPU vertex buffers (48 bytes).
+ *
+ * Layout matches attributes 0..2 of the graphics pipeline state objects:
+ * clip/object position, unit normal, and linear RGB base color.
+ */
+struct gpu_scene_vertex {
+	float pos[4];
+	float norm[4];
+	float col[4];
+};
+
+int gpu_scene_fill_resources(uint8_t *res_cpu, size_t res_bytes, const struct gpu_scene_layout *layout);
+uint32_t gpu_scene_build_cube_cmds(uint32_t *out_dwords, uint32_t max_dwords, const struct gpu_scene_layout *layout, uint32_t target_index, float angle_x, float angle_y);
+uint64_t gpu_scene_count_3d_foreground(const uint8_t *pixels, uint32_t width, uint32_t height, uint32_t pitch);
+
+#endif /* GPU_SCENE_RENDER_H */

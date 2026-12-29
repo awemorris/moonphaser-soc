@@ -1,0 +1,808 @@
+/*
+ * Moonphaser SoC
+ * Copyright (C) 2026 Awe Morris
+ *
+ * SPDX-License-Identifier: Zlib
+ */
+
+/*
+ * DRM-independent GHCI 1.0 resource initialization and command stream builder
+ * for the 3D scenes of gpu-scene.
+ */
+
+#include <math.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+
+#include "ghci_cmd.h"
+#include "gpu-scene-render.h"
+#include "gpu-scene-shaders.h"
+
+#define CUBE_HALF_SIZE		0.9f
+#define CAMERA_DISTANCE		4.5f
+#define PROJ_NEAR		1.0f
+#define PROJ_FAR		10.0f
+#define PROJ_FOCAL		2.41421356f
+#define LIGHT_AMBIENT		0.28f
+#define LIGHT_DIFFUSE		0.72f
+#define CONST_COUNT_DWORDS	21U
+#define BG_DIFF_THRESHOLD	16
+
+/*
+ * Growable command-packet buffer writing into caller-owned storage.
+ *
+ * Tracks the current dword count and sets overflow if any packet would exceed
+ * capacity so callers can detect truncation cleanly.
+ */
+struct cmd_writer {
+	uint32_t *dwords;
+	uint32_t capacity;
+	uint32_t count;
+	int overflow;
+};
+
+static uint32_t float_bits(float value);
+static void cmd_append(struct cmd_writer *writer, const void *packet, uint32_t dwords);
+static void cmd_emit_barrier(struct cmd_writer *writer, uint32_t src_stage, uint32_t dst_stage, uint32_t flags);
+static void cmd_emit_viewport(struct cmd_writer *writer, uint32_t width, uint32_t height);
+static void cmd_emit_scissor(struct cmd_writer *writer, uint32_t width, uint32_t height);
+static void cmd_emit_bind_pipeline(struct cmd_writer *writer, uint64_t pso_va);
+static void cmd_emit_bind_vb0(struct cmd_writer *writer, uint64_t vb_va, uint32_t size_bytes, uint32_t stride_bytes);
+static void cmd_emit_load_const(struct cmd_writer *writer, uint32_t offset_dwords, const uint32_t *data, uint32_t count_dwords);
+static void cmd_emit_begin_rp(struct cmd_writer *writer, const struct gpu_scene_layout *layout, uint32_t target_index);
+static void cmd_emit_draw(struct cmd_writer *writer, uint32_t vertex_count);
+static void cmd_emit_end_rp(struct cmd_writer *writer);
+static void init_pipeline_state(GhciPipelineState *pso, const struct gpu_scene_layout *layout, int enable_depth, int enable_cull);
+static void init_render_pass_desc(GhciRenderPassDesc *rp, const struct gpu_scene_layout *layout, uint32_t target_index);
+static void set_vertex(struct gpu_scene_vertex *vtx, float px, float py, float pz, float pw, float nx, float ny, float nz, float cr, float cg, float cb);
+static void fill_background_vertices(struct gpu_scene_vertex *verts);
+static void write_cube_face(struct gpu_scene_vertex *out, const float corners[4][3], const float normal[3], const float color[3]);
+static void fill_cube_vertices(struct gpu_scene_vertex *verts);
+static void build_bg_constants(uint32_t out_const[CONST_COUNT_DWORDS]);
+static void build_3d_constants(uint32_t out_const[CONST_COUNT_DWORDS], float aspect, float angle_x, float angle_y);
+static int abs_diff_int(int a, int b);
+
+/*
+ * Populates the static resource buffer with GSI1 shaders, graphics pipeline
+ * state objects, render pass descriptors, background quad vertices, and cube
+ * mesh vertices.
+ *
+ * Returns 0 on success or -1 if the provided resource buffer is too small.
+ */
+int
+gpu_scene_fill_resources(
+	uint8_t *res_cpu,
+	size_t res_bytes,
+	const struct gpu_scene_layout *layout)
+{
+	GhciPipelineState pso_bg;
+	GhciPipelineState pso_3d;
+	GhciRenderPassDesc rp0;
+	GhciRenderPassDesc rp1;
+	struct gpu_scene_vertex bg_verts[GPU_SCENE_BG_VERTICES];
+	struct gpu_scene_vertex cube_verts[GPU_SCENE_CUBE_VERTICES];
+
+	/* Refuse an undersized resource buffer before touching memory. */
+	if (res_cpu == NULL || layout == NULL || res_bytes < GPU_SCENE_RES_SIZE)
+		return -1;
+
+	/* Zero the entire resource area so all reserved fields stay 0. */
+	memset(res_cpu, 0, GPU_SCENE_RES_SIZE);
+
+	/* Copy pre-assembled vertex and fragment shader binaries. */
+	memcpy(res_cpu + GPU_SCENE_OFF_VS, gpu_scene_vs_words, sizeof(gpu_scene_vs_words));
+	memcpy(res_cpu + GPU_SCENE_OFF_FS, gpu_scene_fs_words, sizeof(gpu_scene_fs_words));
+
+	/* Build pipeline state objects for the background quad and 3D geometry. */
+	init_pipeline_state(&pso_bg, layout, 0, 0);
+	init_pipeline_state(&pso_3d, layout, layout->depth_format != 0, layout->use_backface_cull);
+	memcpy(res_cpu + GPU_SCENE_OFF_PSO_BG, &pso_bg, sizeof(pso_bg));
+	memcpy(res_cpu + GPU_SCENE_OFF_PSO_3D, &pso_3d, sizeof(pso_3d));
+
+	/* Build double-buffered render pass descriptors targeting color BOs 0 and 1. */
+	init_render_pass_desc(&rp0, layout, 0U);
+	init_render_pass_desc(&rp1, layout, 1U);
+	memcpy(res_cpu + GPU_SCENE_OFF_RP0, &rp0, sizeof(rp0));
+	memcpy(res_cpu + GPU_SCENE_OFF_RP1, &rp1, sizeof(rp1));
+
+	/* Build static vertex buffers for the background gradient and unit cube. */
+	fill_background_vertices(bg_verts);
+	memcpy(res_cpu + GPU_SCENE_OFF_VB_BG, bg_verts, sizeof(bg_verts));
+
+	fill_cube_vertices(cube_verts);
+	memcpy(res_cpu + GPU_SCENE_OFF_VB_CUBE, cube_verts, sizeof(cube_verts));
+
+	/* Succeeded: all static GPU resources are written into res_cpu. */
+	return 0;
+}
+
+/*
+ * Builds one frame's GHCI command stream for the rotating 3D cube scene.
+ *
+ * Returns the number of 32-bit command dwords written, or 0 on error or
+ * insufficient output buffer capacity.
+ */
+uint32_t
+gpu_scene_build_cube_cmds(
+	uint32_t *out_dwords,
+	uint32_t max_dwords,
+	const struct gpu_scene_layout *layout,
+	uint32_t target_index,
+	float angle_x,
+	float angle_y)
+{
+	struct cmd_writer writer;
+	uint32_t bg_const[CONST_COUNT_DWORDS];
+	uint32_t cube_const[CONST_COUNT_DWORDS];
+	float aspect;
+
+	/* Reject invalid pointers or target indices. */
+	if (out_dwords == NULL || layout == NULL || target_index > 1U || layout->height == 0)
+		return 0U;
+
+	/* Initialize the command writer over the caller's packet array. */
+	writer.dwords = out_dwords;
+	writer.capacity = max_dwords;
+	writer.count = 0U;
+	writer.overflow = 0;
+
+	/* Invalidate L2 if the hardware supports it after host memory writes. */
+	if (layout->invalidate_l2) {
+		cmd_emit_barrier(&writer,
+				 GHCI_STAGE_BLT,
+				 GHCI_STAGE_VF | GHCI_STAGE_VS | GHCI_STAGE_FS,
+				 GHCI_BARRIER_FLAG_WAIT_IDLE | GHCI_BARRIER_FLAG_INVAL_L2);
+	}
+
+	/* Set viewport and scissor to the full target framebuffer. */
+	cmd_emit_viewport(&writer, layout->width, layout->height);
+	cmd_emit_scissor(&writer, layout->width, layout->height);
+
+	/* Begin the render pass, clearing color and depth attachments. */
+	cmd_emit_begin_rp(&writer, layout, target_index);
+
+	/* Draw the dark vertical-gradient background quad without depth writes. */
+	build_bg_constants(bg_const);
+	cmd_emit_bind_pipeline(&writer, layout->res_va + GPU_SCENE_OFF_PSO_BG);
+	cmd_emit_bind_vb0(&writer,
+			  layout->res_va + GPU_SCENE_OFF_VB_BG,
+			  GPU_SCENE_BG_VERTICES * GPU_SCENE_VERTEX_BYTES,
+			  GPU_SCENE_VERTEX_BYTES);
+	cmd_emit_load_const(&writer, 0U, bg_const, CONST_COUNT_DWORDS);
+	cmd_emit_draw(&writer, GPU_SCENE_BG_VERTICES);
+
+	/* Compute per-frame MVP and object-space light constants, then draw the cube. */
+	aspect = (float)layout->width / (float)layout->height;
+	build_3d_constants(cube_const, aspect, angle_x, angle_y);
+	cmd_emit_bind_pipeline(&writer, layout->res_va + GPU_SCENE_OFF_PSO_3D);
+	cmd_emit_bind_vb0(&writer,
+			  layout->res_va + GPU_SCENE_OFF_VB_CUBE,
+			  GPU_SCENE_CUBE_VERTICES * GPU_SCENE_VERTEX_BYTES,
+			  GPU_SCENE_VERTEX_BYTES);
+	cmd_emit_load_const(&writer, 0U, cube_const, CONST_COUNT_DWORDS);
+	cmd_emit_draw(&writer, GPU_SCENE_CUBE_VERTICES);
+
+	/* Close the render pass and flush ROP writes out to memory. */
+	cmd_emit_end_rp(&writer);
+	cmd_emit_barrier(&writer,
+			 GHCI_STAGE_ROP,
+			 GHCI_STAGE_ROP | GHCI_STAGE_BLT,
+			 GHCI_BARRIER_FLAG_WAIT_IDLE |
+			 GHCI_BARRIER_FLAG_FLUSH_L1_DATA |
+			 GHCI_BARRIER_FLAG_FLUSH_L2);
+
+	/* Report overflow as zero dwords written. */
+	if (writer.overflow)
+		return 0U;
+
+	/* Succeeded: return the number of emitted command dwords. */
+	return writer.count;
+}
+
+/*
+ * Counts pixels in an XRGB8888 / BGRA8 image whose RGB differs clearly from
+ * the expected vertical background gradient.
+ */
+uint64_t
+gpu_scene_count_3d_foreground(
+	const uint8_t *pixels,
+	uint32_t width,
+	uint32_t height,
+	uint32_t pitch)
+{
+	const uint32_t *row;
+	uint64_t count;
+	uint32_t y;
+	uint32_t x;
+	uint32_t px;
+	float t;
+	int exp_r;
+	int exp_g;
+	int exp_b;
+	int got_r;
+	int got_g;
+	int got_b;
+
+	count = 0;
+
+	/* Refuse null pointers or empty dimensions cleanly. */
+	if (pixels == NULL || width == 0 || height == 0)
+		return 0;
+
+	/* Compare each pixel against the background gradient for its row. */
+	for (y = 0; y < height; y++) {
+		t = ((float)y + 0.5f) / (float)height;
+		exp_r = (int)((GPU_SCENE_BG_TOP_R + (GPU_SCENE_BG_BOT_R - GPU_SCENE_BG_TOP_R) * t) * 255.0f + 0.5f);
+		exp_g = (int)((GPU_SCENE_BG_TOP_G + (GPU_SCENE_BG_BOT_G - GPU_SCENE_BG_TOP_G) * t) * 255.0f + 0.5f);
+		exp_b = (int)((GPU_SCENE_BG_TOP_B + (GPU_SCENE_BG_BOT_B - GPU_SCENE_BG_TOP_B) * t) * 255.0f + 0.5f);
+		row = (const uint32_t *)(const void *)(pixels + (size_t)y * pitch);
+
+		for (x = 0; x < width; x++) {
+			px = row[x];
+			got_r = (int)((px >> 16) & 0xFFU);
+			got_g = (int)((px >> 8) & 0xFFU);
+			got_b = (int)(px & 0xFFU);
+			if (abs_diff_int(got_r, exp_r) > BG_DIFF_THRESHOLD ||
+			    abs_diff_int(got_g, exp_g) > BG_DIFF_THRESHOLD ||
+			    abs_diff_int(got_b, exp_b) > BG_DIFF_THRESHOLD) {
+				count++;
+			}
+		}
+	}
+
+	/* Return the count of foreground pixels deviating from the background. */
+	return count;
+}
+
+/* Reinterprets an IEEE-754 float as its 32-bit bit pattern. */
+static uint32_t
+float_bits(
+	float value)
+{
+	uint32_t bits;
+
+	/* Copy raw bytes to avoid strict-aliasing violations. */
+	memcpy(&bits, &value, sizeof(bits));
+
+	/* Return the raw 32-bit IEEE-754 representation. */
+	return bits;
+}
+
+/* Appends raw packet dwords to the command writer, flagging overflow if full. */
+static void
+cmd_append(
+	struct cmd_writer *writer,
+	const void *packet,
+	uint32_t dwords)
+{
+	/* Record overflow rather than writing past the end of the buffer. */
+	if (writer->overflow || dwords > writer->capacity - writer->count) {
+		writer->overflow = 1;
+		return;
+	}
+
+	memcpy(&writer->dwords[writer->count], packet, (size_t)dwords * sizeof(uint32_t));
+	writer->count += dwords;
+}
+
+/* Emits a GHCI CMD_BARRIER packet. */
+static void
+cmd_emit_barrier(
+	struct cmd_writer *writer,
+	uint32_t src_stage,
+	uint32_t dst_stage,
+	uint32_t flags)
+{
+	GhciCmdBarrier pkt;
+
+	memset(&pkt, 0, sizeof(pkt));
+	pkt.header = GHCI_MAKE_HEADER(GHCI_CMD_BARRIER, 4U, 0U);
+	pkt.src_stage_mask = src_stage;
+	pkt.dst_stage_mask = dst_stage;
+	pkt.flags = flags;
+	cmd_append(writer, &pkt, 4U);
+}
+
+/* Emits a GHCI CMD_SET_VIEWPORT packet spanning the full render target. */
+static void
+cmd_emit_viewport(
+	struct cmd_writer *writer,
+	uint32_t width,
+	uint32_t height)
+{
+	GhciCmdSetViewport pkt;
+
+	memset(&pkt, 0, sizeof(pkt));
+	pkt.header = GHCI_MAKE_HEADER(GHCI_CMD_SET_VIEWPORT, 7U, 0U);
+	pkt.x = 0.0f;
+	pkt.y = 0.0f;
+	pkt.width = (float)width;
+	pkt.height = (float)height;
+	pkt.min_depth = 0.0f;
+	pkt.max_depth = 1.0f;
+	cmd_append(writer, &pkt, 7U);
+}
+
+/* Emits a GHCI CMD_SET_SCISSOR packet spanning the full render target. */
+static void
+cmd_emit_scissor(
+	struct cmd_writer *writer,
+	uint32_t width,
+	uint32_t height)
+{
+	GhciCmdSetScissor pkt;
+
+	memset(&pkt, 0, sizeof(pkt));
+	pkt.header = GHCI_MAKE_HEADER(GHCI_CMD_SET_SCISSOR, 5U, 0U);
+	pkt.x = 0;
+	pkt.y = 0;
+	pkt.width = width;
+	pkt.height = height;
+	cmd_append(writer, &pkt, 5U);
+}
+
+/* Emits a GHCI CMD_BIND_PIPELINE packet referencing an in-memory PSO. */
+static void
+cmd_emit_bind_pipeline(
+	struct cmd_writer *writer,
+	uint64_t pso_va)
+{
+	GhciCmdBindPipeline pkt;
+
+	memset(&pkt, 0, sizeof(pkt));
+	pkt.header = GHCI_MAKE_HEADER(GHCI_CMD_BIND_PIPELINE, 3U, 0U);
+	pkt.pso_gpu_va_lo = (uint32_t)pso_va;
+	pkt.pso_gpu_va_hi = (uint32_t)(pso_va >> 32);
+	cmd_append(writer, &pkt, 3U);
+}
+
+/* Emits a GHCI CMD_BIND_VERTEX_BUFFERS packet for binding slot 0. */
+static void
+cmd_emit_bind_vb0(
+	struct cmd_writer *writer,
+	uint64_t vb_va,
+	uint32_t size_bytes,
+	uint32_t stride_bytes)
+{
+	uint32_t pkt[6];
+
+	pkt[0] = GHCI_MAKE_HEADER(GHCI_CMD_BIND_VERTEX_BUFFERS, 6U, 0U);
+	pkt[1] = (1U << 16) | 0U;
+	pkt[2] = (uint32_t)vb_va;
+	pkt[3] = (uint32_t)(vb_va >> 32);
+	pkt[4] = size_bytes;
+	pkt[5] = stride_bytes;
+	cmd_append(writer, pkt, 6U);
+}
+
+/* Emits a GHCI CMD_LOAD_CONST packet writing dwords into the constant bank. */
+static void
+cmd_emit_load_const(
+	struct cmd_writer *writer,
+	uint32_t offset_dwords,
+	const uint32_t *data,
+	uint32_t count_dwords)
+{
+	GhciCmdLoadConst hdr;
+
+	memset(&hdr, 0, sizeof(hdr));
+	hdr.header = GHCI_MAKE_HEADER(GHCI_CMD_LOAD_CONST, 3U + count_dwords, 0U);
+	hdr.offset_dwords = offset_dwords;
+	hdr.count_dwords = count_dwords;
+	cmd_append(writer, &hdr, 3U);
+	cmd_append(writer, data, count_dwords);
+}
+
+/* Emits a GHCI CMD_BEGIN_RENDER_PASS packet clearing color and depth. */
+static void
+cmd_emit_begin_rp(
+	struct cmd_writer *writer,
+	const struct gpu_scene_layout *layout,
+	uint32_t target_index)
+{
+	GhciCmdBeginRenderPass pkt;
+	uint64_t rp_va;
+	uint32_t clear_flags;
+
+	rp_va = layout->res_va + (target_index == 0U ? GPU_SCENE_OFF_RP0 : GPU_SCENE_OFF_RP1);
+	clear_flags = (1U << 0);
+	if (layout->depth_format != 0)
+		clear_flags |= (1U << 8) | (1U << 9);
+
+	memset(&pkt, 0, sizeof(pkt));
+	pkt.header = GHCI_MAKE_HEADER(GHCI_CMD_BEGIN_RENDER_PASS, 10U, 0U);
+	pkt.render_pass_desc_va_lo = (uint32_t)rp_va;
+	pkt.render_pass_desc_va_hi = (uint32_t)(rp_va >> 32);
+	pkt.render_area_offset = 0U;
+	pkt.render_area_extent = (layout->width & 0xFFFFU) | ((layout->height & 0xFFFFU) << 16);
+	pkt.color_clear_rgba = GPU_SCENE_CLEAR_RGBA;
+	pkt.depth_clear_value = float_bits(1.0f);
+	pkt.stencil_clear_value = 0U;
+	pkt.flags = clear_flags;
+	pkt.reserved = 0U;
+	cmd_append(writer, &pkt, 10U);
+}
+
+/* Emits a non-indexed GHCI CMD_DRAW packet. */
+static void
+cmd_emit_draw(
+	struct cmd_writer *writer,
+	uint32_t vertex_count)
+{
+	GhciCmdDraw pkt;
+
+	memset(&pkt, 0, sizeof(pkt));
+	pkt.header = GHCI_MAKE_HEADER(GHCI_CMD_DRAW, 5U, 0U);
+	pkt.vertex_count = vertex_count;
+	pkt.instance_count = 1U;
+	pkt.first_vertex = 0U;
+	pkt.first_instance = 0U;
+	cmd_append(writer, &pkt, 5U);
+}
+
+/* Emits a GHCI CMD_END_RENDER_PASS packet. */
+static void
+cmd_emit_end_rp(
+	struct cmd_writer *writer)
+{
+	GhciCmdEndRenderPass pkt;
+
+	pkt.header = GHCI_MAKE_HEADER(GHCI_CMD_END_RENDER_PASS, 1U, 0U);
+	cmd_append(writer, &pkt, 1U);
+}
+
+/* Initializes one 128-byte GhciPipelineState for background or 3D geometry. */
+static void
+init_pipeline_state(
+	GhciPipelineState *pso,
+	const struct gpu_scene_layout *layout,
+	int enable_depth,
+	int enable_cull)
+{
+	uint32_t cull_mode;
+
+	memset(pso, 0, sizeof(*pso));
+	pso->vs_code_va = layout->res_va + GPU_SCENE_OFF_VS;
+	pso->fs_code_va = layout->res_va + GPU_SCENE_OFF_FS;
+	pso->flags = GHCI_TOPOLOGY_TRIANGLE | (0x0FU << 12);
+
+	/* Select back-face culling with CCW front faces when requested. */
+	cull_mode = enable_cull ? GHCI_CULL_BACK : GHCI_CULL_NONE;
+	pso->raster_state = cull_mode |
+			    (GHCI_FRONT_CCW << 2) |
+			    (GHCI_POLYGON_FILL << 3) |
+			    (16U << 6);
+
+	/* Enable depth test and write with LESS comparison when depth is active. */
+	if (enable_depth)
+		pso->depth_stencil_state = 1U | (1U << 1) | (GHCI_COMPARE_LESS << 2);
+	else
+		pso->depth_stencil_state = 0U;
+
+	/* Disable blending and enable writes to all four RGBA channels. */
+	pso->blend_state = 0x0FU << 27;
+	pso->vertex_strides = GPU_SCENE_VERTEX_BYTES;
+	pso->shader_resource_limits = GPU_SCENE_VS_REGS |
+				      (GPU_SCENE_FS_REGS << 8) |
+				      (GPU_SCENE_VARYING_VEC4 << 24);
+	pso->compute_local_size = 0U;
+	pso->compute_lds_and_flags = 0U;
+
+	/* Bind three vec4 attributes (position, normal, color) from slot 0. */
+	pso->attributes[0] = GHCI_VERTEX_ATTR_PACK(GHCI_FMT_R32G32B32A32_SFLOAT,
+						   0U,
+						   GHCI_VERTEX_INPUT_RATE_VERTEX,
+						   0U);
+	pso->attributes[1] = GHCI_VERTEX_ATTR_PACK(GHCI_FMT_R32G32B32A32_SFLOAT,
+						   0U,
+						   GHCI_VERTEX_INPUT_RATE_VERTEX,
+						   16U);
+	pso->attributes[2] = GHCI_VERTEX_ATTR_PACK(GHCI_FMT_R32G32B32A32_SFLOAT,
+						   0U,
+						   GHCI_VERTEX_INPUT_RATE_VERTEX,
+						   32U);
+}
+
+/* Initializes one 192-byte GhciRenderPassDesc for color target 0 or 1. */
+static void
+init_render_pass_desc(
+	GhciRenderPassDesc *rp,
+	const struct gpu_scene_layout *layout,
+	uint32_t target_index)
+{
+	memset(rp, 0, sizeof(*rp));
+
+	/* Configure color attachment 0 with LoadOp=Clear and StoreOp=Store. */
+	rp->colors[0].image_va = layout->color_va[target_index];
+	rp->colors[0].row_pitch_bytes = layout->color_pitch;
+	rp->colors[0].format = layout->color_format;
+	rp->colors[0].ops = 1U;
+
+	/* Configure the depth attachment when the hardware supports depth formats. */
+	if (layout->depth_format != 0 && layout->depth_va != 0) {
+		rp->depth_stencil.depth_stencil_va = layout->depth_va;
+		rp->depth_stencil.row_pitch_bytes = layout->depth_pitch;
+		rp->depth_stencil.format = layout->depth_format;
+		rp->depth_stencil.ops = 1U | (1U << 4);
+	}
+
+	rp->width = (uint16_t)layout->width;
+	rp->height = (uint16_t)layout->height;
+	rp->layers = 1U;
+	rp->samples = 1U;
+}
+
+/* Populates a single 48-byte vertex record. */
+static void
+set_vertex(
+	struct gpu_scene_vertex *vtx,
+	float px,
+	float py,
+	float pz,
+	float pw,
+	float nx,
+	float ny,
+	float nz,
+	float cr,
+	float cg,
+	float cb)
+{
+	vtx->pos[0] = px;
+	vtx->pos[1] = py;
+	vtx->pos[2] = pz;
+	vtx->pos[3] = pw;
+	vtx->norm[0] = nx;
+	vtx->norm[1] = ny;
+	vtx->norm[2] = nz;
+	vtx->norm[3] = 0.0f;
+	vtx->col[0] = cr;
+	vtx->col[1] = cg;
+	vtx->col[2] = cb;
+	vtx->col[3] = 1.0f;
+}
+
+/* Builds a two-triangle clip-space quad giving a dark vertical gradient. */
+static void
+fill_background_vertices(
+	struct gpu_scene_vertex *verts)
+{
+	/* Triangle 0: top-left, bottom-left, bottom-right. */
+	set_vertex(&verts[0], -1.0f, -1.0f, 0.99f, 1.0f, 0.0f, 0.0f, 1.0f,
+		   GPU_SCENE_BG_TOP_R, GPU_SCENE_BG_TOP_G, GPU_SCENE_BG_TOP_B);
+	set_vertex(&verts[1], -1.0f,  1.0f, 0.99f, 1.0f, 0.0f, 0.0f, 1.0f,
+		   GPU_SCENE_BG_BOT_R, GPU_SCENE_BG_BOT_G, GPU_SCENE_BG_BOT_B);
+	set_vertex(&verts[2],  1.0f,  1.0f, 0.99f, 1.0f, 0.0f, 0.0f, 1.0f,
+		   GPU_SCENE_BG_BOT_R, GPU_SCENE_BG_BOT_G, GPU_SCENE_BG_BOT_B);
+
+	/* Triangle 1: top-left, bottom-right, top-right. */
+	set_vertex(&verts[3], -1.0f, -1.0f, 0.99f, 1.0f, 0.0f, 0.0f, 1.0f,
+		   GPU_SCENE_BG_TOP_R, GPU_SCENE_BG_TOP_G, GPU_SCENE_BG_TOP_B);
+	set_vertex(&verts[4],  1.0f,  1.0f, 0.99f, 1.0f, 0.0f, 0.0f, 1.0f,
+		   GPU_SCENE_BG_BOT_R, GPU_SCENE_BG_BOT_G, GPU_SCENE_BG_BOT_B);
+	set_vertex(&verts[5],  1.0f, -1.0f, 0.99f, 1.0f, 0.0f, 0.0f, 1.0f,
+		   GPU_SCENE_BG_TOP_R, GPU_SCENE_BG_TOP_G, GPU_SCENE_BG_TOP_B);
+}
+
+/* Emits two CCW triangles for one face of the cube. */
+static void
+write_cube_face(
+	struct gpu_scene_vertex *out,
+	const float corners[4][3],
+	const float normal[3],
+	const float color[3])
+{
+	/* Triangle 0: corners 0, 1, 2. */
+	set_vertex(&out[0], corners[0][0], corners[0][1], corners[0][2], 1.0f,
+		   normal[0], normal[1], normal[2], color[0], color[1], color[2]);
+	set_vertex(&out[1], corners[1][0], corners[1][1], corners[1][2], 1.0f,
+		   normal[0], normal[1], normal[2], color[0], color[1], color[2]);
+	set_vertex(&out[2], corners[2][0], corners[2][1], corners[2][2], 1.0f,
+		   normal[0], normal[1], normal[2], color[0], color[1], color[2]);
+
+	/* Triangle 1: corners 0, 2, 3. */
+	set_vertex(&out[3], corners[0][0], corners[0][1], corners[0][2], 1.0f,
+		   normal[0], normal[1], normal[2], color[0], color[1], color[2]);
+	set_vertex(&out[4], corners[2][0], corners[2][1], corners[2][2], 1.0f,
+		   normal[0], normal[1], normal[2], color[0], color[1], color[2]);
+	set_vertex(&out[5], corners[3][0], corners[3][1], corners[3][2], 1.0f,
+		   normal[0], normal[1], normal[2], color[0], color[1], color[2]);
+}
+
+/* Builds the 36 vertices of a 6-color cube with outward normals and CCW winding. */
+static void
+fill_cube_vertices(
+	struct gpu_scene_vertex *verts)
+{
+	static const float pos_z[4][3] = {
+		{ -CUBE_HALF_SIZE, -CUBE_HALF_SIZE,  CUBE_HALF_SIZE },
+		{  CUBE_HALF_SIZE, -CUBE_HALF_SIZE,  CUBE_HALF_SIZE },
+		{  CUBE_HALF_SIZE,  CUBE_HALF_SIZE,  CUBE_HALF_SIZE },
+		{ -CUBE_HALF_SIZE,  CUBE_HALF_SIZE,  CUBE_HALF_SIZE }
+	};
+	static const float neg_z[4][3] = {
+		{  CUBE_HALF_SIZE, -CUBE_HALF_SIZE, -CUBE_HALF_SIZE },
+		{ -CUBE_HALF_SIZE, -CUBE_HALF_SIZE, -CUBE_HALF_SIZE },
+		{ -CUBE_HALF_SIZE,  CUBE_HALF_SIZE, -CUBE_HALF_SIZE },
+		{  CUBE_HALF_SIZE,  CUBE_HALF_SIZE, -CUBE_HALF_SIZE }
+	};
+	static const float pos_x[4][3] = {
+		{  CUBE_HALF_SIZE, -CUBE_HALF_SIZE,  CUBE_HALF_SIZE },
+		{  CUBE_HALF_SIZE, -CUBE_HALF_SIZE, -CUBE_HALF_SIZE },
+		{  CUBE_HALF_SIZE,  CUBE_HALF_SIZE, -CUBE_HALF_SIZE },
+		{  CUBE_HALF_SIZE,  CUBE_HALF_SIZE,  CUBE_HALF_SIZE }
+	};
+	static const float neg_x[4][3] = {
+		{ -CUBE_HALF_SIZE, -CUBE_HALF_SIZE, -CUBE_HALF_SIZE },
+		{ -CUBE_HALF_SIZE, -CUBE_HALF_SIZE,  CUBE_HALF_SIZE },
+		{ -CUBE_HALF_SIZE,  CUBE_HALF_SIZE,  CUBE_HALF_SIZE },
+		{ -CUBE_HALF_SIZE,  CUBE_HALF_SIZE, -CUBE_HALF_SIZE }
+	};
+	static const float pos_y[4][3] = {
+		{ -CUBE_HALF_SIZE,  CUBE_HALF_SIZE,  CUBE_HALF_SIZE },
+		{  CUBE_HALF_SIZE,  CUBE_HALF_SIZE,  CUBE_HALF_SIZE },
+		{  CUBE_HALF_SIZE,  CUBE_HALF_SIZE, -CUBE_HALF_SIZE },
+		{ -CUBE_HALF_SIZE,  CUBE_HALF_SIZE, -CUBE_HALF_SIZE }
+	};
+	static const float neg_y[4][3] = {
+		{ -CUBE_HALF_SIZE, -CUBE_HALF_SIZE, -CUBE_HALF_SIZE },
+		{  CUBE_HALF_SIZE, -CUBE_HALF_SIZE, -CUBE_HALF_SIZE },
+		{  CUBE_HALF_SIZE, -CUBE_HALF_SIZE,  CUBE_HALF_SIZE },
+		{ -CUBE_HALF_SIZE, -CUBE_HALF_SIZE,  CUBE_HALF_SIZE }
+	};
+	static const float n_pz[3] = {  0.0f,  0.0f,  1.0f };
+	static const float n_nz[3] = {  0.0f,  0.0f, -1.0f };
+	static const float n_px[3] = {  1.0f,  0.0f,  0.0f };
+	static const float n_nx[3] = { -1.0f,  0.0f,  0.0f };
+	static const float n_py[3] = {  0.0f,  1.0f,  0.0f };
+	static const float n_ny[3] = {  0.0f, -1.0f,  0.0f };
+	static const float c_pz[3] = { 0.94f, 0.24f, 0.22f };
+	static const float c_nz[3] = { 0.16f, 0.82f, 0.88f };
+	static const float c_px[3] = { 0.20f, 0.84f, 0.36f };
+	static const float c_nx[3] = { 0.86f, 0.28f, 0.80f };
+	static const float c_py[3] = { 0.96f, 0.82f, 0.20f };
+	static const float c_ny[3] = { 0.28f, 0.48f, 0.96f };
+
+	/* Populate all six cube faces with distinct vivid colors. */
+	write_cube_face(&verts[0],  pos_z, n_pz, c_pz);
+	write_cube_face(&verts[6],  neg_z, n_nz, c_nz);
+	write_cube_face(&verts[12], pos_x, n_px, c_px);
+	write_cube_face(&verts[18], neg_x, n_nx, c_nx);
+	write_cube_face(&verts[24], pos_y, n_py, c_py);
+	write_cube_face(&verts[30], neg_y, n_ny, c_ny);
+}
+
+/* Fills constant bank values for an unlit clip-space background quad draw. */
+static void
+build_bg_constants(
+	uint32_t out_const[CONST_COUNT_DWORDS])
+{
+	float vals[CONST_COUNT_DWORDS];
+	uint32_t i;
+
+	memset(vals, 0, sizeof(vals));
+
+	/* Identity 4x4 matrix in c0..c15 passes clip coordinates unchanged. */
+	vals[0] = 1.0f;
+	vals[5] = 1.0f;
+	vals[10] = 1.0f;
+	vals[15] = 1.0f;
+
+	/* Ambient 1.0 with diffuse 0.0 outputs vertex gradient colors unmodified. */
+	vals[19] = 1.0f;
+	vals[20] = 0.0f;
+
+	/* Convert floats to IEEE-754 dwords for CMD_LOAD_CONST. */
+	for (i = 0; i < CONST_COUNT_DWORDS; i++)
+		out_const[i] = float_bits(vals[i]);
+}
+
+/* Computes MVP matrix rows and object-space light constants for one frame. */
+static void
+build_3d_constants(
+	uint32_t out_const[CONST_COUNT_DWORDS],
+	float aspect,
+	float angle_x,
+	float angle_y)
+{
+	float vals[CONST_COUNT_DWORDS];
+	float cx;
+	float sx;
+	float cy;
+	float sy;
+	float r[3][3];
+	float fx;
+	float fy;
+	float a;
+	float b;
+	float lw[3];
+	float l_len;
+	float lo[3];
+	uint32_t i;
+
+	cx = cosf(angle_x);
+	sx = sinf(angle_x);
+	cy = cosf(angle_y);
+	sy = sinf(angle_y);
+
+	/* Compose model rotation R = Rx(angle_x) * Ry(angle_y). */
+	r[0][0] = cy;
+	r[0][1] = 0.0f;
+	r[0][2] = sy;
+	r[1][0] = sx * sy;
+	r[1][1] = cx;
+	r[1][2] = -sx * cy;
+	r[2][0] = -cx * sy;
+	r[2][1] = sx;
+	r[2][2] = cx * cy;
+
+	/*
+	 * Perspective projection into GHCI/Vulkan clip space (X right, Y down,
+	 * Z in [0, W]) with camera at (0, 0, CAMERA_DISTANCE) looking toward -Z.
+	 */
+	fx = PROJ_FOCAL / aspect;
+	fy = -PROJ_FOCAL;
+	a = PROJ_FAR / (PROJ_FAR - PROJ_NEAR);
+	b = -(PROJ_FAR * PROJ_NEAR) / (PROJ_FAR - PROJ_NEAR);
+
+	/* Row 0: X_clip = fx * (r00*x + r01*y + r02*z). */
+	vals[0] = fx * r[0][0];
+	vals[1] = fx * r[0][1];
+	vals[2] = fx * r[0][2];
+	vals[3] = 0.0f;
+
+	/* Row 1: Y_clip = fy * (r10*x + r11*y + r12*z). */
+	vals[4] = fy * r[1][0];
+	vals[5] = fy * r[1][1];
+	vals[6] = fy * r[1][2];
+	vals[7] = 0.0f;
+
+	/* Row 2: Z_clip = a * (CAMERA_DISTANCE - wz) + b. */
+	vals[8] = -a * r[2][0];
+	vals[9] = -a * r[2][1];
+	vals[10] = -a * r[2][2];
+	vals[11] = a * CAMERA_DISTANCE + b;
+
+	/* Row 3: W_clip = CAMERA_DISTANCE - wz. */
+	vals[12] = -r[2][0];
+	vals[13] = -r[2][1];
+	vals[14] = -r[2][2];
+	vals[15] = CAMERA_DISTANCE;
+
+	/* Rotate the single world-space directional light into object space via R^T. */
+	lw[0] = 0.15f;
+	lw[1] = 0.45f;
+	lw[2] = 0.88f;
+	l_len = sqrtf(lw[0] * lw[0] + lw[1] * lw[1] + lw[2] * lw[2]);
+	lw[0] /= l_len;
+	lw[1] /= l_len;
+	lw[2] /= l_len;
+
+	lo[0] = r[0][0] * lw[0] + r[1][0] * lw[1] + r[2][0] * lw[2];
+	lo[1] = r[0][1] * lw[0] + r[1][1] * lw[1] + r[2][1] * lw[2];
+	lo[2] = r[0][2] * lw[0] + r[1][2] * lw[1] + r[2][2] * lw[2];
+
+	vals[16] = lo[0];
+	vals[17] = lo[1];
+	vals[18] = lo[2];
+	vals[19] = LIGHT_AMBIENT;
+	vals[20] = LIGHT_DIFFUSE;
+
+	/* Convert all 21 constant floats to IEEE-754 dwords. */
+	for (i = 0; i < CONST_COUNT_DWORDS; i++)
+		out_const[i] = float_bits(vals[i]);
+}
+
+/* Returns the absolute integer difference between two channel values. */
+static int
+abs_diff_int(
+	int a,
+	int b)
+{
+	/* Compute positive distance without signed overflow. */
+	if (a >= b)
+		return a - b;
+
+	/* Return the positive difference when b exceeds a. */
+	return b - a;
+}

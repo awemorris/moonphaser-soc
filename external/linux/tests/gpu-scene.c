@@ -41,6 +41,7 @@
 #include "drm_mode.h"
 #include "ghci_cmd.h"
 #include "ghci_drm.h"
+#include "gpu-scene-render.h"
 
 #define DEVICE_DEFAULT		"/dev/dri/card0"
 #define WAIT_SECONDS		10
@@ -57,6 +58,13 @@
 #define PATTERN_GRID_STEP	32U
 #define EVENT_READ_BYTES	1024U
 #define PROBE_RETRIES		4U
+#define VERSION_MINOR_1_1	1U
+#define GHCI_FMT_CAP_DS_BIT	(1U << 4)
+#define CUBE_START_AX		0.45f
+#define CUBE_START_AY		(-0.62f)
+#define CUBE_STEP_AX		0.017f
+#define CUBE_STEP_AY		0.025f
+#define INITIAL_CLEAR_XRGB	0xFF0A0F1FU
 
 /* Scenes selectable on the command line. */
 enum scene_kind {
@@ -79,8 +87,33 @@ struct scanout_buffer {
 	uint32_t height;
 	uint32_t pitch;
 	uint64_t size;
+	uint64_t gpu_addr;
 	uint8_t *pixels;
 	int is_dumb;
+};
+
+/*
+ * Non-scanout GHCI buffer object mapped into CPU memory.
+ *
+ * Used for depth storage and the static resource buffer holding shaders,
+ * pipeline state objects, render pass descriptors, and vertex data.
+ */
+struct ghci_buffer {
+	uint32_t handle;
+	uint64_t size;
+	uint64_t gpu_addr;
+	uint8_t *pixels;
+};
+
+/*
+ * Queried GHCI device capabilities needed for 3D scene setup.
+ *
+ * Records whether L2 invalidation is supported and which depth attachment
+ * format the hardware advertises.
+ */
+struct ghci_caps_info {
+	int invalidate_l2;
+	uint8_t depth_format;
 };
 
 /*
@@ -152,6 +185,16 @@ static uint64_t count_non_background(const struct scanout_buffer *buf, uint32_t 
 static void save_ppm_file(const char *path, const struct scanout_buffer *buf);
 static void wait_flip_event(uint64_t expected_user_data);
 static void hold_until_stopped(void);
+static void query_ghci_device(struct ghci_caps_info *out_caps);
+static void ghci_vm_setup(void);
+static void ghci_vm_teardown(void);
+static void ghci_buffer_create(struct ghci_buffer *buf, uint64_t bytes, uint32_t flags);
+static void ghci_buffer_destroy(struct ghci_buffer *buf);
+static void ghci_scanout_create(struct scanout_buffer *buf, uint32_t width, uint32_t height);
+static void fill_buffer_solid(struct scanout_buffer *buf, uint32_t xrgb);
+static void check_ghci_vm_usable(void);
+static double submit_and_wait_ghci(const uint32_t *dwords, uint32_t count, const struct drm_ghci_submit_bo *bos, uint32_t bo_count);
+static void run_gpu_3d_scene(const struct run_options *opts);
 static void run_pattern_scene(const struct run_options *opts);
 static void usage_exit(void);
 static void parse_arguments(int argc, char **argv, struct run_options *opts);
@@ -186,6 +229,8 @@ main(
 	/* Dispatch to the requested scene implementation. */
 	if (opts.scene == SCENE_PATTERN) {
 		run_pattern_scene(&opts);
+	} else if (opts.scene == SCENE_CUBE) {
+		run_gpu_3d_scene(&opts);
 	} else {
 		fail_errno(ENOSYS, "scene %s is not implemented yet", scene_name(opts.scene));
 	}
@@ -1102,6 +1147,532 @@ hold_until_stopped(void)
 	/* Wait until SIGINT or SIGTERM sets stop_requested. */
 	while (!stop_requested)
 		(void)poll(NULL, 0, 100);
+}
+
+/* Verifies the GHCI driver, checks flat inline mode, and selects depth format. */
+static void
+query_ghci_device(
+	struct ghci_caps_info *out_caps)
+{
+	static uint32_t caps[GHCI_CAPS_MAX_DWORDS];
+	struct drm_version version;
+	struct drm_ghci_dev_info info;
+	struct drm_ghci_dev_query query;
+	char driver_name[32];
+	uint32_t caps_dwords;
+	uint32_t l2_kib;
+
+	memset(out_caps, 0, sizeof(*out_caps));
+
+	/* Confirm the opened card is driven by the GHCI DRM driver. */
+	memset(&version, 0, sizeof(version));
+	memset(driver_name, 0, sizeof(driver_name));
+	version.name = driver_name;
+	version.name_len = sizeof(driver_name) - 1U;
+	must_drm_ioctl("DRM_IOCTL_VERSION", DRM_IOCTL_VERSION, &version);
+	if (strcmp(driver_name, DRM_GHCI_DRIVER_NAME) != 0)
+		fail_errno(ENODEV, "driver is \"%s\", expected \"%s\"", driver_name, DRM_GHCI_DRIVER_NAME);
+
+	/* Query GHCI device information and verify flat inline-submit mode. */
+	memset(&info, 0, sizeof(info));
+	memset(&query, 0, sizeof(query));
+	query.type = DRM_GHCI_DEV_QUERY_INFO;
+	query.size = sizeof(info);
+	query.pointer = (uint64_t)(uintptr_t)&info;
+	must_drm_ioctl("DRM_IOCTL_GHCI_DEV_QUERY(INFO)", DRM_IOCTL_GHCI_DEV_QUERY, &query);
+
+	if (info.address_mode != DRM_GHCI_ADDRESS_FLAT ||
+	    info.protection == DRM_GHCI_PROTECTION_PROT ||
+	    (info.flags & DRM_GHCI_DEV_INFO_INLINE_SUBMIT) == 0)
+		fail_errno(ENOTSUP, "GHCI device does not support flat inline submit");
+
+	/* Query the GHCI capability block for cache and format feature flags. */
+	memset(caps, 0, sizeof(caps));
+	memset(&query, 0, sizeof(query));
+	query.type = DRM_GHCI_DEV_QUERY_CAPS;
+	query.size = sizeof(caps);
+	query.pointer = (uint64_t)(uintptr_t)caps;
+	must_drm_ioctl("DRM_IOCTL_GHCI_DEV_QUERY(CAPS)", DRM_IOCTL_GHCI_DEV_QUERY, &query);
+
+	caps_dwords = query.size / 4U;
+	if (caps_dwords > GHCI_CAPS_MAX_DWORDS)
+		caps_dwords = GHCI_CAPS_MAX_DWORDS;
+
+	l2_kib = caps[GHCI_CAP_WORD_MEM_CACHE_CFG] & 0xFFFFU;
+	if (l2_kib != 0 && (info.ghci_version & 0xFFFFU) >= VERSION_MINOR_1_1)
+		out_caps->invalidate_l2 = 1;
+
+	/* Prefer D32F if advertised, then D24S8 / X8D24, else disable depth. */
+	if (caps_dwords > GHCI_CAP_WORD_FMT_BASE + GHCI_FMT_D32_SFLOAT &&
+	    (caps[GHCI_CAP_WORD_FMT_BASE + GHCI_FMT_D32_SFLOAT] & GHCI_FMT_CAP_DS_BIT) != 0) {
+		out_caps->depth_format = GHCI_FMT_D32_SFLOAT;
+	} else if (caps_dwords > GHCI_CAP_WORD_FMT_BASE + GHCI_FMT_D24_UNORM_S8_UINT &&
+		   (caps[GHCI_CAP_WORD_FMT_BASE + GHCI_FMT_D24_UNORM_S8_UINT] & GHCI_FMT_CAP_DS_BIT) != 0) {
+		out_caps->depth_format = GHCI_FMT_D24_UNORM_S8_UINT;
+	} else if (caps_dwords > GHCI_CAP_WORD_FMT_BASE + GHCI_FMT_X8D24_UNORM_P32 &&
+		   (caps[GHCI_CAP_WORD_FMT_BASE + GHCI_FMT_X8D24_UNORM_P32] & GHCI_FMT_CAP_DS_BIT) != 0) {
+		out_caps->depth_format = GHCI_FMT_X8D24_UNORM_P32;
+	} else {
+		out_caps->depth_format = 0U;
+	}
+}
+
+/* Creates the GHCI VM used to submit 3D rendering jobs. */
+static void
+ghci_vm_setup(void)
+{
+	struct drm_ghci_vm_create create;
+
+	memset(&create, 0, sizeof(create));
+	must_drm_ioctl("DRM_IOCTL_GHCI_VM_CREATE", DRM_IOCTL_GHCI_VM_CREATE, &create);
+	ghci_vm_id = create.vm_id;
+	ghci_vm_active = 1;
+}
+
+/* Destroys the active GHCI VM during cleanup. */
+static void
+ghci_vm_teardown(void)
+{
+	struct drm_ghci_vm_destroy destroy;
+
+	if (!ghci_vm_active || drm_fd < 0)
+		return;
+
+	memset(&destroy, 0, sizeof(destroy));
+	destroy.vm_id = ghci_vm_id;
+	(void)drm_ioctl_retry(DRM_IOCTL_GHCI_VM_DESTROY, &destroy);
+	ghci_vm_active = 0;
+	ghci_vm_id = 0;
+}
+
+/* Allocates and CPU-maps a GHCI buffer object. */
+static void
+ghci_buffer_create(
+	struct ghci_buffer *buf,
+	uint64_t bytes,
+	uint32_t flags)
+{
+	struct drm_ghci_bo_create create;
+	struct drm_ghci_bo_mmap_offset map;
+	void *mapped;
+
+	memset(buf, 0, sizeof(*buf));
+
+	/* Create the contiguous flat-mode GHCI BO. */
+	memset(&create, 0, sizeof(create));
+	create.size = bytes;
+	create.flags = flags;
+	must_drm_ioctl("DRM_IOCTL_GHCI_BO_CREATE", DRM_IOCTL_GHCI_BO_CREATE, &create);
+
+	buf->handle = create.handle;
+	buf->size = bytes;
+	buf->gpu_addr = create.gpu_addr;
+
+	/* Request its mmap offset and map it for CPU access. */
+	memset(&map, 0, sizeof(map));
+	map.handle = buf->handle;
+	must_drm_ioctl("DRM_IOCTL_GHCI_BO_MMAP_OFFSET", DRM_IOCTL_GHCI_BO_MMAP_OFFSET, &map);
+
+	mapped = mmap(NULL, (size_t)bytes, PROT_READ | PROT_WRITE, MAP_SHARED, drm_fd, (off_t)map.offset);
+	if (mapped == MAP_FAILED)
+		fail_errno(errno, "mmap of GHCI BO (%llu bytes) failed", (unsigned long long)bytes);
+
+	buf->pixels = (uint8_t *)mapped;
+}
+
+/* Unmaps and closes a non-scanout GHCI buffer object. */
+static void
+ghci_buffer_destroy(
+	struct ghci_buffer *buf)
+{
+	struct drm_gem_close gem_close;
+
+	if (buf->pixels != NULL && buf->size > 0) {
+		munmap(buf->pixels, (size_t)buf->size);
+		buf->pixels = NULL;
+	}
+
+	if (buf->handle != 0 && drm_fd >= 0) {
+		memset(&gem_close, 0, sizeof(gem_close));
+		gem_close.handle = buf->handle;
+		(void)drm_ioctl_retry(DRM_IOCTL_GEM_CLOSE, &gem_close);
+		buf->handle = 0;
+	}
+}
+
+/* Allocates a SCANOUT GHCI BO, maps it, and registers an XRGB8888 KMS FB. */
+static void
+ghci_scanout_create(
+	struct scanout_buffer *buf,
+	uint32_t width,
+	uint32_t height)
+{
+	struct ghci_buffer bo;
+	struct drm_mode_fb_cmd2 fb;
+	uint32_t pitch;
+	uint64_t bytes;
+
+	memset(buf, 0, sizeof(*buf));
+
+	/* Align row pitch to 64 bytes (2560 bytes for 640x480). */
+	pitch = (width * 4U + 63U) & ~63U;
+	bytes = (uint64_t)pitch * (uint64_t)height;
+
+	/* Create a scanout-capable GHCI BO and map it for CPU verification/save. */
+	ghci_buffer_create(&bo, bytes, DRM_GHCI_BO_SCANOUT);
+	buf->handle = bo.handle;
+	buf->width = width;
+	buf->height = height;
+	buf->pitch = pitch;
+	buf->size = bytes;
+	buf->gpu_addr = bo.gpu_addr;
+	buf->pixels = bo.pixels;
+	buf->is_dumb = 0;
+
+	/* Register the scanout BO as an XRGB8888 KMS framebuffer via AddFB2. */
+	memset(&fb, 0, sizeof(fb));
+	fb.width = width;
+	fb.height = height;
+	fb.pixel_format = DRM_FORMAT_XRGB8888;
+	fb.handles[0] = buf->handle;
+	fb.pitches[0] = buf->pitch;
+	fb.offsets[0] = 0U;
+	must_drm_ioctl("DRM_IOCTL_MODE_ADDFB2", DRM_IOCTL_MODE_ADDFB2, &fb);
+
+	buf->fb_id = fb.fb_id;
+}
+
+/* Fills a scanout buffer with one solid XRGB8888 pixel value. */
+static void
+fill_buffer_solid(
+	struct scanout_buffer *buf,
+	uint32_t xrgb)
+{
+	uint32_t *row;
+	uint32_t y;
+	uint32_t x;
+
+	/* Fill each scanline using the buffer's scanout pitch. */
+	for (y = 0; y < buf->height; y++) {
+		row = (uint32_t *)(void *)(buf->pixels + (size_t)y * buf->pitch);
+		for (x = 0; x < buf->width; x++)
+			row[x] = xrgb;
+	}
+}
+
+/* Verifies that the active GHCI VM has not taken a GPU fault. */
+static void
+check_ghci_vm_usable(void)
+{
+	struct drm_ghci_vm_get_state state;
+
+	memset(&state, 0, sizeof(state));
+	state.vm_id = ghci_vm_id;
+	must_drm_ioctl("DRM_IOCTL_GHCI_VM_GET_STATE", DRM_IOCTL_GHCI_VM_GET_STATE, &state);
+	if (state.state != DRM_GHCI_VM_USABLE)
+		fail_errno(EIO, "GHCI VM entered faulted state %u", state.state);
+}
+
+/* Submits one inline command buffer to the GPU, waits up to 10 s, and returns ms. */
+static double
+submit_and_wait_ghci(
+	const uint32_t *dwords,
+	uint32_t count,
+	const struct drm_ghci_submit_bo *bos,
+	uint32_t bo_count)
+{
+	struct drm_ghci_submit_chunk chunk;
+	struct drm_ghci_submit submit;
+	struct drm_ghci_bo_wait wait;
+	int64_t t0;
+	int64_t t1;
+	int64_t deadline;
+	uint32_t i;
+	int ret;
+
+	/* Prepare the single inline command chunk and submit structure. */
+	memset(&chunk, 0, sizeof(chunk));
+	chunk.addr = (uint64_t)(uintptr_t)dwords;
+	chunk.dwords = count;
+
+	memset(&submit, 0, sizeof(submit));
+	submit.vm_id = ghci_vm_id;
+	submit.chunks.stride = sizeof(chunk);
+	submit.chunks.count = 1U;
+	submit.chunks.array = (uint64_t)(uintptr_t)&chunk;
+	submit.bos.stride = sizeof(*bos);
+	submit.bos.count = bo_count;
+	submit.bos.array = (uint64_t)(uintptr_t)bos;
+
+	/* Time the full GPU submit-to-completion interval. */
+	t0 = monotonic_ns();
+	must_drm_ioctl("DRM_IOCTL_GHCI_SUBMIT", DRM_IOCTL_GHCI_SUBMIT, &submit);
+
+	deadline = t0 + (int64_t)WAIT_SECONDS * 1000000000LL;
+	for (i = 0; i < bo_count; i++) {
+		memset(&wait, 0, sizeof(wait));
+		wait.handle = bos[i].handle;
+		wait.timeout_ns = deadline;
+		ret = drm_ioctl_retry(DRM_IOCTL_GHCI_BO_WAIT, &wait);
+		if (ret != 0) {
+			if (errno == ETIMEDOUT)
+				fail_errno(ETIMEDOUT, "GPU did not finish in %d s", WAIT_SECONDS);
+			fail_errno(errno, "DRM_IOCTL_GHCI_BO_WAIT failed");
+		}
+	}
+
+	t1 = monotonic_ns();
+	check_ghci_vm_usable();
+
+	/* Return the observed GPU execution time in milliseconds. */
+	return (double)(t1 - t0) / 1000000.0;
+}
+
+/* Runs the GPU-rendered rotating 3D scene (cube) on GHCI scanout BOs. */
+static void
+run_gpu_3d_scene(
+	const struct run_options *opts)
+{
+	struct ghci_caps_info caps_info;
+	struct scanout_buffer color_bufs[BUFFER_COUNT];
+	struct ghci_buffer depth_buf;
+	struct ghci_buffer res_buf;
+	struct gpu_scene_layout layout;
+	struct drm_mode_crtc crtc;
+	struct drm_mode_crtc_page_flip flip;
+	struct drm_ghci_submit_bo submit_bos[3];
+	uint32_t cmds[GPU_SCENE_MAX_CMD_DWORDS];
+	uint32_t cmd_dwords;
+	uint32_t bo_count;
+	uint32_t conn_id;
+	uint32_t width;
+	uint32_t height;
+	uint32_t depth_pitch;
+	uint32_t front;
+	uint32_t back;
+	unsigned long frames_done;
+	unsigned long report_frames;
+	uint64_t first_nonbg;
+	uint64_t last_nonbg;
+	int64_t start_ns;
+	int64_t report_ns;
+	int64_t now_ns;
+	double elapsed_sec;
+	double gpu_ms;
+	double report_gpu_ms;
+	double dt;
+	double fps;
+	float angle_x;
+	float angle_y;
+	const char *name;
+	int shown;
+	int fill_ret;
+	uint32_t i;
+
+	name = scene_name(opts->scene);
+	width = active_kms.mode.hdisplay;
+	height = active_kms.mode.vdisplay;
+	memset(color_bufs, 0, sizeof(color_bufs));
+	memset(&depth_buf, 0, sizeof(depth_buf));
+	memset(&res_buf, 0, sizeof(res_buf));
+	memset(&layout, 0, sizeof(layout));
+
+	/* Verify the GHCI driver capabilities and create a VM. */
+	snprintf(current_stage, sizeof(current_stage), "querying GHCI device");
+	query_ghci_device(&caps_info);
+
+	snprintf(current_stage, sizeof(current_stage), "creating GHCI VM");
+	ghci_vm_setup();
+
+	/* Allocate two scanout BOs, optional depth BO, and the static resource BO. */
+	snprintf(current_stage, sizeof(current_stage), "creating GHCI scanout buffers");
+	for (i = 0; i < BUFFER_COUNT; i++)
+		ghci_scanout_create(&color_bufs[i], width, height);
+
+	depth_pitch = (width * 4U + 63U) & ~63U;
+	if (caps_info.depth_format != 0) {
+		snprintf(current_stage, sizeof(current_stage), "creating GHCI depth buffer");
+		ghci_buffer_create(&depth_buf, (uint64_t)depth_pitch * (uint64_t)height, 0U);
+	}
+
+	snprintf(current_stage, sizeof(current_stage), "creating GHCI resource buffer");
+	ghci_buffer_create(&res_buf, GPU_SCENE_RES_SIZE, 0U);
+
+	/* Populate shaders, PSOs, render pass descriptors, and mesh buffers. */
+	layout.color_va[0] = color_bufs[0].gpu_addr;
+	layout.color_va[1] = color_bufs[1].gpu_addr;
+	layout.depth_va = depth_buf.gpu_addr;
+	layout.res_va = res_buf.gpu_addr;
+	layout.width = width;
+	layout.height = height;
+	layout.color_pitch = color_bufs[0].pitch;
+	layout.depth_pitch = depth_pitch;
+	layout.color_format = GHCI_FMT_B8G8R8A8_UNORM;
+	layout.depth_format = caps_info.depth_format;
+	layout.invalidate_l2 = caps_info.invalidate_l2;
+	layout.use_backface_cull = 1;
+
+	snprintf(current_stage, sizeof(current_stage), "initializing GPU scene resources");
+	fill_ret = gpu_scene_fill_resources(res_buf.pixels, (size_t)res_buf.size, &layout);
+	if (fill_ret != 0)
+		fail_errno(EINVAL, "failed to populate GPU scene resources");
+
+	/* Clear scanout buffer 0 and perform the initial CRTC modeset. */
+	snprintf(current_stage, sizeof(current_stage), "setting initial CRTC mode");
+	fill_buffer_solid(&color_bufs[0], INITIAL_CLEAR_XRGB);
+
+	conn_id = active_kms.connector_id;
+	memset(&crtc, 0, sizeof(crtc));
+	crtc.crtc_id = active_kms.crtc_id;
+	crtc.fb_id = color_bufs[0].fb_id;
+	crtc.x = 0;
+	crtc.y = 0;
+	crtc.set_connectors_ptr = (uint64_t)(uintptr_t)&conn_id;
+	crtc.count_connectors = 1;
+	crtc.mode = active_kms.mode;
+	crtc.mode_valid = 1;
+	must_drm_ioctl("DRM_IOCTL_MODE_SETCRTC", DRM_IOCTL_MODE_SETCRTC, &crtc);
+	active_kms.crtc_modified = 1;
+
+	front = 0;
+	frames_done = 0;
+	report_frames = 0;
+	report_gpu_ms = 0.0;
+	first_nonbg = 0;
+	last_nonbg = 0;
+	shown = 0;
+	start_ns = monotonic_ns();
+	report_ns = start_ns;
+
+	/* Render and page-flip GPU frames until the requested count, time, or signal. */
+	while (!stop_requested) {
+		if (opts->max_frames > 0 && frames_done >= opts->max_frames)
+			break;
+
+		if (opts->max_seconds > 0.0 && frames_done > 0) {
+			elapsed_sec = (double)(monotonic_ns() - start_ns) / 1000000000.0;
+			if (elapsed_sec >= opts->max_seconds)
+				break;
+		}
+
+		back = 1U - front;
+		angle_x = CUBE_START_AX + (float)frames_done * CUBE_STEP_AX;
+		angle_y = CUBE_START_AY + (float)frames_done * CUBE_STEP_AY;
+
+		/* Build the command stream for this frame's back buffer. */
+		snprintf(current_stage, sizeof(current_stage), "%s frame %lu build", name, frames_done);
+		cmd_dwords = gpu_scene_build_cube_cmds(cmds,
+						       GPU_SCENE_MAX_CMD_DWORDS,
+						       &layout,
+						       back,
+						       angle_x,
+						       angle_y);
+		if (cmd_dwords == 0U)
+			fail_errno(ENOMEM, "command buffer overflow building frame");
+
+		/* List all BOs referenced by the command stream for flat-mode submission. */
+		memset(submit_bos, 0, sizeof(submit_bos));
+		submit_bos[0].handle = color_bufs[back].handle;
+		submit_bos[0].flags = DRM_GHCI_SUBMIT_BO_WRITE;
+		submit_bos[1].handle = res_buf.handle;
+		submit_bos[1].flags = DRM_GHCI_SUBMIT_BO_READ;
+		bo_count = 2U;
+		if (depth_buf.handle != 0) {
+			submit_bos[2].handle = depth_buf.handle;
+			submit_bos[2].flags = DRM_GHCI_SUBMIT_BO_READ | DRM_GHCI_SUBMIT_BO_WRITE;
+			bo_count = 3U;
+		}
+
+		/* Submit to the GPU and wait for completion. */
+		snprintf(current_stage, sizeof(current_stage), "%s frame %lu gpu", name, frames_done);
+		gpu_ms = submit_and_wait_ghci(cmds, cmd_dwords, submit_bos, bo_count);
+		report_gpu_ms += gpu_ms;
+
+		/* Confirm non-background pixels appeared on the first rendered frame. */
+		if (frames_done == 0) {
+			first_nonbg = gpu_scene_count_3d_foreground(color_bufs[back].pixels,
+								    color_bufs[back].width,
+								    color_bufs[back].height,
+								    color_bufs[back].pitch);
+			if (first_nonbg == 0)
+				fail_errno(EIO, "first %s frame has no non-background pixels", name);
+		}
+
+		/* Page-flip the completed scanout BO and wait for the flip event. */
+		snprintf(current_stage, sizeof(current_stage), "%s frame %lu flip", name, frames_done);
+		memset(&flip, 0, sizeof(flip));
+		flip.crtc_id = active_kms.crtc_id;
+		flip.fb_id = color_bufs[back].fb_id;
+		flip.flags = DRM_MODE_PAGE_FLIP_EVENT;
+		flip.user_data = (uint64_t)(frames_done + 1UL);
+		must_drm_ioctl("DRM_IOCTL_MODE_PAGE_FLIP", DRM_IOCTL_MODE_PAGE_FLIP, &flip);
+
+		snprintf(current_stage, sizeof(current_stage), "%s frame %lu wait", name, frames_done);
+		wait_flip_event(flip.user_data);
+
+		front = back;
+		frames_done++;
+		report_frames++;
+
+		/* Announce display readiness as soon as the first flip completes. */
+		if (!shown) {
+			printf("gpu-scene: SHOWING %s %ux%u\n", name, width, height);
+			fflush(stdout);
+			shown = 1;
+		}
+
+		/* Report frame rate and average GPU time every 5 seconds. */
+		now_ns = monotonic_ns();
+		if (now_ns - report_ns >= REPORT_INTERVAL_NS) {
+			dt = (double)(now_ns - report_ns) / 1000000000.0;
+			fps = dt > 0.0 ? (double)report_frames / dt : 0.0;
+			printf("gpu-scene: %s frame %lu, %.1f fps, gpu %.2f ms\n",
+			       name,
+			       frames_done,
+			       fps,
+			       report_frames > 0 ? report_gpu_ms / (double)report_frames : 0.0);
+			fflush(stdout);
+			report_ns = now_ns;
+			report_frames = 0;
+			report_gpu_ms = 0.0;
+		}
+	}
+
+	/* Confirm at least one frame flipped and the final frame has foreground pixels. */
+	snprintf(current_stage, sizeof(current_stage), "verifying final %s frame", name);
+	if (frames_done == 0 || first_nonbg == 0)
+		fail_errno(EIO, "no completed %s frames", name);
+
+	last_nonbg = gpu_scene_count_3d_foreground(color_bufs[front].pixels,
+						   color_bufs[front].width,
+						   color_bufs[front].height,
+						   color_bufs[front].pitch);
+	if (last_nonbg == 0)
+		fail_errno(EIO, "final %s frame has no non-background pixels", name);
+
+	/* Save the final displayed frame as a PPM file if requested. */
+	if (opts->save_path != NULL) {
+		snprintf(current_stage, sizeof(current_stage), "saving PPM %s", opts->save_path);
+		save_ppm_file(opts->save_path, &color_bufs[front]);
+	}
+
+	/* Keep the final frame visible until interrupted when --hold is given. */
+	if (opts->hold_last && !stop_requested) {
+		snprintf(current_stage, sizeof(current_stage), "holding final frame");
+		hold_until_stopped();
+	}
+
+	/* Restore the console CRTC before freeing scanout FBs and GPU buffers. */
+	restore_crtc();
+	for (i = 0; i < BUFFER_COUNT; i++)
+		scanout_buffer_destroy(&color_bufs[i]);
+	ghci_buffer_destroy(&depth_buf);
+	ghci_buffer_destroy(&res_buf);
+	ghci_vm_teardown();
+
+	/* Report overall success after verifying both first and final frames. */
+	printf("gpu-scene: PASS %s %lu frames\n", name, frames_done);
+	fflush(stdout);
 }
 
 /* Runs the pure-KMS double-buffered CPU test pattern scene. */
