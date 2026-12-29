@@ -1251,6 +1251,22 @@ main(void)
 				return 1;
 			}
 		}
+
+		/* Validate the standalone background-prime buffer copy stream. */
+		edit_n = gpu_scene_build_copy_buffer_cmds(edit_cmds,
+							  GPU_SCENE_MAX_CMD_DWORDS,
+							  TEST_BG_VA,
+							  layout.color_va[0],
+							  TEST_COPY_BYTES);
+		if (edit_n != 12U) {
+			fprintf(stderr, "prime copy buffer build returned %u dwords\n", edit_n);
+			return 1;
+		}
+		vret = ghci_validate_packets_ctx(&vctx, edit_cmds, edit_n, true);
+		if (vret != 0) {
+			fprintf(stderr, "prime copy buffer failed validator (l2=%d): %d\n", l2_mode, vret);
+			return 1;
+		}
 	}
 
 	/* Negative flat-span check: an address past host_limit must fail with -ERANGE. */

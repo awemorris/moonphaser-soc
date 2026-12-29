@@ -13,9 +13,10 @@
  *
  * Options:
  *     -d DEVICE       DRM card device (default /dev/dri/card0)
- *     -n FRAMES       number of frames to flip (0 runs until stopped; default 20 with --profile)
+ *     -n FRAMES       number of frames to flip (0 runs until stopped; default 20 with --profile, 24 with --check-fast)
  *     -t SECONDS      stop after SECONDS of monotonic time
  *     --profile       profile packet variants with wall and GPU timestamps
+ *     --check-fast    compare fast-path frames against full-render reference
  *     --gpu-mhz N     override GPU timestamp clock in MHz for --profile
  *     --background=M  background path for 3D scenes: copy (default) or draw
  *     --depth=M       depth test policy: auto (default), on, or off
@@ -81,6 +82,8 @@
 #define PROFILE_DEFAULT_FRAMES	20UL
 #define PROFILE_TS_FRAMES	3U
 #define PROFILE_MAX_DIFFS	4U
+#define CHECK_FAST_DEFAULT_FRAMES 24UL
+#define CHECK_FAST_JUMP_STEP	37UL
 #define GPU_SCENE_DEFAULT_CLOCK_MHZ 200.0
 #define GPU_SCENE_DEFAULT_CLOCK_HZ  (GPU_SCENE_DEFAULT_CLOCK_MHZ * 1000000.0)
 
@@ -202,6 +205,7 @@ struct run_options {
 	double gpu_mhz;
 	int hold_last;
 	int profile;
+	int check_fast;
 	int frames_set;
 	int depth_opt_set;
 	int region_opt_set;
@@ -263,10 +267,13 @@ static void fill_buffer_solid(struct scanout_buffer *buf, uint32_t xrgb);
 static void check_ghci_vm_usable(void);
 static double submit_and_wait_ghci(const uint32_t *dwords, uint32_t count, const struct drm_ghci_submit_bo *bos, uint32_t bo_count);
 static void capture_background_buffer(enum scene_kind kind, const struct gpu_scene_layout *layout, const struct scanout_buffer *color0, const struct ghci_buffer *res_buf, const struct ghci_buffer *depth_buf, const struct ghci_buffer *bg_buf);
+static void prime_scanout_from_bg(const struct scanout_buffer *dst_buf, const struct ghci_buffer *bg_buf, uint64_t copy_bytes);
 static void copy_scanout_to_cpu(uint32_t *dst_pixels, const struct scanout_buffer *src);
 static uint64_t compare_scanout_to_cpu(const struct scanout_buffer *src, const uint32_t *ref_pixels, uint32_t *row_buf, struct profile_pixel_diff diffs[PROFILE_MAX_DIFFS], uint32_t *out_diff_count);
+static uint64_t compare_two_buffers_cached(const uint8_t *fast_pixels, uint32_t fast_pitch, const uint8_t *ref_pixels, uint32_t ref_pitch, uint32_t width, uint32_t height, uint32_t *fast_row, uint32_t *ref_row, struct profile_pixel_diff diffs[PROFILE_MAX_DIFFS], uint32_t *out_diff_count);
 static double resolve_gpu_clock_hz(const struct run_options *opts, const struct ghci_caps_info *caps, const char **out_source);
 static void run_gpu_profile(const struct run_options *opts);
+static void run_gpu_check_fast(const struct run_options *opts);
 static void run_gpu_3d_scene(const struct run_options *opts);
 static void run_pattern_scene(const struct run_options *opts);
 static void usage_exit(void);
@@ -304,6 +311,8 @@ main(
 		run_pattern_scene(&opts);
 	} else if (opts.profile != 0) {
 		run_gpu_profile(&opts);
+	} else if (opts.check_fast != 0) {
+		run_gpu_check_fast(&opts);
 	} else {
 		run_gpu_3d_scene(&opts);
 	}
@@ -1778,6 +1787,39 @@ capture_background_buffer(
 	(void)submit_and_wait_ghci(cap_cmds, cap_dwords, bos, bo_count);
 }
 
+/* Copies the full captured background into one scanout buffer on the GPU. */
+static void
+prime_scanout_from_bg(
+	const struct scanout_buffer *dst_buf,
+	const struct ghci_buffer *bg_buf,
+	uint64_t copy_bytes)
+{
+	uint32_t cmds[32];
+	struct drm_ghci_submit_bo bos[2];
+	uint32_t count;
+
+	/* Verify the copy byte length fits in a 32-bit command field. */
+	if (copy_bytes == 0ULL || copy_bytes > 0xFFFFFFFFULL)
+		fail_errno(EINVAL, "invalid background prime size %llu", (unsigned long long)copy_bytes);
+
+	/* Build the standalone GPU copy + barrier command stream. */
+	count = gpu_scene_build_copy_buffer_cmds(cmds,
+						 32U,
+						 bg_buf->gpu_addr,
+						 dst_buf->gpu_addr,
+						 (uint32_t)copy_bytes);
+	if (count == 0U)
+		fail_errno(ENOMEM, "failed building background prime commands");
+
+	/* Submit the copy and wait for GPU completion. */
+	memset(bos, 0, sizeof(bos));
+	bos[0].handle = dst_buf->handle;
+	bos[0].flags = DRM_GHCI_SUBMIT_BO_WRITE;
+	bos[1].handle = bg_buf->handle;
+	bos[1].flags = DRM_GHCI_SUBMIT_BO_READ;
+	(void)submit_and_wait_ghci(cmds, count, bos, 2U);
+}
+
 /* Copies an entire scanout buffer into cached CPU memory in a single linear pass. */
 static void
 copy_scanout_to_cpu(
@@ -1843,6 +1885,56 @@ compare_scanout_to_cpu(
 	return total_diffs;
 }
 
+/* Compares two GPU framebuffers row by row via cached host staging lines. */
+static uint64_t
+compare_two_buffers_cached(
+	const uint8_t *fast_pixels,
+	uint32_t fast_pitch,
+	const uint8_t *ref_pixels,
+	uint32_t ref_pitch,
+	uint32_t width,
+	uint32_t height,
+	uint32_t *fast_row,
+	uint32_t *ref_row,
+	struct profile_pixel_diff diffs[PROFILE_MAX_DIFFS],
+	uint32_t *out_diff_count)
+{
+	uint64_t total_diffs;
+	uint32_t recorded;
+	uint32_t y;
+	uint32_t x;
+	size_t row_bytes;
+
+	total_diffs = 0ULL;
+	recorded = 0U;
+	row_bytes = (size_t)width * sizeof(uint32_t);
+
+	/* Read each uncached scanline once into cached host RAM before comparing. */
+	for (y = 0U; y < height; y++) {
+		memcpy(fast_row, fast_pixels + (size_t)y * (size_t)fast_pitch, row_bytes);
+		memcpy(ref_row, ref_pixels + (size_t)y * (size_t)ref_pitch, row_bytes);
+
+		/* Compare all pixels of the cached scanline and record initial mismatches. */
+		for (x = 0U; x < width; x++) {
+			if (fast_row[x] != ref_row[x]) {
+				if (recorded < PROFILE_MAX_DIFFS) {
+					diffs[recorded].x = x;
+					diffs[recorded].y = y;
+					diffs[recorded].exp_px = ref_row[x];
+					diffs[recorded].got_px = fast_row[x];
+					recorded++;
+				}
+				total_diffs++;
+			}
+		}
+	}
+
+	*out_diff_count = recorded;
+
+	/* Return the total count of differing pixels across the whole frame. */
+	return total_diffs;
+}
+
 /* Resolves the GPU clock frequency in Hz used to convert timestamp cycles to ms. */
 static double
 resolve_gpu_clock_hz(
@@ -1873,7 +1965,7 @@ resolve_gpu_clock_hz(
 	return GPU_SCENE_DEFAULT_CLOCK_HZ;
 }
 
-/* Profiles all seven frame variants with wall-clock timing, GPU timestamps, and picture checks. */
+/* Profiles all frame variants with wall-clock timing, GPU timestamps, and picture checks. */
 static void
 run_gpu_profile(
 	const struct run_options *opts)
@@ -1886,6 +1978,8 @@ run_gpu_profile(
 	struct gpu_scene_layout layout;
 	struct gpu_scene_edit_params edit_params;
 	struct gpu_scene_res_saved res_saved;
+	struct gpu_scene_rect obj_rect;
+	struct gpu_scene_vertex *mesh_verts;
 	struct drm_mode_crtc crtc;
 	struct drm_mode_crtc_page_flip flip;
 	struct drm_ghci_submit_bo submit_bos[4];
@@ -1901,6 +1995,7 @@ run_gpu_profile(
 	uint32_t width;
 	uint32_t height;
 	uint32_t depth_pitch;
+	uint32_t mesh_vcount;
 	uint32_t front;
 	uint32_t back;
 	uint32_t base_dwords;
@@ -1930,6 +2025,9 @@ run_gpu_profile(
 	float angle_x;
 	float angle_y;
 	int is_tex;
+	int uses_bg_bo;
+	int uses_obj_rect;
+	int compare_picture;
 	int fill_ret;
 	int res_ret;
 	int res_applied;
@@ -1944,6 +2042,8 @@ run_gpu_profile(
 	frames_per_variant = opts->max_frames > 0UL ? opts->max_frames : PROFILE_DEFAULT_FRAMES;
 	full_pixels = NULL;
 	row_buf = NULL;
+	mesh_verts = NULL;
+	mesh_vcount = 0U;
 	res_applied = 0;
 	picture_failed = 0;
 	flip_seq = 0ULL;
@@ -1953,6 +2053,7 @@ run_gpu_profile(
 	memset(&res_buf, 0, sizeof(res_buf));
 	memset(&bg_buf, 0, sizeof(bg_buf));
 	memset(&layout, 0, sizeof(layout));
+	memset(&obj_rect, 0, sizeof(obj_rect));
 
 	/* Verify GHCI driver capabilities and create a VM. */
 	snprintf(current_stage, sizeof(current_stage), "querying GHCI device");
@@ -1960,6 +2061,10 @@ run_gpu_profile(
 
 	clock_hz = resolve_gpu_clock_hz(opts, &caps_info, &clock_source);
 	cycles_to_ms = 1000.0 / clock_hz;
+
+	/* Prepare cached CPU vertices for computing the fixed-angle object bounding rect. */
+	snprintf(current_stage, sizeof(current_stage), "building %s bounds vertices", short_name);
+	mesh_verts = alloc_scene_mesh_vertices(opts->scene, &mesh_vcount);
 
 	snprintf(current_stage, sizeof(current_stage), "creating GHCI VM");
 	ghci_vm_setup();
@@ -1984,12 +2089,15 @@ run_gpu_profile(
 
 	/* Allocate cached host buffers for storing full's picture and comparing scanlines. */
 	full_pixels = malloc((size_t)width * (size_t)height * sizeof(uint32_t));
-	if (full_pixels == NULL)
+	if (full_pixels == NULL) {
+		free(mesh_verts);
 		fail_errno(ENOMEM, "cannot allocate reference picture buffer");
+	}
 
 	row_buf = malloc((size_t)width * sizeof(uint32_t));
 	if (row_buf == NULL) {
 		free(full_pixels);
+		free(mesh_verts);
 		fail_errno(ENOMEM, "cannot allocate scanline comparison buffer");
 	}
 
@@ -2043,14 +2151,42 @@ run_gpu_profile(
 	printf("gpu-scene: clock %.2f MHz (%s)\n", clock_hz / 1000000.0, clock_source);
 	fflush(stdout);
 
-	/* Keep rotation fixed at each scene's starting angle across all variants. */
+	/* Keep rotation fixed at each scene's starting angle and compute its bounding rect. */
 	scene_initial_angles(opts->scene, &angle_x, &angle_y);
+	gpu_scene_compute_object_rect(mesh_verts, mesh_vcount, width, height, angle_x, angle_y, &obj_rect);
 	front = 0U;
 
-	/* Run each of the baseline seven variants in order, restoring resources between variants. */
-	for (v = 0U; v <= (uint32_t)GPU_SCENE_VARIANT_COPY_BACKGROUND && !stop_requested; v++) {
+	/* Run the baseline seven variants in unchanged order, then the fast-path variants. */
+	for (v = 0U; v < (uint32_t)GPU_SCENE_VARIANT_COUNT && !stop_requested; v++) {
+		/* Omit depth-disabled copy variants on non-convex torus. */
+		if (opts->scene == SCENE_TORUS &&
+		    (v == (uint32_t)GPU_SCENE_VARIANT_COPY_NO_DEPTH ||
+		     v == (uint32_t)GPU_SCENE_VARIANT_COPY_OBJECT_NO_DEPTH)) {
+			continue;
+		}
+
+		uses_bg_bo = 0;
+		if (v == (uint32_t)GPU_SCENE_VARIANT_COPY_BACKGROUND ||
+		    v == (uint32_t)GPU_SCENE_VARIANT_COPY_NO_DEPTH ||
+		    v == (uint32_t)GPU_SCENE_VARIANT_COPY_OBJECT ||
+		    v == (uint32_t)GPU_SCENE_VARIANT_COPY_OBJECT_NO_DEPTH) {
+			uses_bg_bo = 1;
+		}
+
+		uses_obj_rect = 0;
+		if (v == (uint32_t)GPU_SCENE_VARIANT_COPY_OBJECT ||
+		    v == (uint32_t)GPU_SCENE_VARIANT_COPY_OBJECT_NO_DEPTH) {
+			uses_obj_rect = 1;
+		}
+
 		var_name = gpu_scene_variant_name((enum gpu_scene_variant)v);
 		snprintf(current_stage, sizeof(current_stage), "profile %s %s setup", short_name, var_name);
+
+		/* Prime both scanout buffers with clean background before bounded-rect timing. */
+		if (uses_obj_rect != 0) {
+			for (i = 0U; i < BUFFER_COUNT; i++)
+				prime_scanout_from_bg(&color_bufs[i], &bg_buf, bg_bytes);
+		}
 
 		res_ret = gpu_scene_apply_variant_resources(res_buf.pixels,
 							    (size_t)res_buf.size,
@@ -2087,6 +2223,9 @@ run_gpu_profile(
 			edit_params.bg_src_va = bg_buf.gpu_addr;
 			edit_params.color_dst_va = color_bufs[back].gpu_addr;
 			edit_params.copy_bytes = (uint32_t)bg_bytes;
+			edit_params.color_pitch = color_bufs[back].pitch;
+			edit_params.copy_rect = obj_rect;
+			edit_params.render_rect = obj_rect;
 			edit_params.write_timestamps = 0;
 
 			edit_dwords = gpu_scene_edit_frame_cmds(edit_cmds,
@@ -2109,7 +2248,7 @@ run_gpu_profile(
 				submit_bos[bo_count].flags = DRM_GHCI_SUBMIT_BO_READ | DRM_GHCI_SUBMIT_BO_WRITE;
 				bo_count++;
 			}
-			if (v == (uint32_t)GPU_SCENE_VARIANT_COPY_BACKGROUND) {
+			if (uses_bg_bo != 0) {
 				submit_bos[bo_count].handle = bg_buf.handle;
 				submit_bos[bo_count].flags = DRM_GHCI_SUBMIT_BO_READ;
 				bo_count++;
@@ -2159,6 +2298,9 @@ run_gpu_profile(
 			edit_params.bg_src_va = bg_buf.gpu_addr;
 			edit_params.color_dst_va = color_bufs[back].gpu_addr;
 			edit_params.copy_bytes = (uint32_t)bg_bytes;
+			edit_params.color_pitch = color_bufs[back].pitch;
+			edit_params.copy_rect = obj_rect;
+			edit_params.render_rect = obj_rect;
 			edit_params.write_timestamps = 1;
 			edit_params.ts_base_va = layout.res_va + GPU_SCENE_OFF_TIMESTAMPS;
 			edit_params.ts_stride_bytes = GPU_SCENE_TIMESTAMP_STRIDE;
@@ -2188,7 +2330,7 @@ run_gpu_profile(
 				submit_bos[bo_count].flags = DRM_GHCI_SUBMIT_BO_READ | DRM_GHCI_SUBMIT_BO_WRITE;
 				bo_count++;
 			}
-			if (v == (uint32_t)GPU_SCENE_VARIANT_COPY_BACKGROUND) {
+			if (uses_bg_bo != 0) {
 				submit_bos[bo_count].handle = bg_buf.handle;
 				submit_bos[bo_count].flags = DRM_GHCI_SUBMIT_BO_READ;
 				bo_count++;
@@ -2258,12 +2400,15 @@ run_gpu_profile(
 		       flush_ms);
 		fflush(stdout);
 
+		compare_picture = 0;
+		if (v == (uint32_t)GPU_SCENE_VARIANT_NO_COLOR_CLEAR || uses_bg_bo != 0)
+			compare_picture = 1;
+
 		/* Capture full's frame once in CPU memory; compare variants in a single read pass. */
 		if (v == (uint32_t)GPU_SCENE_VARIANT_FULL) {
 			snprintf(current_stage, sizeof(current_stage), "copying full %s picture", short_name);
 			copy_scanout_to_cpu(full_pixels, &color_bufs[front]);
-		} else if (v == (uint32_t)GPU_SCENE_VARIANT_NO_COLOR_CLEAR ||
-			   v == (uint32_t)GPU_SCENE_VARIANT_COPY_BACKGROUND) {
+		} else if (compare_picture != 0) {
 			snprintf(current_stage, sizeof(current_stage), "comparing %s %s picture", short_name, var_name);
 			diff_rec = 0U;
 			diff_pixels = compare_scanout_to_cpu(&color_bufs[front],
@@ -2319,6 +2464,7 @@ run_gpu_profile(
 	restore_crtc();
 	free(row_buf);
 	free(full_pixels);
+	free(mesh_verts);
 	for (i = 0U; i < BUFFER_COUNT; i++)
 		scanout_buffer_destroy(&color_bufs[i]);
 	ghci_buffer_destroy(&bg_buf);
@@ -2342,8 +2488,440 @@ run_gpu_profile(
 		exit(1);
 	}
 
-	/* Report overall profiling success once all seven variants pass. */
+	/* Report overall profiling success once all variants pass. */
 	printf("gpu-scene: PASS profile %s\n", short_name);
+	fflush(stdout);
+}
+
+/* Verifies every fast-path frame pixel-for-pixel against an isolated full-render frame. */
+static void
+run_gpu_check_fast(
+	const struct run_options *opts)
+{
+	struct ghci_caps_info caps_info;
+	struct scanout_buffer color_bufs[BUFFER_COUNT];
+	struct ghci_buffer depth_buf;
+	struct ghci_buffer res_buf;
+	struct ghci_buffer bg_buf;
+	struct ghci_buffer ref_color_buf;
+	struct ghci_buffer ref_depth_buf;
+	struct ghci_buffer ref_res_buf;
+	struct gpu_scene_layout fast_layout;
+	struct gpu_scene_layout ref_layout;
+	struct gpu_scene_edit_params edit_params;
+	struct gpu_scene_res_saved res_saved;
+	struct gpu_scene_rect full_rect;
+	struct gpu_scene_rect prev_rect[BUFFER_COUNT];
+	struct gpu_scene_rect cur_rect;
+	struct gpu_scene_rect copy_rect;
+	struct gpu_scene_vertex *mesh_verts;
+	struct drm_mode_crtc crtc;
+	struct drm_mode_crtc_page_flip flip;
+	struct drm_ghci_submit_bo submit_bos[4];
+	struct profile_pixel_diff diffs[PROFILE_MAX_DIFFS];
+	uint32_t base_cmds[GPU_SCENE_MAX_CMD_DWORDS];
+	uint32_t edit_cmds[GPU_SCENE_MAX_CMD_DWORDS];
+	uint32_t ref_cmds[GPU_SCENE_MAX_CMD_DWORDS];
+	uint32_t *fast_row;
+	uint32_t *ref_row;
+	const char *short_name;
+	enum gpu_scene_variant fast_variant;
+	uint32_t width;
+	uint32_t height;
+	uint32_t depth_pitch;
+	uint32_t mesh_vcount;
+	uint32_t front;
+	uint32_t back;
+	uint32_t base_dwords;
+	uint32_t edit_dwords;
+	uint32_t ref_dwords;
+	uint32_t bo_count;
+	uint32_t conn_id;
+	uint32_t i;
+	uint32_t diff_rec;
+	uint64_t bg_bytes;
+	uint64_t diff_pixels;
+	unsigned long total_frames;
+	unsigned long half_frames;
+	unsigned long step_idx;
+	unsigned long f;
+	float angle_x;
+	float angle_y;
+	int is_tex;
+	int use_depth;
+	int use_object_region;
+	int fill_ret;
+	int res_ret;
+	int any_failed;
+
+	short_name = scene_short_name(opts->scene);
+	is_tex = 0;
+	if (opts->scene == SCENE_TEXCUBE || opts->scene == SCENE_TEXCUBE_SMOOTH)
+		is_tex = 1;
+	use_object_region = 0;
+	if (opts->region_mode == REGION_MODE_OBJECT)
+		use_object_region = 1;
+	width = active_kms.mode.hdisplay;
+	height = active_kms.mode.vdisplay;
+	total_frames = opts->max_frames > 0UL ? opts->max_frames : CHECK_FAST_DEFAULT_FRAMES;
+	half_frames = total_frames / 2UL;
+	mesh_verts = NULL;
+	mesh_vcount = 0U;
+	fast_row = NULL;
+	ref_row = NULL;
+	any_failed = 0;
+
+	memset(color_bufs, 0, sizeof(color_bufs));
+	memset(&depth_buf, 0, sizeof(depth_buf));
+	memset(&res_buf, 0, sizeof(res_buf));
+	memset(&bg_buf, 0, sizeof(bg_buf));
+	memset(&ref_color_buf, 0, sizeof(ref_color_buf));
+	memset(&ref_depth_buf, 0, sizeof(ref_depth_buf));
+	memset(&ref_res_buf, 0, sizeof(ref_res_buf));
+	memset(&fast_layout, 0, sizeof(fast_layout));
+	memset(&ref_layout, 0, sizeof(ref_layout));
+
+	/* Verify GHCI driver capabilities and resolve fast-path settings. */
+	snprintf(current_stage, sizeof(current_stage), "querying GHCI device");
+	query_ghci_device(&caps_info);
+
+	use_depth = resolve_use_depth(opts, &caps_info);
+	fast_variant = select_copy_variant(use_depth, use_object_region);
+
+	if (use_object_region != 0) {
+		snprintf(current_stage, sizeof(current_stage), "building %s bounds vertices", short_name);
+		mesh_verts = alloc_scene_mesh_vertices(opts->scene, &mesh_vcount);
+	}
+
+	snprintf(current_stage, sizeof(current_stage), "creating GHCI VM");
+	ghci_vm_setup();
+
+	/* Allocate fast-path scanout, depth, resource, and background BOs. */
+	snprintf(current_stage, sizeof(current_stage), "creating fast-path scanout buffers");
+	for (i = 0U; i < BUFFER_COUNT; i++)
+		ghci_scanout_create(&color_bufs[i], width, height);
+
+	depth_pitch = (width * 4U + 63U) & ~63U;
+	if (caps_info.depth_format != 0U) {
+		snprintf(current_stage, sizeof(current_stage), "creating fast-path depth buffer");
+		ghci_buffer_create(&depth_buf, (uint64_t)depth_pitch * (uint64_t)height, 0U);
+	}
+
+	snprintf(current_stage, sizeof(current_stage), "creating fast-path resource buffer");
+	ghci_buffer_create(&res_buf, GPU_SCENE_RES_SIZE, 0U);
+
+	bg_bytes = (uint64_t)color_bufs[0].pitch * (uint64_t)height;
+	snprintf(current_stage, sizeof(current_stage), "creating fast-path background buffer");
+	ghci_buffer_create(&bg_buf, bg_bytes, 0U);
+
+	/* Allocate isolated color, depth, and resource BOs for full-render reference frames. */
+	snprintf(current_stage, sizeof(current_stage), "creating reference color buffer");
+	ghci_buffer_create(&ref_color_buf, bg_bytes, 0U);
+
+	if (caps_info.depth_format != 0U) {
+		snprintf(current_stage, sizeof(current_stage), "creating reference depth buffer");
+		ghci_buffer_create(&ref_depth_buf, (uint64_t)depth_pitch * (uint64_t)height, 0U);
+	}
+
+	snprintf(current_stage, sizeof(current_stage), "creating reference resource buffer");
+	ghci_buffer_create(&ref_res_buf, GPU_SCENE_RES_SIZE, 0U);
+
+	/* Allocate cached single-scanline buffers so each GPU buffer is read once per frame. */
+	fast_row = malloc((size_t)width * sizeof(uint32_t));
+	if (fast_row == NULL) {
+		free(mesh_verts);
+		fail_errno(ENOMEM, "cannot allocate fast scanline buffer");
+	}
+
+	ref_row = malloc((size_t)width * sizeof(uint32_t));
+	if (ref_row == NULL) {
+		free(fast_row);
+		free(mesh_verts);
+		fail_errno(ENOMEM, "cannot allocate reference scanline buffer");
+	}
+
+	/* Populate fast-path GPU resources, capture background, and apply fast-path overrides. */
+	fast_layout.color_va[0] = color_bufs[0].gpu_addr;
+	fast_layout.color_va[1] = color_bufs[1].gpu_addr;
+	fast_layout.depth_va = depth_buf.gpu_addr;
+	fast_layout.res_va = res_buf.gpu_addr;
+	fast_layout.width = width;
+	fast_layout.height = height;
+	fast_layout.color_pitch = color_bufs[0].pitch;
+	fast_layout.depth_pitch = depth_pitch;
+	fast_layout.color_format = GHCI_FMT_B8G8R8A8_UNORM;
+	fast_layout.depth_format = caps_info.depth_format;
+	fast_layout.invalidate_l2 = caps_info.invalidate_l2;
+	fast_layout.use_backface_cull = 1;
+
+	snprintf(current_stage, sizeof(current_stage), "initializing fast-path GPU resources");
+	fill_ret = gpu_scene_fill_resources(res_buf.pixels, (size_t)res_buf.size, &fast_layout);
+	if (fill_ret != 0)
+		fail_errno(EINVAL, "failed to populate fast-path GPU resources");
+	if (is_tex != 0) {
+		fill_ret = gpu_scene_fill_tex_resources(res_buf.pixels, (size_t)res_buf.size, &fast_layout);
+		if (fill_ret != 0)
+			fail_errno(EINVAL, "failed to populate fast-path textured resources");
+	}
+
+	snprintf(current_stage, sizeof(current_stage), "capturing %s background buffer", short_name);
+	capture_background_buffer(opts->scene, &fast_layout, &color_bufs[0], &res_buf, &depth_buf, &bg_buf);
+
+	res_ret = gpu_scene_apply_variant_resources(res_buf.pixels,
+						    (size_t)res_buf.size,
+						    fast_variant,
+						    &res_saved);
+	if (res_ret != 0)
+		fail_errno(EINVAL, "failed applying fast-path resource overrides");
+
+	/* Populate unedited full-render GPU resources targeting the isolated reference BO. */
+	ref_layout = fast_layout;
+	ref_layout.color_va[0] = ref_color_buf.gpu_addr;
+	ref_layout.color_va[1] = ref_color_buf.gpu_addr;
+	ref_layout.depth_va = ref_depth_buf.gpu_addr;
+	ref_layout.res_va = ref_res_buf.gpu_addr;
+
+	snprintf(current_stage, sizeof(current_stage), "initializing reference GPU resources");
+	fill_ret = gpu_scene_fill_resources(ref_res_buf.pixels, (size_t)ref_res_buf.size, &ref_layout);
+	if (fill_ret != 0)
+		fail_errno(EINVAL, "failed to populate reference GPU resources");
+	if (is_tex != 0) {
+		fill_ret = gpu_scene_fill_tex_resources(ref_res_buf.pixels, (size_t)ref_res_buf.size, &ref_layout);
+		if (fill_ret != 0)
+			fail_errno(EINVAL, "failed to populate reference textured resources");
+	}
+
+	/* Clear scanout buffer 0 and perform the initial CRTC modeset. */
+	snprintf(current_stage, sizeof(current_stage), "setting initial CRTC mode");
+	fill_buffer_solid(&color_bufs[0], INITIAL_CLEAR_XRGB);
+
+	conn_id = active_kms.connector_id;
+	memset(&crtc, 0, sizeof(crtc));
+	crtc.crtc_id = active_kms.crtc_id;
+	crtc.fb_id = color_bufs[0].fb_id;
+	crtc.x = 0;
+	crtc.y = 0;
+	crtc.set_connectors_ptr = (uint64_t)(uintptr_t)&conn_id;
+	crtc.count_connectors = 1;
+	crtc.mode = active_kms.mode;
+	crtc.mode_valid = 1;
+	must_drm_ioctl("DRM_IOCTL_MODE_SETCRTC", DRM_IOCTL_MODE_SETCRTC, &crtc);
+	active_kms.crtc_modified = 1;
+
+	/* Announce whether depth is active on the fast path. */
+	printf("gpu-scene: %s depth %s\n", short_name, use_depth != 0 ? "on" : "off");
+	fflush(stdout);
+
+	/* Mark both scanout buffers as needing a full-screen background copy on first use. */
+	full_rect.x = 0U;
+	full_rect.y = 0U;
+	full_rect.width = width;
+	full_rect.height = height;
+	for (i = 0U; i < BUFFER_COUNT; i++)
+		prev_rect[i] = full_rect;
+
+	front = 0U;
+	step_idx = 0UL;
+
+	/* Render and verify every frame: smooth steps first half, 37-frame jumps second half. */
+	for (f = 0UL; f < total_frames && !stop_requested; f++) {
+		if (f == 0UL) {
+			step_idx = 0UL;
+		} else if (f < half_frames) {
+			step_idx += 1UL;
+		} else {
+			step_idx += CHECK_FAST_JUMP_STEP;
+		}
+
+		scene_frame_angles(opts->scene, step_idx, &angle_x, &angle_y);
+		back = 1U - front;
+
+		/* Build and submit the fast-path frame on the alternating back buffer. */
+		snprintf(current_stage, sizeof(current_stage), "check-fast %s frame %lu fast", short_name, f);
+		base_dwords = build_scene_frame_cmds(opts->scene,
+						     base_cmds,
+						     GPU_SCENE_MAX_CMD_DWORDS,
+						     &fast_layout,
+						     back,
+						     angle_x,
+						     angle_y);
+		if (base_dwords == 0U)
+			fail_errno(ENOMEM, "command buffer overflow building fast frame");
+
+		if (use_object_region != 0) {
+			gpu_scene_compute_object_rect(mesh_verts,
+						      mesh_vcount,
+						      width,
+						      height,
+						      angle_x,
+						      angle_y,
+						      &cur_rect);
+			gpu_scene_rect_union(&copy_rect, &prev_rect[back], &cur_rect);
+		} else {
+			cur_rect = full_rect;
+			copy_rect = full_rect;
+		}
+
+		memset(&edit_params, 0, sizeof(edit_params));
+		edit_params.variant = fast_variant;
+		edit_params.bg_src_va = bg_buf.gpu_addr;
+		edit_params.color_dst_va = color_bufs[back].gpu_addr;
+		edit_params.copy_bytes = (uint32_t)bg_bytes;
+		edit_params.color_pitch = color_bufs[back].pitch;
+		edit_params.copy_rect = copy_rect;
+		edit_params.render_rect = cur_rect;
+		edit_params.write_timestamps = 0;
+
+		edit_dwords = gpu_scene_edit_frame_cmds(edit_cmds,
+							GPU_SCENE_MAX_CMD_DWORDS,
+							base_cmds,
+							base_dwords,
+							&edit_params);
+		if (edit_dwords == 0U)
+			fail_errno(ENOMEM, "command buffer overflow editing fast frame");
+
+		memset(submit_bos, 0, sizeof(submit_bos));
+		submit_bos[0].handle = color_bufs[back].handle;
+		submit_bos[0].flags = DRM_GHCI_SUBMIT_BO_WRITE;
+		submit_bos[1].handle = res_buf.handle;
+		submit_bos[1].flags = DRM_GHCI_SUBMIT_BO_READ;
+		bo_count = 2U;
+		if (depth_buf.handle != 0U) {
+			submit_bos[bo_count].handle = depth_buf.handle;
+			submit_bos[bo_count].flags = DRM_GHCI_SUBMIT_BO_READ | DRM_GHCI_SUBMIT_BO_WRITE;
+			bo_count++;
+		}
+		submit_bos[bo_count].handle = bg_buf.handle;
+		submit_bos[bo_count].flags = DRM_GHCI_SUBMIT_BO_READ;
+		bo_count++;
+
+		(void)submit_and_wait_ghci(edit_cmds, edit_dwords, submit_bos, bo_count);
+
+		if (use_object_region != 0)
+			prev_rect[back] = cur_rect;
+
+		/* Page-flip the completed fast-path frame just like normal display runs. */
+		snprintf(current_stage, sizeof(current_stage), "check-fast %s frame %lu flip", short_name, f);
+		memset(&flip, 0, sizeof(flip));
+		flip.crtc_id = active_kms.crtc_id;
+		flip.fb_id = color_bufs[back].fb_id;
+		flip.flags = DRM_MODE_PAGE_FLIP_EVENT;
+		flip.user_data = (uint64_t)(f + 1UL);
+		must_drm_ioctl("DRM_IOCTL_MODE_PAGE_FLIP", DRM_IOCTL_MODE_PAGE_FLIP, &flip);
+		wait_flip_event(flip.user_data);
+
+		front = back;
+
+		/* Render the exact same angle via unedited full packets into ref_color_buf. */
+		snprintf(current_stage, sizeof(current_stage), "check-fast %s frame %lu full", short_name, f);
+		ref_dwords = build_scene_frame_cmds(opts->scene,
+						    ref_cmds,
+						    GPU_SCENE_MAX_CMD_DWORDS,
+						    &ref_layout,
+						    0U,
+						    angle_x,
+						    angle_y);
+		if (ref_dwords == 0U)
+			fail_errno(ENOMEM, "command buffer overflow building reference frame");
+
+		memset(submit_bos, 0, sizeof(submit_bos));
+		submit_bos[0].handle = ref_color_buf.handle;
+		submit_bos[0].flags = DRM_GHCI_SUBMIT_BO_WRITE;
+		submit_bos[1].handle = ref_res_buf.handle;
+		submit_bos[1].flags = DRM_GHCI_SUBMIT_BO_READ;
+		bo_count = 2U;
+		if (ref_depth_buf.handle != 0U) {
+			submit_bos[bo_count].handle = ref_depth_buf.handle;
+			submit_bos[bo_count].flags = DRM_GHCI_SUBMIT_BO_READ | DRM_GHCI_SUBMIT_BO_WRITE;
+			bo_count++;
+		}
+
+		(void)submit_and_wait_ghci(ref_cmds, ref_dwords, submit_bos, bo_count);
+
+		/* Compare every pixel in a single row-by-row cached read pass per buffer. */
+		snprintf(current_stage, sizeof(current_stage), "check-fast %s frame %lu compare", short_name, f);
+		diff_rec = 0U;
+		diff_pixels = compare_two_buffers_cached(color_bufs[front].pixels,
+							 color_bufs[front].pitch,
+							 ref_color_buf.pixels,
+							 ref_layout.color_pitch,
+							 width,
+							 height,
+							 fast_row,
+							 ref_row,
+							 diffs,
+							 &diff_rec);
+
+		printf("gpu-scene: CHECK %s frame %lu rect %u %u %u %u picture %s %llu\n",
+		       short_name,
+		       f,
+		       copy_rect.x,
+		       copy_rect.y,
+		       copy_rect.width,
+		       copy_rect.height,
+		       diff_pixels == 0ULL ? "same" : "differs",
+		       (unsigned long long)diff_pixels);
+
+		if (diff_pixels != 0ULL) {
+			any_failed = 1;
+			for (i = 0U; i < diff_rec; i++) {
+				printf("gpu-scene: CHECK %s frame %lu diff %u (%u,%u) exp=0x%08x (%u,%u,%u) got=0x%08x (%u,%u,%u)\n",
+				       short_name,
+				       f,
+				       i,
+				       diffs[i].x,
+				       diffs[i].y,
+				       diffs[i].exp_px,
+				       (diffs[i].exp_px >> 16) & 0xFFU,
+				       (diffs[i].exp_px >> 8) & 0xFFU,
+				       diffs[i].exp_px & 0xFFU,
+				       diffs[i].got_px,
+				       (diffs[i].got_px >> 16) & 0xFFU,
+				       (diffs[i].got_px >> 8) & 0xFFU,
+				       diffs[i].got_px & 0xFFU);
+			}
+		}
+		fflush(stdout);
+	}
+
+	/* Save the final displayed frame as a PPM file if requested. */
+	if (opts->save_path != NULL && !stop_requested) {
+		snprintf(current_stage, sizeof(current_stage), "saving PPM %s", opts->save_path);
+		save_ppm_file(opts->save_path, &color_bufs[front]);
+	}
+
+	/* Keep the final frame visible until interrupted when --hold is given. */
+	if (opts->hold_last && !stop_requested) {
+		snprintf(current_stage, sizeof(current_stage), "holding final frame");
+		hold_until_stopped();
+	}
+
+	/* Restore the console CRTC and release all CPU and GPU buffers. */
+	restore_crtc();
+	free(ref_row);
+	free(fast_row);
+	free(mesh_verts);
+	for (i = 0U; i < BUFFER_COUNT; i++)
+		scanout_buffer_destroy(&color_bufs[i]);
+	ghci_buffer_destroy(&ref_color_buf);
+	ghci_buffer_destroy(&ref_depth_buf);
+	ghci_buffer_destroy(&ref_res_buf);
+	ghci_buffer_destroy(&bg_buf);
+	ghci_buffer_destroy(&depth_buf);
+	ghci_buffer_destroy(&res_buf);
+	ghci_vm_teardown();
+
+	/* Exit with status 1 if interrupted early or any frame differed. */
+	if (stop_requested || any_failed != 0) {
+		if (drm_fd >= 0) {
+			close(drm_fd);
+			drm_fd = -1;
+		}
+		exit(1);
+	}
+
+	/* Report check-fast success once every frame matched full pixel-for-pixel. */
+	printf("gpu-scene: PASS check-fast %s\n", short_name);
 	fflush(stdout);
 }
 
@@ -2951,7 +3529,7 @@ static void
 usage_exit(void)
 {
 	fprintf(stderr,
-		"usage: gpu-scene [-d DEVICE] [-n FRAMES] [-t SECONDS] [--profile] [--gpu-mhz N] [--background=copy|draw] [--depth=auto|on|off] [--region=object|full] [--save FILE] [--hold] <pattern|cube|torus|texcube|texcube-smooth>\n"
+		"usage: gpu-scene [-d DEVICE] [-n FRAMES] [-t SECONDS] [--profile] [--check-fast] [--gpu-mhz N] [--background=copy|draw] [--depth=auto|on|off] [--region=object|full] [--save FILE] [--hold] <pattern|cube|torus|texcube|texcube-smooth>\n"
 		"  texcube-smooth: interpolation of four texels in the shader\n");
 	exit(1);
 }
@@ -3007,6 +3585,8 @@ parse_arguments(
 			opts->max_seconds = secs;
 		} else if (strcmp(arg, "--profile") == 0) {
 			opts->profile = 1;
+		} else if (strcmp(arg, "--check-fast") == 0) {
+			opts->check_fast = 1;
 		} else if (strcmp(arg, "--gpu-mhz") == 0) {
 			if (i + 1 >= argc)
 				usage_exit();
@@ -3100,6 +3680,8 @@ parse_arguments(
 	/* Require exactly one scene name and reject incompatible option combinations. */
 	if (opts->scene == SCENE_NONE)
 		usage_exit();
+	if (opts->profile != 0 && opts->check_fast != 0)
+		usage_exit();
 	if (opts->bg_mode == BG_MODE_DRAW && (opts->depth_opt_set != 0 || opts->region_opt_set != 0))
 		usage_exit();
 	if (opts->scene == SCENE_TORUS && opts->depth_mode == DEPTH_MODE_OFF)
@@ -3112,4 +3694,10 @@ parse_arguments(
 		usage_exit();
 	if (opts->profile != 0 && opts->frames_set == 0)
 		opts->max_frames = PROFILE_DEFAULT_FRAMES;
+	if (opts->check_fast != 0 && (opts->scene == SCENE_PATTERN || opts->bg_mode == BG_MODE_DRAW))
+		usage_exit();
+	if (opts->check_fast != 0 && opts->frames_set != 0 && opts->max_frames == 0UL)
+		usage_exit();
+	if (opts->check_fast != 0 && opts->frames_set == 0)
+		opts->max_frames = CHECK_FAST_DEFAULT_FRAMES;
 }

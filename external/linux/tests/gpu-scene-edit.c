@@ -441,6 +441,52 @@ gpu_scene_build_bg_capture_cmds(
 }
 
 /*
+ * Builds a standalone GPU buffer-copy command stream followed by a BLT
+ * drain barrier for priming a scanout buffer from the captured background.
+ *
+ * Returns the number of output dwords written, or 0 on error or overflow.
+ */
+uint32_t
+gpu_scene_build_copy_buffer_cmds(
+	uint32_t *out_dwords,
+	uint32_t max_dwords,
+	uint64_t src_va,
+	uint64_t dst_va,
+	uint32_t copy_bytes)
+{
+	struct edit_writer writer;
+
+	/* Validate output storage, addresses, and 4-byte aligned transfer length. */
+	if (out_dwords == NULL || max_dwords == 0U)
+		return 0U;
+	if (src_va == 0ULL || dst_va == 0ULL || src_va == dst_va)
+		return 0U;
+	if ((src_va & 3ULL) != 0ULL || (dst_va & 3ULL) != 0ULL)
+		return 0U;
+	if (copy_bytes == 0U || (copy_bytes & 3U) != 0U)
+		return 0U;
+
+	/* Emit the buffer copy and a trailing BLT synchronization barrier. */
+	writer.dwords = out_dwords;
+	writer.capacity = max_dwords;
+	writer.count = 0U;
+	writer.overflow = 0;
+
+	writer_emit_copy_buffer(&writer, src_va, dst_va, copy_bytes);
+	writer_emit_barrier(&writer,
+			    GHCI_STAGE_BLT,
+			    COPY_BG_BARRIER_DST_STAGES | GHCI_STAGE_BLT,
+			    COPY_BG_BARRIER_FLAGS);
+
+	/* Fail cleanly if the output buffer could not hold both packets. */
+	if (writer.overflow != 0)
+		return 0U;
+
+	/* Succeeded: return the emitted command dword count. */
+	return writer.count;
+}
+
+/*
  * Saves mutable render-pass attachment ops and PSO depth-stencil words from
  * the resource buffer, then patches them for the requested variant.
  *
