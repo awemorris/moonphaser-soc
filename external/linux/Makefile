@@ -580,14 +580,15 @@ $(GPU_SCENE).inputs: FORCE
 	@$(call keep,$@)
 
 $(GPU_SCENE): $(LINUX_DIR)/tests/gpu-scene.c $(LINUX_DIR)/tests/gpu-scene-render.c \
-		$(LINUX_DIR)/tests/gpu-scene-render.h $(LINUX_DIR)/tests/gpu-scene-ref.c \
+		$(LINUX_DIR)/tests/gpu-scene-render.h $(LINUX_DIR)/tests/gpu-scene-edit.c \
+		$(LINUX_DIR)/tests/gpu-scene-edit.h $(LINUX_DIR)/tests/gpu-scene-ref.c \
 		$(LINUX_DIR)/tests/gpu-scene-ref.h $(LINUX_DIR)/tests/gpu-scene-shaders.h \
 		$(CC_MP1) $(HDRS)/.installed $(GPU_SCENE).inputs
 	@mkdir -p $(@D)
 	$(CC_MP1) -O2 -Wall -Wextra -Werror -idirafter $(HDRS)/include -idirafter $(HDRS)/include/drm \
 		-I$(GHCI_DRIVER)/include/uapi/drm -I$(GHCI_SRC)/include \
 		$(LINUX_DIR)/tests/gpu-scene.c $(LINUX_DIR)/tests/gpu-scene-render.c \
-		$(LINUX_DIR)/tests/gpu-scene-ref.c -lm -o $@
+		$(LINUX_DIR)/tests/gpu-scene-edit.c $(LINUX_DIR)/tests/gpu-scene-ref.c -lm -o $@
 
 $(GPU_SCENE_REF_TEST): $(LINUX_DIR)/tests/test-gpu-scene-ref.c $(LINUX_DIR)/tests/gpu-scene-ref.c \
 		$(LINUX_DIR)/tests/gpu-scene-ref.h
@@ -613,7 +614,8 @@ qemu-check: fw qemu-kernel rootfs $(UNALIGNED) $(SWITCH) $(COMPRESSED)
 # The build of busybox warns in its own sources, so its log is not looked at.
 check: kernel runtime $(SAMPLE) $(UNALIGNED) $(SWITCH) $(GPU_PROGRAMS) $(GPU_HOST_TESTS) busybox rootfs card card-ext4
 	$(LINUX_DIR)/tests/test-sources.sh $(OUTDIR)/tests
-	PYTHON=$(PYTHON) $(LINUX_DIR)/tests/test-checks.sh $(OUTDIR)/tests $(CROSS) $(KERNEL_CONFIG) $(KOBJ)/.config
+	PYTHON=$(PYTHON) GPU=$(GPU) HOSTCC="$(HOSTCC)" GHCI_SRC="$(GHCI_SRC)" \
+		$(LINUX_DIR)/tests/test-checks.sh $(OUTDIR)/tests $(CROSS) $(KERNEL_CONFIG) $(KOBJ)/.config
 	$(LINUX_DIR)/check-config.sh $(KERNEL_CONFIG) $(KOBJ)/.config
 	$(PYTHON) $(LINUX_DIR)/tests/test-alias.py --tree $(KSRC) --autoconf $(KOBJ)/include/generated/autoconf.h \
 		--work $(OUTDIR)/tests --cc $(HOSTCC)

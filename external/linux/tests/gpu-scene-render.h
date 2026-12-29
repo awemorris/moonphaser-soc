@@ -43,6 +43,11 @@
 #define GPU_SCENE_OFF_SAMP_DESC		0x23300U
 #define GPU_SCENE_OFF_VB_TEXCUBE	0x23400U
 #define GPU_SCENE_OFF_TEX_BASE		0x24000U
+#define GPU_SCENE_OFF_TIMESTAMPS	0x3C000U
+
+/* Timestamp scratch layout inside the unused tail of the static resource buffer. */
+#define GPU_SCENE_TIMESTAMP_STRIDE	64U
+#define GPU_SCENE_TIMESTAMP_COUNT	5U
 
 /* Vertex stride in bytes: position vec4, normal vec4, color vec4. */
 #define GPU_SCENE_VERTEX_BYTES		48U

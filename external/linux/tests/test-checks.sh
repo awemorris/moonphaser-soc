@@ -170,4 +170,532 @@ refuse "a halfword outside --data" "a compressed instruction" scan --data .head.
 refuse "RVC in e_flags" "RVC" scan --data .head.text "$work/data-rv64gc.elf"
 refuse "--data with no file" "usage" scan --data .head.text
 
+# gpu-scene packet editing and GHCI validator checks (when GPU=1).
+if [ "${GPU:-0}" = 1 ]; then
+	hostcc=${HOSTCC:-cc}
+	ghci_src=${GHCI_SRC:-$top/external/lumiere-gpu}
+	[ -f "$ghci_src/drivers/linux-dri/ghci_validate.h" ] ||
+		fail "ghci_validate.h missing under $ghci_src/drivers/linux-dri"
+	cat > "$work/test-gpu-scene-edit.c" <<'CODE'
+#include <errno.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "ghci_cmd.h"
+#include "ghci_validate.h"
+#include "gpu-scene-edit.h"
+#include "gpu-scene-ref.h"
+#include "gpu-scene-render.h"
+
+#define TEST_WIDTH		640U
+#define TEST_HEIGHT		480U
+#define TEST_PITCH		2560U
+#define TEST_COPY_BYTES		(TEST_PITCH * TEST_HEIGHT)
+#define TEST_FB0_VA		0x00100000ULL
+#define TEST_FB1_VA		0x00300000ULL
+#define TEST_DEPTH_VA		0x00500000ULL
+#define TEST_RES_VA		0x00700000ULL
+#define TEST_BG_VA		0x00900000ULL
+#define TEST_HOST_LIMIT		0x40000000ULL
+
+static uint64_t
+fnv1a_u32(
+	const uint32_t *dwords,
+	uint32_t count)
+{
+	uint64_t h;
+	uint32_t i;
+
+	h = 14695981039346656037ULL;
+	for (i = 0U; i < count; i++) {
+		h ^= (uint64_t)dwords[i];
+		h *= 1099511628211ULL;
+	}
+	return h;
+}
+
+static uint32_t
+build_scene(
+	uint32_t scene_idx,
+	uint32_t *out,
+	const struct gpu_scene_layout *layout,
+	uint32_t target,
+	float ax,
+	float ay)
+{
+	if (scene_idx == 0U)
+		return gpu_scene_build_cube_cmds(out, GPU_SCENE_MAX_CMD_DWORDS, layout, target, ax, ay);
+	if (scene_idx == 1U)
+		return gpu_scene_build_torus_cmds(out, GPU_SCENE_MAX_CMD_DWORDS, layout, target, ax, ay);
+	if (scene_idx == 2U)
+		return gpu_scene_build_texcube_cmds(out, GPU_SCENE_MAX_CMD_DWORDS, layout, target, ax, ay);
+	return gpu_scene_build_texcube_smooth_cmds(out, GPU_SCENE_MAX_CMD_DWORDS, layout, target, ax, ay);
+}
+
+static int
+check_baseline_hashes(
+	const struct gpu_scene_layout *layout)
+{
+	static const uint32_t expected_len[4] = { 103U, 108U, 160U, 160U };
+	static const uint64_t expected_hash[4] = {
+		0x849b792f9d71b77eULL,
+		0x3d5ccd3ceb1b14b5ULL,
+		0xbfb7f7ff34cca8acULL,
+		0x91747b8d6c105aacULL
+	};
+	static const uint32_t targets[4] = { 0U, 1U, 0U, 1U };
+	uint32_t cmds[GPU_SCENE_MAX_CMD_DWORDS];
+	uint32_t count;
+	uint64_t got;
+	uint32_t s;
+
+	for (s = 0U; s < 4U; s++) {
+		count = build_scene(s, cmds, layout, targets[s], 0.0f, 0.0f);
+		got = fnv1a_u32(cmds, count);
+		if (count != expected_len[s] || got != expected_hash[s]) {
+			fprintf(stderr, "baseline scene %u mismatch: len=%u (exp %u) hash=0x%016llx (exp 0x%016llx)\n",
+				s, count, expected_len[s],
+				(unsigned long long)got,
+				(unsigned long long)expected_hash[s]);
+			return -1;
+		}
+	}
+	return 0;
+}
+
+static int
+check_stream_properties(
+	const uint32_t *cmds,
+	uint32_t count,
+	uint32_t scene_idx,
+	enum gpu_scene_variant variant,
+	int with_ts,
+	const struct gpu_scene_layout *layout,
+	uint32_t target)
+{
+	uint64_t ts_addrs[GPU_SCENE_TIMESTAMP_COUNT];
+	uint32_t ts_pos[GPU_SCENE_TIMESTAMP_COUNT];
+	uint32_t ts_count;
+	uint32_t draw_count;
+	uint32_t copy_count;
+	uint32_t begin_rp_pos;
+	uint32_t end_rp_pos;
+	uint32_t last_barrier_pos;
+	uint32_t rp_flags;
+	uint32_t expected_draws;
+	uint32_t obj_draws;
+	uint32_t expected_rp_flags;
+	uint32_t pos;
+	uint32_t op;
+	uint32_t len;
+	uint32_t i;
+	uint32_t j;
+	uint64_t va;
+	uint64_t dst;
+	uint64_t min_ts_va;
+	uint64_t max_ts_va;
+
+	ts_count = 0U;
+	draw_count = 0U;
+	copy_count = 0U;
+	begin_rp_pos = 0xFFFFFFFFU;
+	end_rp_pos = 0xFFFFFFFFU;
+	last_barrier_pos = 0xFFFFFFFFU;
+	rp_flags = 0U;
+	pos = 0U;
+
+	while (pos < count) {
+		op = GHCI_HEADER_OPCODE(cmds[pos]);
+		len = GHCI_HEADER_DWORDS(cmds[pos]);
+		if (len == 0U || len > count - pos) {
+			fprintf(stderr, "malformed packet at pos=%u\n", pos);
+			return -1;
+		}
+		if (op == GHCI_CMD_DRAW || op == GHCI_CMD_DRAW_INDEXED) {
+			draw_count++;
+		} else if (op == GHCI_CMD_BEGIN_RENDER_PASS) {
+			begin_rp_pos = pos;
+			rp_flags = cmds[pos + 8U];
+		} else if (op == GHCI_CMD_END_RENDER_PASS) {
+			end_rp_pos = pos;
+		} else if (op == GHCI_CMD_BARRIER && end_rp_pos != 0xFFFFFFFFU) {
+			last_barrier_pos = pos;
+		} else if (op == GHCI_CMD_COPY_BUFFER) {
+			copy_count++;
+			if (begin_rp_pos != 0xFFFFFFFFU) {
+				fprintf(stderr, "COPY_BUFFER appeared after BEGIN_RENDER_PASS\n");
+				return -1;
+			}
+			va = ((uint64_t)cmds[pos + 2U] << 32) | cmds[pos + 1U];
+			dst = ((uint64_t)cmds[pos + 4U] << 32) | cmds[pos + 3U];
+			if (va != TEST_BG_VA || dst != layout->color_va[target] ||
+			    cmds[pos + 5U] != TEST_COPY_BYTES || cmds[pos + 6U] != 0U) {
+				fprintf(stderr, "unexpected COPY_BUFFER operands\n");
+				return -1;
+			}
+			if (pos + len + 4U > count ||
+			    GHCI_HEADER_OPCODE(cmds[pos + len]) != GHCI_CMD_BARRIER ||
+			    cmds[pos + len + 1U] != GHCI_STAGE_BLT ||
+			    cmds[pos + len + 2U] != (GHCI_STAGE_ROP | GHCI_STAGE_FS | GHCI_STAGE_VS | GHCI_STAGE_VF) ||
+			    (cmds[pos + len + 3U] & (GHCI_BARRIER_FLAG_WAIT_IDLE | GHCI_BARRIER_FLAG_FLUSH_L1_DATA | GHCI_BARRIER_FLAG_INVAL_L1_DATA)) !=
+			    (GHCI_BARRIER_FLAG_WAIT_IDLE | GHCI_BARRIER_FLAG_FLUSH_L1_DATA | GHCI_BARRIER_FLAG_INVAL_L1_DATA)) {
+				fprintf(stderr, "COPY_BUFFER not followed by expected BLT barrier\n");
+				return -1;
+			}
+		} else if (op == GHCI_CMD_WRITE_TIMESTAMP) {
+			if (GHCI_HEADER_FLAGS(cmds[pos]) != 0U || len != 4U ||
+			    cmds[pos + 3U] != GHCI_TIMESTAMP_STAGE_BOTTOM) {
+				fprintf(stderr, "bad WRITE_TIMESTAMP packet\n");
+				return -1;
+			}
+			if (ts_count >= GPU_SCENE_TIMESTAMP_COUNT) {
+				fprintf(stderr, "too many WRITE_TIMESTAMP packets\n");
+				return -1;
+			}
+			ts_addrs[ts_count] = ((uint64_t)cmds[pos + 2U] << 32) | cmds[pos + 1U];
+			ts_pos[ts_count] = pos;
+			ts_count++;
+		}
+		pos += len;
+	}
+
+	obj_draws = scene_idx >= 2U ? 6U : 1U;
+	if (variant == GPU_SCENE_VARIANT_CLEARS)
+		expected_draws = 0U;
+	else if (variant == GPU_SCENE_VARIANT_BACKGROUND)
+		expected_draws = 1U;
+	else if (variant == GPU_SCENE_VARIANT_OBJECT || variant == GPU_SCENE_VARIANT_COPY_BACKGROUND)
+		expected_draws = obj_draws;
+	else
+		expected_draws = 1U + obj_draws;
+
+	if (draw_count != expected_draws) {
+		fprintf(stderr, "scene %u variant %s draws=%u expected %u\n",
+			scene_idx, gpu_scene_variant_name(variant), draw_count, expected_draws);
+		return -1;
+	}
+
+	if (copy_count != (variant == GPU_SCENE_VARIANT_COPY_BACKGROUND ? 1U : 0U)) {
+		fprintf(stderr, "scene %u variant %s copy_count=%u\n",
+			scene_idx, gpu_scene_variant_name(variant), copy_count);
+		return -1;
+	}
+
+	expected_rp_flags = (1U << 0) | (1U << 8) | (1U << 9);
+	if (variant == GPU_SCENE_VARIANT_NO_COLOR_CLEAR || variant == GPU_SCENE_VARIANT_COPY_BACKGROUND)
+		expected_rp_flags &= ~(1U << 0);
+	if (variant == GPU_SCENE_VARIANT_NO_DEPTH)
+		expected_rp_flags &= ~((1U << 8) | (1U << 9));
+	if (rp_flags != expected_rp_flags) {
+		fprintf(stderr, "scene %u variant %s rp_flags=0x%x expected 0x%x\n",
+			scene_idx, gpu_scene_variant_name(variant), rp_flags, expected_rp_flags);
+		return -1;
+	}
+
+	if (with_ts == 0) {
+		if (ts_count != 0U) {
+			fprintf(stderr, "unexpected timestamps when disabled\n");
+			return -1;
+		}
+		return 0;
+	}
+
+	if (ts_count != GPU_SCENE_TIMESTAMP_COUNT) {
+		fprintf(stderr, "expected %u timestamps, got %u\n", GPU_SCENE_TIMESTAMP_COUNT, ts_count);
+		return -1;
+	}
+
+	min_ts_va = layout->res_va + GPU_SCENE_OFF_TEX_BASE + GPU_SCENE_TEX_ALL_BYTES;
+	max_ts_va = layout->res_va + GPU_SCENE_RES_SIZE;
+	for (i = 0U; i < ts_count; i++) {
+		if ((ts_addrs[i] & 7ULL) != 0ULL ||
+		    ts_addrs[i] < min_ts_va ||
+		    ts_addrs[i] + 8ULL > max_ts_va) {
+			fprintf(stderr, "timestamp %u address 0x%llx out of safe range\n",
+				i, (unsigned long long)ts_addrs[i]);
+			return -1;
+		}
+		for (j = i + 1U; j < ts_count; j++) {
+			uint64_t diff = ts_addrs[i] > ts_addrs[j] ?
+					ts_addrs[i] - ts_addrs[j] :
+					ts_addrs[j] - ts_addrs[i];
+			if (diff < 64ULL) {
+				fprintf(stderr, "timestamps %u and %u overlap or too close\n", i, j);
+				return -1;
+			}
+		}
+	}
+
+	if (ts_pos[0] != 0U ||
+	    ts_pos[1] != begin_rp_pos + 10U ||
+	    ts_pos[2] <= ts_pos[1] || ts_pos[2] >= ts_pos[3] ||
+	    ts_pos[3] + 4U != end_rp_pos ||
+	    ts_pos[4] != last_barrier_pos + 4U) {
+		fprintf(stderr, "timestamp ordering mismatch for variant %s\n",
+			gpu_scene_variant_name(variant));
+		return -1;
+	}
+
+	return 0;
+}
+
+static int
+check_resource_variant(
+	uint8_t *res,
+	const uint8_t *res_orig,
+	enum gpu_scene_variant variant)
+{
+	struct gpu_scene_res_saved saved;
+	GhciRenderPassDesc rp0;
+	GhciRenderPassDesc rp1;
+	GhciPipelineState pso_bg;
+	GhciPipelineState pso_3d;
+	GhciPipelineState pso_tex;
+	GhciPipelineState pso_smooth;
+	uint8_t exp_color_load;
+	uint8_t exp_depth_load;
+
+	if (gpu_scene_apply_variant_resources(res, GPU_SCENE_RES_SIZE, variant, &saved) != 0)
+		return -1;
+
+	memcpy(&rp0, res + GPU_SCENE_OFF_RP0, sizeof(rp0));
+	memcpy(&rp1, res + GPU_SCENE_OFF_RP1, sizeof(rp1));
+	memcpy(&pso_bg, res + GPU_SCENE_OFF_PSO_BG, sizeof(pso_bg));
+	memcpy(&pso_3d, res + GPU_SCENE_OFF_PSO_3D, sizeof(pso_3d));
+	memcpy(&pso_tex, res + GPU_SCENE_OFF_PSO_TEX, sizeof(pso_tex));
+	memcpy(&pso_smooth, res + GPU_SCENE_OFF_PSO_TEX_SMOOTH, sizeof(pso_smooth));
+
+	exp_color_load = (variant == GPU_SCENE_VARIANT_NO_COLOR_CLEAR ||
+			  variant == GPU_SCENE_VARIANT_COPY_BACKGROUND) ? 0U : 1U;
+	exp_depth_load = (variant == GPU_SCENE_VARIANT_NO_DEPTH) ? 0U : 0x11U;
+
+	if ((rp0.colors[0].ops & 0x03U) != exp_color_load ||
+	    (rp1.colors[0].ops & 0x03U) != exp_color_load ||
+	    (rp0.depth_stencil.ops & 0x33U) != exp_depth_load ||
+	    (rp1.depth_stencil.ops & 0x33U) != exp_depth_load) {
+		fprintf(stderr, "resource RP ops mismatch for variant %s\n",
+			gpu_scene_variant_name(variant));
+		return -1;
+	}
+
+	if (variant == GPU_SCENE_VARIANT_NO_DEPTH) {
+		if (pso_bg.depth_stencil_state != 0U ||
+		    pso_3d.depth_stencil_state != 0U ||
+		    pso_tex.depth_stencil_state != 0U ||
+		    pso_smooth.depth_stencil_state != 0U) {
+			fprintf(stderr, "PSO depth_stencil_state not cleared for no-depth\n");
+			return -1;
+		}
+	} else {
+		if (pso_3d.depth_stencil_state == 0U ||
+		    pso_tex.depth_stencil_state == 0U ||
+		    pso_smooth.depth_stencil_state == 0U) {
+			fprintf(stderr, "PSO depth_stencil_state unexpectedly zero for %s\n",
+				gpu_scene_variant_name(variant));
+			return -1;
+		}
+	}
+
+	if (gpu_scene_restore_variant_resources(res, GPU_SCENE_RES_SIZE, &saved) != 0)
+		return -1;
+
+	if (memcmp(res, res_orig, GPU_SCENE_RES_SIZE) != 0) {
+		fprintf(stderr, "resource restore did not match original bytes for %s\n",
+			gpu_scene_variant_name(variant));
+		return -1;
+	}
+
+	return 0;
+}
+
+int
+main(void)
+{
+	static uint8_t res[GPU_SCENE_RES_SIZE];
+	static uint8_t res_orig[GPU_SCENE_RES_SIZE];
+	struct gpu_scene_layout layout;
+	struct gpu_scene_edit_params params;
+	struct ghci_validate_ctx vctx;
+	uint32_t base_cmds[GPU_SCENE_MAX_CMD_DWORDS];
+	uint32_t edit_cmds[GPU_SCENE_MAX_CMD_DWORDS];
+	uint64_t ts_vals[GPU_SCENE_TIMESTAMP_COUNT];
+	uint32_t base_n;
+	uint32_t edit_n;
+	uint32_t s;
+	uint32_t v;
+	uint32_t target;
+	uint32_t i;
+	int l2_mode;
+	int with_ts;
+	int vret;
+
+	memset(&layout, 0, sizeof(layout));
+	layout.color_va[0] = TEST_FB0_VA;
+	layout.color_va[1] = TEST_FB1_VA;
+	layout.depth_va = TEST_DEPTH_VA;
+	layout.res_va = TEST_RES_VA;
+	layout.width = TEST_WIDTH;
+	layout.height = TEST_HEIGHT;
+	layout.color_pitch = TEST_PITCH;
+	layout.depth_pitch = TEST_PITCH;
+	layout.color_format = GHCI_FMT_B8G8R8A8_UNORM;
+	layout.depth_format = GHCI_FMT_D24_UNORM_S8_UINT;
+	layout.invalidate_l2 = 0;
+	layout.use_backface_cull = 1;
+
+	if (check_baseline_hashes(&layout) != 0)
+		return 1;
+
+	if (gpu_scene_fill_resources(res, sizeof(res), &layout) != 0 ||
+	    gpu_scene_fill_tex_resources(res, sizeof(res), &layout) != 0) {
+		fprintf(stderr, "resource initialization failed\n");
+		return 1;
+	}
+	memcpy(res_orig, res, sizeof(res));
+
+	for (v = 0U; v < (uint32_t)GPU_SCENE_VARIANT_COUNT; v++) {
+		if (check_resource_variant(res, res_orig, (enum gpu_scene_variant)v) != 0)
+			return 1;
+	}
+
+	if (gpu_scene_clear_timestamps(res, sizeof(res)) != 0 ||
+	    gpu_scene_read_timestamps(res, sizeof(res), ts_vals) != 0) {
+		fprintf(stderr, "timestamp clear/read failed\n");
+		return 1;
+	}
+	for (i = 0U; i < GPU_SCENE_TIMESTAMP_COUNT; i++) {
+		if (ts_vals[i] != 0ULL) {
+			fprintf(stderr, "cleared timestamp %u was nonzero\n", i);
+			return 1;
+		}
+	}
+
+	for (l2_mode = 0; l2_mode <= 1; l2_mode++) {
+		layout.invalidate_l2 = l2_mode;
+		memset(&vctx, 0, sizeof(vctx));
+		vctx.is_v11 = (l2_mode != 0);
+		vctx.dev_caps = GHCI_DEV_CAP_BLT;
+		vctx.max_viewports = 1U;
+		vctx.flat_addr_bits = 32U;
+		vctx.host_limit = TEST_HOST_LIMIT;
+
+		for (s = 0U; s < 4U; s++) {
+			target = s & 1U;
+			base_n = build_scene(s, base_cmds, &layout, target, 0.45f, -0.62f);
+			if (base_n == 0U || base_n > GPU_SCENE_MAX_CMD_DWORDS) {
+				fprintf(stderr, "build_scene %u failed\n", s);
+				return 1;
+			}
+			vret = ghci_validate_packets_ctx(&vctx, base_cmds, base_n, true);
+			if (vret != 0) {
+				fprintf(stderr, "base scene %u failed validator: %d\n", s, vret);
+				return 1;
+			}
+
+			for (v = 0U; v < (uint32_t)GPU_SCENE_VARIANT_COUNT; v++) {
+				for (with_ts = 0; with_ts <= 1; with_ts++) {
+					memset(&params, 0, sizeof(params));
+					params.variant = (enum gpu_scene_variant)v;
+					params.bg_src_va = TEST_BG_VA;
+					params.color_dst_va = layout.color_va[target];
+					params.copy_bytes = TEST_COPY_BYTES;
+					params.write_timestamps = with_ts;
+					params.ts_base_va = layout.res_va + GPU_SCENE_OFF_TIMESTAMPS;
+					params.ts_stride_bytes = GPU_SCENE_TIMESTAMP_STRIDE;
+
+					edit_n = gpu_scene_edit_frame_cmds(edit_cmds,
+									   GPU_SCENE_MAX_CMD_DWORDS,
+									   base_cmds,
+									   base_n,
+									   &params);
+					if (edit_n == 0U || edit_n > GPU_SCENE_MAX_CMD_DWORDS) {
+						fprintf(stderr, "edit failed scene %u variant %u ts %d\n",
+							s, v, with_ts);
+						return 1;
+					}
+
+					if (v == (uint32_t)GPU_SCENE_VARIANT_FULL && with_ts == 0) {
+						if (edit_n != base_n ||
+						    memcmp(edit_cmds, base_cmds, (size_t)base_n * sizeof(uint32_t)) != 0) {
+							fprintf(stderr, "full variant without timestamps altered packets\n");
+							return 1;
+						}
+					}
+
+					vret = ghci_validate_packets_ctx(&vctx, edit_cmds, edit_n, true);
+					if (vret != 0) {
+						fprintf(stderr, "validator rejected scene %u variant %s ts %d l2 %d: %d\n",
+							s, gpu_scene_variant_name((enum gpu_scene_variant)v),
+							with_ts, l2_mode, vret);
+						return 1;
+					}
+
+					if (check_stream_properties(edit_cmds, edit_n, s,
+								    (enum gpu_scene_variant)v,
+								    with_ts, &layout, target) != 0)
+						return 1;
+				}
+			}
+
+			/* Validate the one-time background-capture stream too. */
+			base_n = build_scene(s, base_cmds, &layout, 0U, 0.45f, -0.62f);
+			edit_n = gpu_scene_build_bg_capture_cmds(edit_cmds,
+								 GPU_SCENE_MAX_CMD_DWORDS,
+								 base_cmds,
+								 base_n,
+								 layout.color_va[0],
+								 TEST_BG_VA,
+								 TEST_COPY_BYTES);
+			if (edit_n == 0U || edit_n > GPU_SCENE_MAX_CMD_DWORDS) {
+				fprintf(stderr, "bg capture build failed for scene %u\n", s);
+				return 1;
+			}
+			vret = ghci_validate_packets_ctx(&vctx, edit_cmds, edit_n, true);
+			if (vret != 0) {
+				fprintf(stderr, "bg capture failed validator for scene %u: %d\n", s, vret);
+				return 1;
+			}
+		}
+	}
+
+	/* Negative flat-span check: an address past host_limit must fail with -ERANGE. */
+	memset(&vctx, 0, sizeof(vctx));
+	vctx.is_v11 = false;
+	vctx.dev_caps = GHCI_DEV_CAP_BLT;
+	vctx.max_viewports = 1U;
+	vctx.flat_addr_bits = 32U;
+	vctx.host_limit = TEST_HOST_LIMIT;
+	layout.invalidate_l2 = 0;
+	base_n = build_scene(0U, base_cmds, &layout, 0U, 0.45f, -0.62f);
+	memset(&params, 0, sizeof(params));
+	params.variant = GPU_SCENE_VARIANT_COPY_BACKGROUND;
+	params.bg_src_va = TEST_HOST_LIMIT;
+	params.color_dst_va = layout.color_va[0];
+	params.copy_bytes = TEST_COPY_BYTES;
+	edit_n = gpu_scene_edit_frame_cmds(edit_cmds, GPU_SCENE_MAX_CMD_DWORDS, base_cmds, base_n, &params);
+	if (edit_n == 0U) {
+		fprintf(stderr, "negative test edit unexpectedly failed\n");
+		return 1;
+	}
+	vret = ghci_validate_packets_ctx(&vctx, edit_cmds, edit_n, true);
+	if (vret != -ERANGE) {
+		fprintf(stderr, "expected -ERANGE for out-of-limit flat span, got %d\n", vret);
+		return 1;
+	}
+
+	printf("test-gpu-scene-edit: PASS\n");
+	return 0;
+}
+CODE
+	setup "$hostcc" -O2 -Wall -Wextra -Werror \
+		-I"$here" -I"$ghci_src/include" -I"$ghci_src/drivers/linux-dri" \
+		"$work/test-gpu-scene-edit.c" \
+		"$here/gpu-scene-render.c" "$here/gpu-scene-edit.c" "$here/gpu-scene-ref.c" \
+		-lm -o "$work/test-gpu-scene-edit"
+	run "gpu-scene packet edit and validator checks" "$work/test-gpu-scene-edit"
+fi
+
 echo "test-checks: OK ($checks checks)"
