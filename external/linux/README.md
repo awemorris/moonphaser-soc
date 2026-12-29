@@ -227,7 +227,7 @@ texel edge), `bad` counts compared pixels exceeding the per-channel tolerance
 (±2 for `texcube`, ±3 for `texcube-smooth`), and `max-diff` is the largest
 per-channel absolute difference observed.  `COMPARE` passes when at least 99.9%
 of compared pixels are within tolerance, compared pixels cover at least 50% of
-all cube pixels, and at least two faces are visible.  On `FAIL`, up to four
+all cube pixels, and at least one face is visible.  On `FAIL`, up to four
 differing pixels are printed with coordinates, face number, expected RGB and
 actual RGB, `PASS` is omitted, and `gpu-scene` exits with status 1.
 

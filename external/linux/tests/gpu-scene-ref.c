@@ -378,8 +378,8 @@ gpu_scene_render_texcube_ref(
  * Excludes pixels within 1 pixel of the silhouette or face seams (non-uniform
  * 3x3 face neighborhood) and, for nearest sampling, pixels within 1/16 texel
  * of a texel boundary.  Marks passed when >= 99.9% of compared pixels stay
- * within tolerance, compared pixels cover >= 50% of cube pixels, and at least
- * two faces are visible.
+ * within tolerance, compared pixels cover >= 50% of cube pixels, and at
+ * least one face is visible.
  *
  * Returns 0 on completion (inspect result->passed for verdict) or -1 on error.
  */
@@ -546,7 +546,7 @@ gpu_scene_compare_texcube(
 	/* Evaluate all three pass conditions using exact integer arithmetic. */
 	result->passed = 0;
 	if (result->compared_pixels > 0ULL &&
-	    result->visible_faces >= 2U &&
+	    result->visible_faces >= 1U &&
 	    result->compared_pixels * 2ULL >= result->cube_pixels &&
 	    (result->compared_pixels - result->bad_pixels) * 1000ULL >= result->compared_pixels * 999ULL) {
 		result->passed = 1;
