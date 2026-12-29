@@ -2622,7 +2622,7 @@ run_gpu_check_fast(
 	const struct run_options *opts)
 {
 	struct ghci_caps_info caps_info;
-	struct scanout_buffer color_bufs[BUFFER_COUNT];
+	struct scanout_buffer color_bufs[MAX_BUFFER_COUNT];
 	struct ghci_buffer depth_buf;
 	struct ghci_buffer res_buf;
 	struct ghci_buffer bg_buf;
@@ -2634,7 +2634,7 @@ run_gpu_check_fast(
 	struct gpu_scene_edit_params edit_params;
 	struct gpu_scene_res_saved res_saved;
 	struct gpu_scene_rect full_rect;
-	struct gpu_scene_rect prev_rect[BUFFER_COUNT];
+	struct gpu_scene_rect prev_rect[MAX_BUFFER_COUNT];
 	struct gpu_scene_rect cur_rect;
 	struct gpu_scene_rect copy_rect;
 	struct gpu_scene_vertex *mesh_verts;
@@ -2653,6 +2653,8 @@ run_gpu_check_fast(
 	uint32_t height;
 	uint32_t depth_pitch;
 	uint32_t mesh_vcount;
+	uint32_t num_buffers;
+	uint32_t init_buf;
 	uint32_t front;
 	uint32_t back;
 	uint32_t base_dwords;
@@ -2678,6 +2680,7 @@ run_gpu_check_fast(
 	int any_failed;
 
 	short_name = scene_short_name(opts->scene);
+	num_buffers = opts->buffer_count;
 	is_tex = 0;
 	if (opts->scene == SCENE_TEXCUBE || opts->scene == SCENE_TEXCUBE_SMOOTH)
 		is_tex = 1;
@@ -2721,7 +2724,7 @@ run_gpu_check_fast(
 
 	/* Allocate fast-path scanout, depth, resource, and background BOs. */
 	snprintf(current_stage, sizeof(current_stage), "creating fast-path scanout buffers");
-	for (i = 0U; i < BUFFER_COUNT; i++)
+	for (i = 0U; i < num_buffers; i++)
 		ghci_scanout_create(&color_bufs[i], width, height);
 
 	depth_pitch = (width * 4U + 63U) & ~63U;
@@ -2766,6 +2769,7 @@ run_gpu_check_fast(
 	/* Populate fast-path GPU resources, capture background, and apply fast-path overrides. */
 	fast_layout.color_va[0] = color_bufs[0].gpu_addr;
 	fast_layout.color_va[1] = color_bufs[1].gpu_addr;
+	fast_layout.color_va[2] = num_buffers >= 3U ? color_bufs[2].gpu_addr : 0ULL;
 	fast_layout.depth_va = depth_buf.gpu_addr;
 	fast_layout.res_va = res_buf.gpu_addr;
 	fast_layout.width = width;
@@ -2801,6 +2805,7 @@ run_gpu_check_fast(
 	ref_layout = fast_layout;
 	ref_layout.color_va[0] = ref_color_buf.gpu_addr;
 	ref_layout.color_va[1] = ref_color_buf.gpu_addr;
+	ref_layout.color_va[2] = 0ULL;
 	ref_layout.depth_va = ref_depth_buf.gpu_addr;
 	ref_layout.res_va = ref_res_buf.gpu_addr;
 
@@ -2814,14 +2819,15 @@ run_gpu_check_fast(
 			fail_errno(EINVAL, "failed to populate reference textured resources");
 	}
 
-	/* Clear scanout buffer 0 and perform the initial CRTC modeset. */
+	/* Clear the initial scanout buffer and perform the initial CRTC modeset. */
+	init_buf = num_buffers == 3U ? 2U : 0U;
 	snprintf(current_stage, sizeof(current_stage), "setting initial CRTC mode");
-	fill_buffer_solid(&color_bufs[0], INITIAL_CLEAR_XRGB);
+	fill_buffer_solid(&color_bufs[init_buf], INITIAL_CLEAR_XRGB);
 
 	conn_id = active_kms.connector_id;
 	memset(&crtc, 0, sizeof(crtc));
 	crtc.crtc_id = active_kms.crtc_id;
-	crtc.fb_id = color_bufs[0].fb_id;
+	crtc.fb_id = color_bufs[init_buf].fb_id;
 	crtc.x = 0;
 	crtc.y = 0;
 	crtc.set_connectors_ptr = (uint64_t)(uintptr_t)&conn_id;
@@ -2835,15 +2841,15 @@ run_gpu_check_fast(
 	printf("gpu-scene: %s depth %s\n", short_name, use_depth != 0 ? "on" : "off");
 	fflush(stdout);
 
-	/* Mark both scanout buffers as needing a full-screen background copy on first use. */
+	/* Mark every scanout buffer as needing a full-screen background copy on first use. */
 	full_rect.x = 0U;
 	full_rect.y = 0U;
 	full_rect.width = width;
 	full_rect.height = height;
-	for (i = 0U; i < BUFFER_COUNT; i++)
+	for (i = 0U; i < num_buffers; i++)
 		prev_rect[i] = full_rect;
 
-	front = 0U;
+	front = init_buf;
 	step_idx = 0UL;
 
 	/* Render and verify every frame: smooth steps first half, 37-frame jumps second half. */
@@ -2857,7 +2863,7 @@ run_gpu_check_fast(
 		}
 
 		scene_frame_angles(opts->scene, step_idx, &angle_x, &angle_y);
-		back = 1U - front;
+		back = (front + 1U) % num_buffers;
 
 		/* Build and submit the fast-path frame on the alternating back buffer. */
 		snprintf(current_stage, sizeof(current_stage), "check-fast %s frame %lu fast", short_name, f);
@@ -3024,7 +3030,7 @@ run_gpu_check_fast(
 	free(ref_row);
 	free(fast_row);
 	free(mesh_verts);
-	for (i = 0U; i < BUFFER_COUNT; i++)
+	for (i = 0U; i < num_buffers; i++)
 		scanout_buffer_destroy(&color_bufs[i]);
 	ghci_buffer_destroy(&ref_color_buf);
 	ghci_buffer_destroy(&ref_depth_buf);
