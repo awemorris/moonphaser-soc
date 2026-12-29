@@ -88,7 +88,8 @@ external/
   lumiere-gpu/        the GPU, a submodule of the Lumiere GPU repository
   zedBSD/             the operating system, a submodule of the zedBSD repository
   linux/              Linux, busybox and musl (optional submodules) and the
-                      changes for mp1; see external/linux/README.md
+                      changes for mp1; see external/linux/README.md;
+                      the 3D demo is in external/linux/tests/
 fw/
   mp1-bootrom/        the program of the boot ROM
   mp1-bootloader/     stage 1, stage 2 and the device tree

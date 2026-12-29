@@ -191,6 +191,18 @@ with one line that says where the first wrong thing was, and status 1.  It
 needs the rights of root, as the driver lets only root submit commands to a GPU
 with no memory protection.
 
+The 3D demo, `gpu-scene`, is in [`tests/`](tests/) with a `Makefile` of its own:
+
+```sh
+make -C external/linux/tests         # builds gpu-scene for this machine
+make -C external/linux/tests check   # tests of the demo that need no GPU
+make -C external/linux/tests card    # the card image for mp1, with /bin/gpu-scene
+```
+
+It needs the kernel's DRM headers (`linux-libc-dev` on Debian) and the submodule
+`external/lumiere-gpu`.  `make run` shows the cube with the digits 1 to 6 on a
+Linux machine that has the GPU and its driver.
+
 They also have `/bin/gpu-scene` (`tests/gpu-scene.c`,
 `tests/gpu-scene-render.c`, `tests/gpu-scene-edit.c`, and
 `tests/gpu-scene-ref.c`), which opens `/dev/dri/card0`, chooses the preferred
