@@ -13,7 +13,10 @@
 # " * sim-sources: FILE..." (paths from the repository root; $LIB_RTL_DIR is
 # the GPU's library directory) and runs under iverilog.  mp_noeth_top,
 # mp_noeth_err_top and mp_sdio_soc take the whole board top and run under
-# Verilator.  mp_disp_only_top is not run here: it needs a program and a GPU
+# Verilator, and so do mp_xbar_mc_cdc (the GPU's memory controller, as the
+# board builds it, in front of the crossbar) and mp_xbar_rand (random traffic,
+# sim/tb/tb_mp_xbar_rand.cpp, for several MAX_OUT and three seeds from SEED).
+# mp_disp_only_top is not run here: it needs a program and a GPU
 # configuration of its own (make -C boards/soc-mp1-xcku5p test-disp-only).
 # SEED=n is passed to an iverilog testbench as +seed=n.  SIM_TIMEOUT bounds
 # each run in seconds (default 1500).  Output goes to build/sim/.
@@ -33,7 +36,7 @@ mpu_top=external/sukuna-risc/rtl/sukuna_top.v
 board=boards/soc-mp1-xcku5p
 
 if [ $# -eq 0 ]; then
-	set -- $(ls sim/tb/mp_*_tb.v sim/tb/sukuna_*_tb.v | sed 's|.*/||; s|_tb\.v$||' | grep -vx mp_disp_only_top)
+	set -- $(ls sim/tb/mp_*_tb.v sim/tb/sukuna_*_tb.v | sed 's|.*/||; s|_tb\.v$||' | grep -vx mp_disp_only_top) mp_xbar_rand
 fi
 
 have_config=0
@@ -60,6 +63,7 @@ for ent in "$@"; do
 		log=$out/$name.${tag:-quick}.log
 	fi
 	tb=sim/tb/${name}_tb.v
+	[ "$name" = mp_xbar_rand ] && tb=sim/tb/tb_mp_xbar_rand.cpp
 	[ -f "$tb" ] || { echo "sim: no $tb" >&2; fail=1; continue; }
 	t0=$(date +%s)
 	case "$name" in
@@ -98,6 +102,58 @@ for ent in "$@"; do
 			fi
 			rc=0
 			timeout "${SIM_TIMEOUT:-1500}" "$vobj/V${name}_tb" >"$log" 2>&1 || rc=$?
+			;;
+		mp_xbar_mc_cdc)
+			command -v verilator >/dev/null || { echo "sim: no verilator for $name" >&2; fail=1; continue; }
+			vobj="$out/obj_${name}${tag:+_$tag}"
+			# SYNTH_KINTEX_ULTRASCALE selects the AXI master the board has.
+			if ! verilator --binary --timing -j 1 -O2 -Mdir "$vobj" \
+				-DSYNTH_KINTEX_ULTRASCALE $defines \
+				-Wno-DECLFILENAME -Wno-PINCONNECTEMPTY -Wno-PINMISSING -Wno-UNUSED \
+				-Wno-UNDRIVEN -Wno-WIDTHEXPAND -Wno-WIDTHTRUNC -Wno-SYNCASYNCNET \
+				-Wno-UNOPTFLAT -Wno-TIMESCALEMOD -Wno-BLKSEQ \
+				-I"$GPU_INC_DIR" --top-module "${name}_tb" "$tb" \
+				rtl/mp1/axi/mp_soc_xbar.v rtl/mp1/jtag/mp_jtag_ddr_mux.v \
+				"$GPU_INC_DIR/../sim/models/xilinx/LUT.v" \
+				$(find "$GPU_RTL_DIR/mc" "$LIB_RTL_DIR" -type f -name '*.v' -print | sort) \
+				>"$out/$name${tag:+.$tag}.build" 2>&1; then
+				sync
+				cat "$out/$name${tag:+.$tag}.build" >&2
+				echo "FAIL $name${tag:+ ($tag)} (verilator build)"
+				fail=1
+				continue
+			fi
+			rc=0
+			timeout "${SIM_TIMEOUT:-1500}" "$vobj/V${name}_tb" $args >"$log" 2>&1 || rc=$?
+			;;
+		mp_xbar_rand)
+			command -v verilator >/dev/null || { echo "sim: no verilator for $name" >&2; fail=1; continue; }
+			: >"$log"
+			rc=0
+			built=1
+			for max_out in 1 2 3 4 8; do
+				vobj="$out/obj_${name}_$max_out"
+				if ! verilator --cc --exe --build -j 1 -O3 -Mdir "$vobj" \
+					-GMAX_OUT=$max_out -CFLAGS "-O2 -DMAXO=$max_out" \
+					-Wno-DECLFILENAME --top-module mp_xbar_rand_top \
+					sim/tb/mp_xbar_rand_top.v rtl/mp1/axi/mp_soc_xbar.v \
+					rtl/mp1/jtag/mp_jtag_ddr_mux.v "$root/$tb" >"$out/$name.build" 2>&1; then
+					built=0
+					break
+				fi
+				for seed in 0 1 2; do
+					seed=$((${SEED:-1} + seed))
+					timeout "${SIM_TIMEOUT:-1500}" "$vobj/Vmp_xbar_rand_top" "$seed" >>"$log" 2>&1 || rc=$?
+				done
+			done
+			if [ "$built" -eq 0 ]; then
+				sync
+				cat "$out/$name.build" >&2
+				echo "FAIL $name (verilator build, MAX_OUT=$max_out)"
+				fail=1
+				continue
+			fi
+			[ "$rc" -eq 0 ] && echo "PASS $name" >>"$log"
 			;;
 		*)
 			extra=$(sed -n 's/^ \* sim-sources: //p' "$tb" | sed "s|\$LIB_RTL_DIR|$LIB_RTL_DIR|g")

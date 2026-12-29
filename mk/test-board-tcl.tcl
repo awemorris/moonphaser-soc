@@ -1378,6 +1378,29 @@ foreach {gdiv genv} [list 4 [dict create ENABLE_GPU 0] 3 [dict create ENABLE_GPU
 	}
 }
 
+# The board passes MEM_MAX_OUT to synth_design, and refuses a value out of range
+# and a parameter of the top that it does not pass on.
+foreach {mout menv} [list 4 [dict create ENABLE_GPU 0] 1 [dict create ENABLE_GPU 0 MEM_MAX_OUT 1]] {
+	lassign [run_mock soc-mp1-xcku5p moonphaser_xcku5p_top xcku5p-ffvb676-2-i $menv] rcm outm
+	if {$rcm == 0 && [regexp "CMD: synth_design\[^\n\]* MEM_MAX_OUT=${mout}(?!\[0-9\])" $outm]} {
+		pass "mem-max-out: soc-mp1-xcku5p passes MEM_MAX_OUT=$mout to synth_design"
+	} else {
+		fail "mem-max-out: soc-mp1-xcku5p MEM_MAX_OUT=$mout" "rc=$rcm\n$outm"
+	}
+}
+foreach {mvar mval mtext} {
+	MEM_MAX_OUT 0 "MEM_MAX_OUT must be in 1..8, got '0'"
+	MEM_MAX_OUT 9 "MEM_MAX_OUT must be in 1..8, got '9'"
+	HAS_L2      1 "HAS_L2 is not a build parameter"
+} {
+	lassign [run_mock soc-mp1-xcku5p moonphaser_xcku5p_top xcku5p-ffvb676-2-i [dict create ENABLE_GPU 0 $mvar $mval]] rcm outm
+	if {$rcm != 0 && [string first $mtext $outm] >= 0 && ![string match "*CMD: synth_design*" $outm]} {
+		pass "params-neg: soc-mp1-xcku5p stops on $mvar=$mval"
+	} else {
+		fail "params-neg: soc-mp1-xcku5p $mvar=$mval" "rc=$rcm\n$outm"
+	}
+}
+
 # --- Item 5 tests: verify_constraints.tcl GPU CDC + C6 mutations ---
 proc write_vc_runner {path} {
 	set fh [open $path w]

@@ -293,10 +293,13 @@ The RTL top (`moonphaser_xcku5p_top.v`) defaults to the full-SoC configuration w
 | `CPU_DIVIDE` | `6` (200 MHz) | `6` (200 MHz) | `CPU_DIVIDE=<int>` |
 | `GPU_DIVIDE` | `4` (300 MHz) | `4` (300 MHz) | `GPU_DIVIDE=<int>` |
 | `PER_DIVIDE` | `12` (100 MHz) | `12` (100 MHz) | `PER_DIVIDE=<int>` |
+| `MEM_MAX_OUT` (reads and writes in flight to the DDR4, each) | `4` | `4` | `MEM_MAX_OUT=<1..8>` |
 | `MP1_NO_PCIERP_PORTS` | undefined | defined (`1` when `ENABLE_PCIERP=0`, `0` otherwise) | `MP1_NO_PCIERP_PORTS=0\|1` |
 | `PCIERP_QUAD` | — | `224` (card edge) | `PCIERP_QUAD=224\|226\|227` (the pins in `moonphaser_xcku5p.xdc` are those of 224) |
 | `MP1_PCIE_PERST_DRIVE` | undefined | `0` (`pcie_perst_n` is an input) | `MP1_PCIE_PERST_DRIVE=1` pulls PERST# low for 100 ms after a reset; never use it with the card edge in a host's slot |
 | `GPU_CFG` (GPU configuration) | n/a | `atg3-gfx-vk10-fpga-xcku5p` of the GPU's `config/`; `boards/soc-mp1-xcku5p/disp-only.mk` for a display-only GPU (`NSU=0`, `HAS_DISP=1`, `CP_USE_RV32_CORE=0`, no CP firmware images required) | `make gpu-config GPU_CFG=$PWD/boards/soc-mp1-xcku5p/disp-only.mk` |
+
+The build stops when the environment sets another parameter of the RTL top, because it would have no effect; `VIVADO_GENERICS="NAME=VALUE ..."` sets those.
 
 ### Output Directory Protection and Stop Conditions
 
