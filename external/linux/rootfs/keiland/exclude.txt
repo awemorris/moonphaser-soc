@@ -1,0 +1,24 @@
+# Moonphaser SoC
+# Copyright (C) 2026 Awe Morris
+#
+# SPDX-License-Identifier: Zlib
+
+# Files installed by Keiland that are omitted from the board image: test-only
+# programs and catalogue wallpapers (only Dawn is kept, installed directly as
+# /opt/keiland-ikvf/share/keiland/wallpaper.png).  Every path listed here must
+# exist in the staging tree when tree-list.py runs.
+
+/opt/keiland-ikvf/bin/printtest
+/opt/keiland-ikvf/bin/vkdemo
+/opt/keiland-ikvf/bin/wltest
+
+/opt/keiland-ikvf/share/keiland/wallpapers/Aurora.png
+/opt/keiland-ikvf/share/keiland/wallpapers/Birch-Lake.png
+/opt/keiland-ikvf/share/keiland/wallpapers/Lagoon.png
+/opt/keiland-ikvf/share/keiland/wallpapers/Lakeside.png
+/opt/keiland-ikvf/share/keiland/wallpapers/Meadow.png
+/opt/keiland-ikvf/share/keiland/wallpapers/Tokyo-Dawn.jpg
+/opt/keiland-ikvf/share/keiland/wallpapers/Tokyo-Morning.jpg
+/opt/keiland-ikvf/share/keiland/wallpapers/Tokyo-Night.jpg
+/opt/keiland-ikvf/share/keiland/wallpapers/Tokyo.png
+/opt/keiland-ikvf/share/keiland/wallpapers/Twilight.png
