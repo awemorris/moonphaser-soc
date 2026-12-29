@@ -81,8 +81,12 @@ USER_ARCH := -march=rv64imafd_zicsr_zifencei -mabi=lp64d -mno-relax -mstrict-ali
 # does not have stops the kernel at its first access.
 PCIE ?= 0
 GPU ?= 0
-ifneq ($(filter-out 0 1,$(PCIE) $(GPU)),)
-$(error PCIE and GPU are 0 or 1)
+VENDOR_GPU ?= 0
+ifneq ($(filter-out 0 1,$(PCIE) $(GPU) $(VENDOR_GPU)),)
+$(error PCIE, GPU and VENDOR_GPU are 0 or 1)
+endif
+ifeq ($(GPU)$(VENDOR_GPU),11)
+$(error GPU=1 and VENDOR_GPU=1 cannot be set together)
 endif
 
 # The kernel.
@@ -113,6 +117,14 @@ KERNEL_CONFIG := $(GPU_FRAGMENT)
 KOBJ := $(OUTDIR)/linux-gpu
 KERNEL_LOG := $(OUTDIR)/log/linux-gpu.log
 GPU_DRIVER := ghci-driver
+endif
+
+VENDOR_GPU_CONFIG := $(LINUX_DIR)/linux-patches/vendor-gpu.config
+VENDOR_GPU_FRAGMENT := $(OUTDIR)/linux-vendor-gpu.config
+ifeq ($(VENDOR_GPU),1)
+KERNEL_CONFIG := $(VENDOR_GPU_FRAGMENT)
+KOBJ := $(OUTDIR)/linux-vendor-gpu
+KERNEL_LOG := $(OUTDIR)/log/linux-vendor-gpu.log
 endif
 
 # The files of the driver: those of a DKMS tree of lumiere-gpu (its "make
@@ -294,6 +306,13 @@ $(GPU_FRAGMENT): FORCE $(LINUX_DIR)/linux-patches/mp1.config $(GPU_CONFIG)
 	@$(LINUX_DIR)/merge-config.sh $(GPU_CONFIG) $@.new
 	@$(call keep,$@)
 
+# The configuration of the kernel for out-of-tree vendor GPU modules.
+$(VENDOR_GPU_FRAGMENT): FORCE $(LINUX_DIR)/linux-patches/mp1.config $(VENDOR_GPU_CONFIG)
+	@mkdir -p $(@D)
+	@cp $(LINUX_DIR)/linux-patches/mp1.config $@.new
+	@$(LINUX_DIR)/merge-config.sh $(VENDOR_GPU_CONFIG) $@.new
+	@$(call keep,$@)
+
 # The files of the driver, copied into the patched tree.  A file that is the
 # same is not written, so that the kernel is not built again for it.  The
 # .gitignore of the directory keeps them out of the state of the tree.
@@ -307,7 +326,7 @@ ghci-driver: linux-tree
 	done
 
 # What the configuration is made from: the fragment, the tree and the compiler.
-$(KOBJ)/.inputs: FORCE $(filter $(GPU_FRAGMENT),$(KERNEL_CONFIG)) | linux-tree
+$(KOBJ)/.inputs: FORCE $(filter $(GPU_FRAGMENT) $(VENDOR_GPU_FRAGMENT),$(KERNEL_CONFIG)) | linux-tree
 	@mkdir -p $(@D)
 	@{ sha256sum < $(KERNEL_CONFIG); cat $(OUTDIR)/src/linux.stamp; \
 		echo '$(CROSS)'; $(CROSS)gcc --version | head -n 1; } > $@.new
@@ -543,14 +562,14 @@ $(FW_FILES): fw ;
 
 $(CARD_DIR)/.options: FORCE
 	@mkdir -p $(@D)
-	@echo 'PCIE=$(PCIE) GPU=$(GPU)' > $@.new
+	@echo 'PCIE=$(PCIE) GPU=$(GPU) VENDOR_GPU=$(VENDOR_GPU)' > $@.new
 	@$(call keep,$@)
 
 # The tree of the loader, with the devices of the settings turned on.
 $(CARD_DIR)/mp1.dtb: $(FW_OUT)/mp1.dtb $(CARD_DIR)/.options
 	cp $(FW_OUT)/mp1.dtb $@.new
 	$(if $(filter 1,$(PCIE)),fdtput -t s $@.new /soc/pcie@30000000 status okay)
-	$(if $(filter 1,$(GPU)),fdtput -t s $@.new /soc/gpu@20000000 status okay)
+	$(if $(filter 1,$(GPU) $(VENDOR_GPU)),fdtput -t s $@.new /soc/gpu@20000000 status okay)
 	mv $@.new $@
 
 dtb: $(CARD_DIR)/mp1.dtb

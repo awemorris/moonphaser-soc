@@ -18,6 +18,8 @@ repository.
 | `0006` | the build of the GPU's driver, `CONFIG_DRM_GHCI` and `drivers/gpu/drm/ghci/Kconfig`; the driver itself is not in the patch | the DRM drivers' entries in `drivers/gpu/drm/Kconfig` and `Makefile` |
 
 `mp1.config` is the configuration of the kernel.  With `GPU=1` the settings of
-`gpu.config` take the place of those of the same symbols.  `test.config` is
+`gpu.config` take the place of those of the same symbols.  With `VENDOR_GPU=1`
+the settings of `vendor-gpu.config` take the place of those of the same
+symbols for out-of-tree vendor GPU modules without DRM.  `test.config` is
 added by `make test-modules`, which builds the test of `0003`; the kernel on the
 card does not hold the test.
