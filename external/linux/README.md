@@ -194,8 +194,8 @@ with no memory protection.
 They also have `/bin/gpu-scene` (`tests/gpu-scene.c`,
 `tests/gpu-scene-render.c`, `tests/gpu-scene-edit.c`, and
 `tests/gpu-scene-ref.c`), which opens `/dev/dri/card0`, chooses the preferred
-mode of the connected output, drives double-buffered page flips, and restores
-the original CRTC configuration on exit or on `SIGINT`/`SIGTERM`:
+mode of the connected output, drives double- or triple-buffered page flips, and
+restores the original CRTC configuration on exit or on `SIGINT`/`SIGTERM`:
 
 ```sh
 gpu-scene pattern                          # pure KMS dumb-buffer test pattern
@@ -203,6 +203,7 @@ gpu-scene cube -n 120                      # GPU-rendered rotating 6-color cube
 gpu-scene torus -t 10 --save /tmp/out.ppm  # GPU-rendered smooth-shaded torus
 gpu-scene texcube -n 120                   # rotating textured cube (nearest texl)
 gpu-scene texcube-smooth -n 120            # rotating textured cube (interpolation of four texels in the shader)
+gpu-scene --buffers=2 texcube -n 120       # serial two-buffer render and page flip
 gpu-scene --background=draw texcube -n 120 # redraw background quad each frame instead of copying
 gpu-scene --depth=on --region=full cube -n 120 # force depth and full-screen background copy
 gpu-scene --profile -n 20 texcube          # measure per-stage timing across baseline and fast variants
@@ -212,7 +213,7 @@ gpu-scene --profile-mem                    # measure GPU BLT fill/copy/rect cycl
 
 `pattern` uses only standard DRM/KMS dumb buffers and page-flip ioctls (no GHCI
 ioctls), drawing color bars, a grid, a moving square and a 1-pixel border.
-`cube`, `torus`, `texcube`, and `texcube-smooth` render onto two
+`cube`, `torus`, `texcube`, and `texcube-smooth` render onto two or three
 `DRM_GHCI_BO_SCANOUT` buffers registered via `AddFB2` (`XRGB8888`), transforming
 vertices in a GSI1 vertex shader driven by `CMD_LOAD_CONST`; `torus` uses an
 indexed procedural mesh (512 vertices, 1024 triangles).  `texcube` and
@@ -225,21 +226,35 @@ texels in the shader using clamped integer `texf` lookups.
 
 Common options are `-d DEVICE` (default `/dev/dri/card0`), `-n FRAMES` (`0`
 runs until stopped; default `20` with `--profile`, `24` with `--check-fast`),
-`-t SECONDS`, `--background=copy|draw` (default `copy`),
-`--depth=auto|on|off` (default `auto`), `--region=object|full` (default
-`object`), `--profile`, `--check-fast`, `--profile-mem`, `--gpu-mhz N`,
-`--save FILE` (writes the last frame as binary P6 PPM) and `--hold` (keeps the
-last frame displayed until stopped).
+`-t SECONDS`, `--background=copy|draw` (default `copy`), `--buffers=2|3`
+(default `3` for normal 3D scenes with `--background=copy` and `--check-fast`;
+default `2` for `--background=draw`), `--depth=auto|on|off` (default `auto`),
+`--region=object|full` (default `object`), `--profile`, `--check-fast`,
+`--profile-mem`, `--gpu-mhz N`, `--save FILE` (writes the last frame as binary
+P6 PPM) and `--hold` (keeps the last frame displayed until stopped).
 
-For normal 3D scene runs, the default is `--background=copy --depth=auto
---region=object`.  `--background=copy` renders the background gradient once on
-the GPU into color buffer 0, copies it into a dedicated background buffer with
-the same row pitch, and then replaces each frame's color clear and background
-draw with a GPU copy plus a BLT barrier before `CMD_BEGIN_RENDER_PASS`; if
-allocating the background buffer fails, `gpu-scene` exits with an error instead
-of falling back to `draw`.  `--background=draw` submits the original unedited
-command stream with full-screen background rendering every frame and rejects
-`--depth` or `--region` on the command line.
+For normal 3D scene runs, the default is `--background=copy --buffers=3
+--depth=auto --region=object`.  `--background=copy` renders the background
+gradient once on the GPU into color buffer 0, copies it into a dedicated
+background buffer with the same row pitch, and then replaces each frame's color
+clear and background draw with a GPU copy plus a BLT barrier before
+`CMD_BEGIN_RENDER_PASS`; if allocating the background buffer fails, `gpu-scene`
+exits with an error instead of falling back to `draw`.  `--background=draw`
+submits the original unedited command stream with full-screen background
+rendering every frame, defaults to two buffers, and rejects `--buffers=3`,
+`--depth`, or `--region` on the command line.
+
+`--buffers=3` overlaps GPU rendering with display vblank waiting across three
+scanout buffers.  After setting the initial CRTC mode to buffer 2, frame `N`
+renders into buffer `N % 3`: `gpu-scene` builds and submits frame `N` without
+waiting for GPU completion (except frame 0, which waits for the initial
+foreground check), waits for flip `N - 1`'s event, and immediately issues page
+flip `N` so the kernel display commit waits on the framebuffer's write fence.
+On exit or signal, `gpu-scene` receives the final pending flip event and waits
+for GPU completion before running final checks or releasing buffers.
+`--buffers=2` keeps the serial double-buffered loop (submit, `BO_WAIT`, page
+flip, event wait).  `--buffers` is not accepted with `--profile`,
+`--profile-mem`, or `pattern`.
 
 `--depth=auto` disables depth/stencil clears and zeroes the pipeline
 `depth_stencil_state` on convex backface-culled scenes (`cube`, `texcube`,
@@ -255,26 +270,48 @@ gpu-scene: <scene> depth on|off
 matrix used by the GPU command builder, expands the screen-space bounding box
 by 2 pixels on every side, rounds the left and right edges outward to 16-pixel
 (64-byte) boundaries, clamps to the framebuffer, and falls back to the full
-screen if any vertex has clip `w <= 0`.  Each of the two scanout color buffers
-tracks the rectangle drawn on its previous use (initially the full screen),
-copies the union of its previous and current rectangles from the captured
-background with one linear `CMD_COPY_IMAGE` (`B8G8R8A8_UNORM`, same pitch,
-`src_xy = dst_xy`), and narrows `CMD_BEGIN_RENDER_PASS` `render_area` and
-`CMD_SET_SCISSOR` to the current frame's rectangle while leaving the viewport
-at the full screen.  `--region=full` copies the whole framebuffer via
+screen if any vertex has clip `w <= 0`.  Each scanout color buffer (two or
+three) tracks the rectangle drawn on its previous use (initially the full
+screen), copies the union of its previous and current rectangles from the
+captured background with one linear `CMD_COPY_IMAGE` (`B8G8R8A8_UNORM`, same
+pitch, `src_xy = dst_xy`), and narrows `CMD_BEGIN_RENDER_PASS` `render_area`
+and `CMD_SET_SCISSOR` to the current frame's rectangle while leaving the
+viewport at the full screen.  `--region=full` copies the whole framebuffer via
 `CMD_COPY_BUFFER` and keeps full-screen `render_area` and scissor.
 
 Each normal run prints `gpu-scene: SHOWING <scene> <W>x<H>` after the first flip
 event, progress every five seconds
-(`gpu-scene: <scene> frame N, F fps, gpu G ms`), and
+(`gpu-scene: <scene> frame N, F fps, gpu G ms` with `--buffers=2` and on
+`pattern`, or `gpu-scene: <scene> frame N, F fps` with `--buffers=3`), and
 `gpu-scene: PASS <scene> N frames` after verifying non-background pixels on the
 first and last frames, or one error line and status 1.  For `texcube-smooth`,
 normal output lines print
 `texcube-smooth (interpolation of four texels in the shader)` as `<scene>`.
 All waits are capped at ten seconds.
 
-With `--profile`, `gpu-scene` fixes the rotation at the scene's starting angle
-and runs the seven baseline packet variants in unchanged order (`full`,
+For normal 3D scenes (both `--buffers=2` and `--buffers=3`), `gpu-scene` prints
+a pacing breakdown line immediately after each five-second progress line and a
+run-wide summary line at the end, using the single-token scene name:
+
+```text
+gpu-scene: <scene> pace buffers K frames N intervals 1:a 2:b 3+:c build B submit S gpu-wait G flip F event-wait E ms
+gpu-scene: <scene> pace-total buffers K frames N intervals 1:a 2:b 3+:c build B submit S gpu-wait G flip F event-wait E ms
+```
+
+`buffers K` is the active scanout buffer count (`2` or `3`), `frames N` is the
+number of completed frames in the reporting interval (or entire run for
+`pace-total`), and `intervals 1:a 2:b 3+:c` counts consecutive flip-event
+vblank sequence differences (`1` vblank, `2` vblanks, or `3+` vblanks),
+skipping the first completed frame.  The five trailing numbers are per-frame
+averages in milliseconds: `build` covers angle, dirty-rect, and command packet
+assembly; `submit` is `DRM_IOCTL_GHCI_SUBMIT`; `gpu-wait` is
+`DRM_IOCTL_GHCI_BO_WAIT` (expected to be near `0.00` in steady state with
+`--buffers=3`); `flip` is `DRM_IOCTL_MODE_PAGE_FLIP`; and `event-wait` is
+waiting for `DRM_EVENT_FLIP_COMPLETE`.
+
+With `--profile`, `gpu-scene` stays double-buffered, fixes the rotation at the
+scene's starting angle and runs the seven baseline packet variants in unchanged
+order (`full`,
 `clears`, `background`, `object`, `no-color-clear`, `no-depth`, and
 `copy-background`) followed by the fast-path variants (`copy-no-depth`,
 `copy-object`, and `copy-object-no-depth`; the two `*-no-depth` variants are
@@ -312,11 +349,12 @@ values are printed, the remaining variants still run, and `gpu-scene` exits with
 status 1 without printing `PASS`.  Otherwise it prints
 `gpu-scene: PASS profile <scene>` and exits with status 0.
 
-With `--check-fast [-n FRAMES] <scene>` (default `24` frames; works with
-`cube`, `torus`, `texcube`, `texcube-smooth`), `gpu-scene` renders each frame
-on the normal fast path (alternating scanout buffers with page flips) and then
-renders the same rotation angle with unedited `full` packets into a separate
-reference buffer.  The first half of the frames advance by the normal per-frame
+With `--check-fast [-n FRAMES] [--buffers=2|3] <scene>` (default `24` frames
+and `3` buffers; works with `cube`, `torus`, `texcube`, `texcube-smooth`),
+`gpu-scene` renders each frame serially on the normal fast path (cycling
+through three scanout buffers by default, or two with `--buffers=2`, with page
+flips) and then renders the same rotation angle with unedited `full` packets
+into a separate reference buffer.  The first half of the frames advance by the normal per-frame
 angle step, while the second half jump by 37 frames per step so bounding
 rectangles shift sharply and expose any stale pixels.  Both framebuffers are
 read once per frame row-by-row through cached host staging buffers and compared
@@ -535,9 +573,11 @@ Publish the archive of the same build at the same place as the image.
 - with `GPU=1`, builds `gpu-check` and `gpu-scene` (and includes both in the
   compressed-instruction check), runs the host textured-cube reference and
   comparator tests (`tests/test-gpu-scene-ref.c`) and the host `gpu-scene`
-  packet-editing, bounding-rect, double-buffer dirty-rect model, memory
-  benchmark packet, and GHCI validator checks (`tests/test-checks.sh`), and
-  checks the kernel with the GPU's driver instead of the one without it;
+  packet-editing, target-2 descriptor and packet validation, bounding-rect,
+  double- and triple-buffer dirty-rect models, triple-buffer loop ordering and
+  pacing checks, memory benchmark packet, and GHCI validator checks
+  (`tests/test-checks.sh`), and checks the kernel with the GPU's driver instead
+  of the one without it;
 - compares the `.config` of the kernel and of busybox with their fragments;
 - tries the addresses and memory types of page table entries with the uncached
   alias, with the functions of the patched headers compiled for the host;

@@ -21,6 +21,7 @@
  *     --profile-mem   measure GPU memory-path fill, copy, and rect cycles
  *     --gpu-mhz N     override GPU timestamp clock in MHz for --profile
  *     --background=M  background path for 3D scenes: copy (default) or draw
+ *     --buffers=2|3   scanout buffer count for 3D scenes and --check-fast (default 3; 2 for --background=draw)
  *     --depth=M       depth test policy: auto (default), on, or off
  *     --region=M      background copy and render area: object (default) or full
  *     --save FILE     write the last displayed frame as a binary PPM
@@ -61,6 +62,7 @@
 #define CONNECTOR_CONNECTED	1U
 #define CONNECTOR_DISCONNECTED	2U
 #define BUFFER_COUNT		2U
+#define MAX_BUFFER_COUNT	GPU_SCENE_MAX_COLOR_TARGETS
 #define PATTERN_BG_COLOR	0xFF101820U
 #define PATTERN_GRID_COLOR	0xFF485868U
 #define PATTERN_AXIS_COLOR	0xFF8098B0U
@@ -215,6 +217,7 @@ struct run_options {
 	unsigned long max_frames;
 	double max_seconds;
 	double gpu_mhz;
+	uint32_t buffer_count;
 	int hold_last;
 	int profile;
 	int check_fast;
@@ -223,8 +226,63 @@ struct run_options {
 	int time_opt_set;
 	int gpu_mhz_set;
 	int bg_opt_set;
+	int buffers_opt_set;
 	int depth_opt_set;
 	int region_opt_set;
+};
+
+/*
+ * Per-run state shared across the triple-buffer display loop callbacks.
+ *
+ * Holds active GPU buffers, per-buffer dirty rectangles, pacing accumulators,
+ * and pending flip metadata so each callback executes one pipeline step cleanly.
+ */
+struct triple_scene_ctx {
+	const struct run_options *opts;
+	const struct gpu_scene_layout *layout;
+	struct scanout_buffer *color_bufs;
+	const struct ghci_buffer *depth_buf;
+	const struct ghci_buffer *res_buf;
+	const struct ghci_buffer *bg_buf;
+	const struct gpu_scene_vertex *mesh_verts;
+	struct gpu_scene_rect *prev_rect;
+	const char *name;
+	const char *short_name;
+	enum gpu_scene_variant copy_variant;
+	uint32_t num_buffers;
+	uint32_t width;
+	uint32_t height;
+	uint32_t mesh_vcount;
+	uint32_t front;
+	uint32_t prev_seq;
+	uint64_t bg_bytes;
+	uint64_t first_nonbg;
+	unsigned long frames_done;
+	unsigned long report_frames;
+	int64_t start_ns;
+	int64_t report_ns;
+	int64_t cur_build_ns;
+	int64_t cur_submit_ns;
+	int64_t cur_gpu_wait_ns;
+	int64_t pending_build_ns;
+	int64_t pending_submit_ns;
+	int64_t pending_gpu_wait_ns;
+	int64_t pending_flip_ns;
+	int64_t pending_report_now_ns;
+	float cur_angle_x;
+	float cur_angle_y;
+	float pending_angle_x;
+	float pending_angle_y;
+	float last_angle_x;
+	float last_angle_y;
+	int use_bg_copy;
+	int use_object_region;
+	int have_prev_seq;
+	int shown;
+	int pending_show_print;
+	int pending_report_print;
+	struct gpu_scene_pace report_pace;
+	struct gpu_scene_pace total_pace;
 };
 
 /* File descriptor of the opened DRM card device, or -1 before open. */
@@ -271,6 +329,7 @@ static uint32_t bounce_position(unsigned long step, uint32_t span);
 static void draw_pattern_frame(struct scanout_buffer *buf, unsigned long frame_index);
 static uint64_t count_non_background(const struct scanout_buffer *buf, uint32_t bg_color);
 static void save_ppm_file(const char *path, const struct scanout_buffer *buf);
+static uint32_t wait_flip_event_seq(uint64_t expected_user_data);
 static void wait_flip_event(uint64_t expected_user_data);
 static void hold_until_stopped(void);
 static void query_ghci_device(struct ghci_caps_info *out_caps);
@@ -281,7 +340,16 @@ static void ghci_buffer_destroy(struct ghci_buffer *buf);
 static void ghci_scanout_create(struct scanout_buffer *buf, uint32_t width, uint32_t height);
 static void fill_buffer_solid(struct scanout_buffer *buf, uint32_t xrgb);
 static void check_ghci_vm_usable(void);
+static void submit_ghci(const uint32_t *dwords, uint32_t count, const struct drm_ghci_submit_bo *bos, uint32_t bo_count);
+static void wait_ghci_bos(const struct drm_ghci_submit_bo *bos, uint32_t bo_count);
 static double submit_and_wait_ghci(const uint32_t *dwords, uint32_t count, const struct drm_ghci_submit_bo *bos, uint32_t bo_count);
+static void print_pace_line(const char *short_name, const char *tag, uint32_t num_buffers, const struct gpu_scene_pace *pace);
+static void triple_flush_reports(struct triple_scene_ctx *tctx);
+static int triple_should_stop(void *ctx, unsigned long submitted_frames);
+static int triple_submit_frame(void *ctx, unsigned long frame_index, uint32_t target_index, int wait_gpu);
+static int triple_wait_flip(void *ctx, unsigned long frame_index, uint32_t target_index);
+static int triple_issue_flip(void *ctx, unsigned long frame_index, uint32_t target_index);
+static int triple_finish_gpu(void *ctx, unsigned long frame_index, uint32_t target_index);
 static void capture_background_buffer(enum scene_kind kind, const struct gpu_scene_layout *layout, const struct scanout_buffer *color0, const struct ghci_buffer *res_buf, const struct ghci_buffer *depth_buf, const struct ghci_buffer *bg_buf);
 static void prime_scanout_from_bg(const struct scanout_buffer *dst_buf, const struct ghci_buffer *bg_buf, uint64_t copy_bytes);
 static void copy_scanout_to_cpu(uint32_t *dst_pixels, const struct scanout_buffer *src);
@@ -1369,9 +1437,9 @@ save_ppm_file(
 		fail_errno(errno, "failed closing %s", path);
 }
 
-/* Waits up to WAIT_SECONDS for the matching DRM_EVENT_FLIP_COMPLETE event. */
-static void
-wait_flip_event(
+/* Waits up to WAIT_SECONDS for the matching flip event and returns its sequence. */
+static uint32_t
+wait_flip_event_seq(
 	uint64_t expected_user_data)
 {
 	uint8_t raw[EVENT_READ_BYTES];
@@ -1436,13 +1504,22 @@ wait_flip_event(
 				memcpy(&vbl, raw + offset, sizeof(vbl));
 				if (vbl.user_data == expected_user_data) {
 					/* Succeeded: matching page-flip event arrived. */
-					return;
+					return vbl.sequence;
 				}
 			}
 
 			offset += ev.length;
 		}
 	}
+}
+
+/* Waits up to WAIT_SECONDS for the matching DRM_EVENT_FLIP_COMPLETE event. */
+static void
+wait_flip_event(
+	uint64_t expected_user_data)
+{
+	/* Ignore the returned vblank sequence for callers that do not track pacing. */
+	(void)wait_flip_event_seq(expected_user_data);
 }
 
 /* Sleeps in short intervals keeping the last frame displayed until stopped. */
@@ -1690,9 +1767,9 @@ check_ghci_vm_usable(void)
 		fail_errno(EIO, "GHCI VM entered faulted state %u", state.state);
 }
 
-/* Submits one inline command buffer to the GPU, waits up to 10 s, and returns ms. */
-static double
-submit_and_wait_ghci(
+/* Submits one inline command buffer to the GPU without waiting for completion. */
+static void
+submit_ghci(
 	const uint32_t *dwords,
 	uint32_t count,
 	const struct drm_ghci_submit_bo *bos,
@@ -1700,12 +1777,6 @@ submit_and_wait_ghci(
 {
 	struct drm_ghci_submit_chunk chunk;
 	struct drm_ghci_submit submit;
-	struct drm_ghci_bo_wait wait;
-	int64_t t0;
-	int64_t t1;
-	int64_t deadline;
-	uint32_t i;
-	int ret;
 
 	/* Prepare the single inline command chunk and submit structure. */
 	memset(&chunk, 0, sizeof(chunk));
@@ -1721,12 +1792,24 @@ submit_and_wait_ghci(
 	submit.bos.count = bo_count;
 	submit.bos.array = (uint64_t)(uintptr_t)bos;
 
-	/* Time the full GPU submit-to-completion interval. */
-	t0 = monotonic_ns();
 	must_drm_ioctl("DRM_IOCTL_GHCI_SUBMIT", DRM_IOCTL_GHCI_SUBMIT, &submit);
+}
 
-	deadline = t0 + (int64_t)WAIT_SECONDS * 1000000000LL;
-	for (i = 0; i < bo_count; i++) {
+/* Waits up to WAIT_SECONDS for every BO in bos to become idle on the GPU. */
+static void
+wait_ghci_bos(
+	const struct drm_ghci_submit_bo *bos,
+	uint32_t bo_count)
+{
+	struct drm_ghci_bo_wait wait;
+	int64_t deadline;
+	uint32_t i;
+	int ret;
+
+	deadline = monotonic_ns() + (int64_t)WAIT_SECONDS * 1000000000LL;
+
+	/* Wait for every referenced buffer object before the shared deadline. */
+	for (i = 0U; i < bo_count; i++) {
 		memset(&wait, 0, sizeof(wait));
 		wait.handle = bos[i].handle;
 		wait.timeout_ns = deadline;
@@ -1737,7 +1820,23 @@ submit_and_wait_ghci(
 			fail_errno(errno, "DRM_IOCTL_GHCI_BO_WAIT failed");
 		}
 	}
+}
 
+/* Submits one inline command buffer to the GPU, waits up to 10 s, and returns ms. */
+static double
+submit_and_wait_ghci(
+	const uint32_t *dwords,
+	uint32_t count,
+	const struct drm_ghci_submit_bo *bos,
+	uint32_t bo_count)
+{
+	int64_t t0;
+	int64_t t1;
+
+	/* Time the full GPU submit-to-completion interval. */
+	t0 = monotonic_ns();
+	submit_ghci(dwords, count, bos, bo_count);
+	wait_ghci_bos(bos, bo_count);
 	t1 = monotonic_ns();
 	check_ghci_vm_usable();
 
@@ -2523,7 +2622,7 @@ run_gpu_check_fast(
 	const struct run_options *opts)
 {
 	struct ghci_caps_info caps_info;
-	struct scanout_buffer color_bufs[BUFFER_COUNT];
+	struct scanout_buffer color_bufs[MAX_BUFFER_COUNT];
 	struct ghci_buffer depth_buf;
 	struct ghci_buffer res_buf;
 	struct ghci_buffer bg_buf;
@@ -2535,7 +2634,7 @@ run_gpu_check_fast(
 	struct gpu_scene_edit_params edit_params;
 	struct gpu_scene_res_saved res_saved;
 	struct gpu_scene_rect full_rect;
-	struct gpu_scene_rect prev_rect[BUFFER_COUNT];
+	struct gpu_scene_rect prev_rect[MAX_BUFFER_COUNT];
 	struct gpu_scene_rect cur_rect;
 	struct gpu_scene_rect copy_rect;
 	struct gpu_scene_vertex *mesh_verts;
@@ -2554,6 +2653,8 @@ run_gpu_check_fast(
 	uint32_t height;
 	uint32_t depth_pitch;
 	uint32_t mesh_vcount;
+	uint32_t num_buffers;
+	uint32_t init_buf;
 	uint32_t front;
 	uint32_t back;
 	uint32_t base_dwords;
@@ -2579,6 +2680,7 @@ run_gpu_check_fast(
 	int any_failed;
 
 	short_name = scene_short_name(opts->scene);
+	num_buffers = opts->buffer_count;
 	is_tex = 0;
 	if (opts->scene == SCENE_TEXCUBE || opts->scene == SCENE_TEXCUBE_SMOOTH)
 		is_tex = 1;
@@ -2622,7 +2724,7 @@ run_gpu_check_fast(
 
 	/* Allocate fast-path scanout, depth, resource, and background BOs. */
 	snprintf(current_stage, sizeof(current_stage), "creating fast-path scanout buffers");
-	for (i = 0U; i < BUFFER_COUNT; i++)
+	for (i = 0U; i < num_buffers; i++)
 		ghci_scanout_create(&color_bufs[i], width, height);
 
 	depth_pitch = (width * 4U + 63U) & ~63U;
@@ -2667,6 +2769,7 @@ run_gpu_check_fast(
 	/* Populate fast-path GPU resources, capture background, and apply fast-path overrides. */
 	fast_layout.color_va[0] = color_bufs[0].gpu_addr;
 	fast_layout.color_va[1] = color_bufs[1].gpu_addr;
+	fast_layout.color_va[2] = num_buffers >= 3U ? color_bufs[2].gpu_addr : 0ULL;
 	fast_layout.depth_va = depth_buf.gpu_addr;
 	fast_layout.res_va = res_buf.gpu_addr;
 	fast_layout.width = width;
@@ -2702,6 +2805,7 @@ run_gpu_check_fast(
 	ref_layout = fast_layout;
 	ref_layout.color_va[0] = ref_color_buf.gpu_addr;
 	ref_layout.color_va[1] = ref_color_buf.gpu_addr;
+	ref_layout.color_va[2] = 0ULL;
 	ref_layout.depth_va = ref_depth_buf.gpu_addr;
 	ref_layout.res_va = ref_res_buf.gpu_addr;
 
@@ -2715,14 +2819,15 @@ run_gpu_check_fast(
 			fail_errno(EINVAL, "failed to populate reference textured resources");
 	}
 
-	/* Clear scanout buffer 0 and perform the initial CRTC modeset. */
+	/* Clear the initial scanout buffer and perform the initial CRTC modeset. */
+	init_buf = num_buffers == 3U ? 2U : 0U;
 	snprintf(current_stage, sizeof(current_stage), "setting initial CRTC mode");
-	fill_buffer_solid(&color_bufs[0], INITIAL_CLEAR_XRGB);
+	fill_buffer_solid(&color_bufs[init_buf], INITIAL_CLEAR_XRGB);
 
 	conn_id = active_kms.connector_id;
 	memset(&crtc, 0, sizeof(crtc));
 	crtc.crtc_id = active_kms.crtc_id;
-	crtc.fb_id = color_bufs[0].fb_id;
+	crtc.fb_id = color_bufs[init_buf].fb_id;
 	crtc.x = 0;
 	crtc.y = 0;
 	crtc.set_connectors_ptr = (uint64_t)(uintptr_t)&conn_id;
@@ -2736,15 +2841,15 @@ run_gpu_check_fast(
 	printf("gpu-scene: %s depth %s\n", short_name, use_depth != 0 ? "on" : "off");
 	fflush(stdout);
 
-	/* Mark both scanout buffers as needing a full-screen background copy on first use. */
+	/* Mark every scanout buffer as needing a full-screen background copy on first use. */
 	full_rect.x = 0U;
 	full_rect.y = 0U;
 	full_rect.width = width;
 	full_rect.height = height;
-	for (i = 0U; i < BUFFER_COUNT; i++)
+	for (i = 0U; i < num_buffers; i++)
 		prev_rect[i] = full_rect;
 
-	front = 0U;
+	front = init_buf;
 	step_idx = 0UL;
 
 	/* Render and verify every frame: smooth steps first half, 37-frame jumps second half. */
@@ -2758,7 +2863,7 @@ run_gpu_check_fast(
 		}
 
 		scene_frame_angles(opts->scene, step_idx, &angle_x, &angle_y);
-		back = 1U - front;
+		back = (front + 1U) % num_buffers;
 
 		/* Build and submit the fast-path frame on the alternating back buffer. */
 		snprintf(current_stage, sizeof(current_stage), "check-fast %s frame %lu fast", short_name, f);
@@ -2925,7 +3030,7 @@ run_gpu_check_fast(
 	free(ref_row);
 	free(fast_row);
 	free(mesh_verts);
-	for (i = 0U; i < BUFFER_COUNT; i++)
+	for (i = 0U; i < num_buffers; i++)
 		scanout_buffer_destroy(&color_bufs[i]);
 	ghci_buffer_destroy(&ref_color_buf);
 	ghci_buffer_destroy(&ref_depth_buf);
@@ -3571,23 +3676,424 @@ run_gpu_profile_mem(void)
 	fflush(stdout);
 }
 
+/* Formats and prints one pace or pace-total timing breakdown line. */
+static void
+print_pace_line(
+	const char *short_name,
+	const char *tag,
+	uint32_t num_buffers,
+	const struct gpu_scene_pace *pace)
+{
+	double denom;
+	double build_ms;
+	double submit_ms;
+	double gpu_wait_ms;
+	double flip_ms;
+	double event_wait_ms;
+
+	/* Convert accumulated nanosecond phase totals into per-frame ms averages. */
+	denom = pace->frames > 0UL ? (double)pace->frames * 1000000.0 : 1.0;
+	build_ms = (double)pace->build_ns / denom;
+	submit_ms = (double)pace->submit_ns / denom;
+	gpu_wait_ms = (double)pace->gpu_wait_ns / denom;
+	flip_ms = (double)pace->flip_ns / denom;
+	event_wait_ms = (double)pace->event_wait_ns / denom;
+
+	printf("gpu-scene: %s %s buffers %u frames %lu intervals 1:%lu 2:%lu 3+:%lu build %.2f submit %.2f gpu-wait %.2f flip %.2f event-wait %.2f ms\n",
+	       short_name,
+	       tag,
+	       num_buffers,
+	       pace->frames,
+	       pace->intervals_1,
+	       pace->intervals_2,
+	       pace->intervals_3p,
+	       build_ms,
+	       submit_ms,
+	       gpu_wait_ms,
+	       flip_ms,
+	       event_wait_ms);
+	fflush(stdout);
+}
+
+/* Flushes deferred SHOWING and 5-second fps/pace reports outside flip scheduling. */
+static void
+triple_flush_reports(
+	struct triple_scene_ctx *tctx)
+{
+	double dt;
+	double fps;
+
+	/* Announce display readiness after the first flip event arrives. */
+	if (tctx->pending_show_print != 0) {
+		printf("gpu-scene: SHOWING %s %ux%u\n", tctx->name, tctx->width, tctx->height);
+		fflush(stdout);
+		tctx->shown = 1;
+		tctx->pending_show_print = 0;
+	}
+
+	/* Print periodic frame rate and pacing breakdown once per 5-second window. */
+	if (tctx->pending_report_print != 0) {
+		dt = (double)(tctx->pending_report_now_ns - tctx->report_ns) / 1000000000.0;
+		fps = dt > 0.0 ? (double)tctx->report_frames / dt : 0.0;
+		printf("gpu-scene: %s frame %lu, %.1f fps\n",
+		       tctx->name,
+		       tctx->frames_done,
+		       fps);
+		print_pace_line(tctx->short_name, "pace", tctx->num_buffers, &tctx->report_pace);
+		tctx->report_ns = tctx->pending_report_now_ns;
+		tctx->report_frames = 0UL;
+		gpu_scene_pace_reset(&tctx->report_pace);
+		tctx->pending_report_print = 0;
+	}
+}
+
+/* Decides whether the triple-buffer display loop should stop before the next frame. */
+static int
+triple_should_stop(
+	void *ctx,
+	unsigned long submitted_frames)
+{
+	struct triple_scene_ctx *tctx;
+	double elapsed_sec;
+
+	tctx = (struct triple_scene_ctx *)ctx;
+
+	/* Stop promptly after any termination signal. */
+	if (stop_requested != 0)
+		return 1;
+
+	/* Stop once the requested frame count has been submitted. */
+	if (tctx->opts->max_frames > 0UL && submitted_frames >= tctx->opts->max_frames)
+		return 1;
+
+	/* Stop once monotonic elapsed time reaches -t SECONDS after at least one frame. */
+	if (tctx->opts->max_seconds > 0.0 && submitted_frames > 0UL) {
+		elapsed_sec = (double)(monotonic_ns() - tctx->start_ns) / 1000000000.0;
+		if (elapsed_sec >= tctx->opts->max_seconds)
+			return 1;
+	}
+
+	/* Continue submitting frames. */
+	return 0;
+}
+
+/* Builds and submits one 3D frame onto target_index in triple-buffered mode. */
+static int
+triple_submit_frame(
+	void *ctx,
+	unsigned long frame_index,
+	uint32_t target_index,
+	int wait_gpu)
+{
+	struct triple_scene_ctx *tctx;
+	struct gpu_scene_edit_params edit_params;
+	struct gpu_scene_rect cur_rect;
+	struct gpu_scene_rect copy_rect;
+	struct drm_ghci_submit_bo submit_bos[4];
+	uint32_t cmds[GPU_SCENE_MAX_CMD_DWORDS];
+	uint32_t edit_cmds[GPU_SCENE_MAX_CMD_DWORDS];
+	const uint32_t *submit_cmds;
+	uint32_t cmd_dwords;
+	uint32_t submit_dwords;
+	uint32_t bo_count;
+	int64_t t_build0;
+	int64_t t_build1;
+	int64_t t_sub0;
+	int64_t t_sub1;
+	int64_t t_wait1;
+	int64_t gpu_wait_ns;
+	float angle_x;
+	float angle_y;
+
+	tctx = (struct triple_scene_ctx *)ctx;
+	memset(&cur_rect, 0, sizeof(cur_rect));
+
+	/* Record the active stage before building the per-frame command stream. */
+	snprintf(current_stage, sizeof(current_stage), "%s frame %lu build", tctx->name, frame_index);
+
+	/* Measure angle computation, dirty-rect projection, packet editing, and BO listing. */
+	t_build0 = monotonic_ns();
+	scene_frame_angles(tctx->opts->scene, frame_index, &angle_x, &angle_y);
+
+	cmd_dwords = build_scene_frame_cmds(tctx->opts->scene,
+					    cmds,
+					    GPU_SCENE_MAX_CMD_DWORDS,
+					    tctx->layout,
+					    target_index,
+					    angle_x,
+					    angle_y);
+	if (cmd_dwords == 0U)
+		fail_errno(ENOMEM, "command buffer overflow building frame");
+
+	/* Rewrite packets for the active copy variant, or keep draw packets verbatim. */
+	if (tctx->use_bg_copy != 0) {
+		memset(&edit_params, 0, sizeof(edit_params));
+		edit_params.variant = tctx->copy_variant;
+		edit_params.bg_src_va = tctx->bg_buf->gpu_addr;
+		edit_params.color_dst_va = tctx->color_bufs[target_index].gpu_addr;
+		edit_params.write_timestamps = 0;
+		if (tctx->use_object_region != 0) {
+			gpu_scene_compute_object_rect(tctx->mesh_verts,
+						      tctx->mesh_vcount,
+						      tctx->width,
+						      tctx->height,
+						      angle_x,
+						      angle_y,
+						      &cur_rect);
+			gpu_scene_rect_union(&copy_rect, &tctx->prev_rect[target_index], &cur_rect);
+			edit_params.color_pitch = tctx->color_bufs[target_index].pitch;
+			edit_params.copy_rect = copy_rect;
+			edit_params.render_rect = cur_rect;
+		} else {
+			edit_params.copy_bytes = (uint32_t)tctx->bg_bytes;
+		}
+		submit_dwords = gpu_scene_edit_frame_cmds(edit_cmds,
+							  GPU_SCENE_MAX_CMD_DWORDS,
+							  cmds,
+							  cmd_dwords,
+							  &edit_params);
+		if (submit_dwords == 0U)
+			fail_errno(ENOMEM, "command buffer overflow editing copy frame");
+		submit_cmds = edit_cmds;
+	} else {
+		submit_cmds = cmds;
+		submit_dwords = cmd_dwords;
+	}
+
+	/* List all BOs referenced by the command stream for flat-mode submission. */
+	memset(submit_bos, 0, sizeof(submit_bos));
+	submit_bos[0].handle = tctx->color_bufs[target_index].handle;
+	submit_bos[0].flags = DRM_GHCI_SUBMIT_BO_WRITE;
+	submit_bos[1].handle = tctx->res_buf->handle;
+	submit_bos[1].flags = DRM_GHCI_SUBMIT_BO_READ;
+	bo_count = 2U;
+	if (tctx->depth_buf->handle != 0U) {
+		submit_bos[bo_count].handle = tctx->depth_buf->handle;
+		submit_bos[bo_count].flags = DRM_GHCI_SUBMIT_BO_READ | DRM_GHCI_SUBMIT_BO_WRITE;
+		bo_count++;
+	}
+	if (tctx->use_bg_copy != 0) {
+		submit_bos[bo_count].handle = tctx->bg_buf->handle;
+		submit_bos[bo_count].flags = DRM_GHCI_SUBMIT_BO_READ;
+		bo_count++;
+	}
+	t_build1 = monotonic_ns();
+
+	/* Submit to the GPU without waiting except on frame 0 for foreground verification. */
+	snprintf(current_stage, sizeof(current_stage), "%s frame %lu gpu", tctx->name, frame_index);
+	t_sub0 = monotonic_ns();
+	submit_ghci(submit_cmds, submit_dwords, submit_bos, bo_count);
+	t_sub1 = monotonic_ns();
+
+	gpu_wait_ns = 0;
+	if (wait_gpu != 0) {
+		wait_ghci_bos(submit_bos, bo_count);
+		t_wait1 = monotonic_ns();
+		gpu_wait_ns = t_wait1 - t_sub1;
+		check_ghci_vm_usable();
+
+		/* Confirm non-background pixels appeared on the first rendered frame. */
+		tctx->first_nonbg = gpu_scene_count_3d_foreground(tctx->color_bufs[target_index].pixels,
+								  tctx->color_bufs[target_index].width,
+								  tctx->color_bufs[target_index].height,
+								  tctx->color_bufs[target_index].pitch);
+		if (tctx->first_nonbg == 0ULL)
+			fail_errno(EIO, "first %s frame has no non-background pixels", tctx->name);
+	}
+
+	/* Record the region dirtied in this buffer for its next reuse three frames later. */
+	if (tctx->use_object_region != 0)
+		tctx->prev_rect[target_index] = cur_rect;
+
+	/* Hold frame N's build/submit timings until its own flip event completes. */
+	tctx->cur_build_ns = t_build1 - t_build0;
+	tctx->cur_submit_ns = t_sub1 - t_sub0;
+	tctx->cur_gpu_wait_ns = gpu_wait_ns;
+	tctx->cur_angle_x = angle_x;
+	tctx->cur_angle_y = angle_y;
+
+	/* Succeeded: frame N was submitted to target_index. */
+	return 0;
+}
+
+/* Waits for the pending flip event, checks GPU VM health, and records pacing stats. */
+static int
+triple_wait_flip(
+	void *ctx,
+	unsigned long frame_index,
+	uint32_t target_index)
+{
+	struct triple_scene_ctx *tctx;
+	uint32_t seq;
+	int64_t t_ev0;
+	int64_t t_ev1;
+	int64_t now_ns;
+
+	tctx = (struct triple_scene_ctx *)ctx;
+
+	/* Block until the kernel delivers the pending page-flip completion event. */
+	snprintf(current_stage, sizeof(current_stage), "%s frame %lu wait", tctx->name, frame_index);
+	t_ev0 = monotonic_ns();
+	seq = wait_flip_event_seq((uint64_t)(frame_index + 1UL));
+	t_ev1 = monotonic_ns();
+
+	/* Check per-frame GPU health after the completed frame's fence has signaled. */
+	check_ghci_vm_usable();
+
+	/* Account all five phase timings and the vblank interval to the completed frame. */
+	gpu_scene_pace_add_frame(&tctx->report_pace,
+				 tctx->have_prev_seq,
+				 tctx->prev_seq,
+				 seq,
+				 tctx->pending_build_ns,
+				 tctx->pending_submit_ns,
+				 tctx->pending_gpu_wait_ns,
+				 tctx->pending_flip_ns,
+				 t_ev1 - t_ev0);
+	gpu_scene_pace_add_frame(&tctx->total_pace,
+				 tctx->have_prev_seq,
+				 tctx->prev_seq,
+				 seq,
+				 tctx->pending_build_ns,
+				 tctx->pending_submit_ns,
+				 tctx->pending_gpu_wait_ns,
+				 tctx->pending_flip_ns,
+				 t_ev1 - t_ev0);
+	tctx->have_prev_seq = 1;
+	tctx->prev_seq = seq;
+
+	tctx->front = target_index;
+	tctx->last_angle_x = tctx->pending_angle_x;
+	tctx->last_angle_y = tctx->pending_angle_y;
+	tctx->frames_done++;
+	tctx->report_frames++;
+
+	/* Defer stdout writes until after the next flip ioctl is queued. */
+	if (tctx->shown == 0)
+		tctx->pending_show_print = 1;
+
+	now_ns = monotonic_ns();
+	if (now_ns - tctx->report_ns >= REPORT_INTERVAL_NS) {
+		tctx->pending_report_print = 1;
+		tctx->pending_report_now_ns = now_ns;
+	}
+
+	/* Succeeded: flip event arrived and pacing stats were recorded. */
+	return 0;
+}
+
+/* Schedules an asynchronous page flip onto target_index without waiting for GPU. */
+static int
+triple_issue_flip(
+	void *ctx,
+	unsigned long frame_index,
+	uint32_t target_index)
+{
+	struct triple_scene_ctx *tctx;
+	struct drm_mode_crtc_page_flip flip;
+	int64_t t_flip0;
+	int64_t t_flip1;
+
+	tctx = (struct triple_scene_ctx *)ctx;
+
+	/* Submit the page flip ioctl immediately; EBUSY is never hidden. */
+	snprintf(current_stage, sizeof(current_stage), "%s frame %lu flip", tctx->name, frame_index);
+	memset(&flip, 0, sizeof(flip));
+	flip.crtc_id = active_kms.crtc_id;
+	flip.fb_id = tctx->color_bufs[target_index].fb_id;
+	flip.flags = DRM_MODE_PAGE_FLIP_EVENT;
+	flip.user_data = (uint64_t)(frame_index + 1UL);
+
+	t_flip0 = monotonic_ns();
+	must_drm_ioctl("DRM_IOCTL_MODE_PAGE_FLIP", DRM_IOCTL_MODE_PAGE_FLIP, &flip);
+	t_flip1 = monotonic_ns();
+
+	/* Save this pending frame's timings until its completion event is received. */
+	tctx->pending_build_ns = tctx->cur_build_ns;
+	tctx->pending_submit_ns = tctx->cur_submit_ns;
+	tctx->pending_gpu_wait_ns = tctx->cur_gpu_wait_ns;
+	tctx->pending_flip_ns = t_flip1 - t_flip0;
+	tctx->pending_angle_x = tctx->cur_angle_x;
+	tctx->pending_angle_y = tctx->cur_angle_y;
+
+	/* Flush deferred SHOWING and 5-second progress lines now that flip is queued. */
+	triple_flush_reports(tctx);
+
+	/* Succeeded: page flip for frame_index is queued with the kernel. */
+	return 0;
+}
+
+/* Drains all GPU buffer objects after the final flip event arrives before exit checks. */
+static int
+triple_finish_gpu(
+	void *ctx,
+	unsigned long frame_index,
+	uint32_t target_index)
+{
+	struct triple_scene_ctx *tctx;
+	struct drm_ghci_submit_bo drain_bos[MAX_BUFFER_COUNT + 3U];
+	uint32_t bo_count;
+	uint32_t i;
+
+	(void)target_index;
+	tctx = (struct triple_scene_ctx *)ctx;
+
+	/* Flush any deferred SHOWING or 5-second report from the final flip event. */
+	triple_flush_reports(tctx);
+
+	/* Wait for every active GPU buffer object before reading or freeing any buffer. */
+	snprintf(current_stage, sizeof(current_stage), "%s frame %lu drain", tctx->name, frame_index);
+	memset(drain_bos, 0, sizeof(drain_bos));
+	bo_count = 0U;
+	for (i = 0U; i < tctx->num_buffers; i++) {
+		drain_bos[bo_count].handle = tctx->color_bufs[i].handle;
+		drain_bos[bo_count].flags = DRM_GHCI_SUBMIT_BO_WRITE;
+		bo_count++;
+	}
+
+	drain_bos[bo_count].handle = tctx->res_buf->handle;
+	drain_bos[bo_count].flags = DRM_GHCI_SUBMIT_BO_READ;
+	bo_count++;
+
+	if (tctx->depth_buf->handle != 0U) {
+		drain_bos[bo_count].handle = tctx->depth_buf->handle;
+		drain_bos[bo_count].flags = DRM_GHCI_SUBMIT_BO_READ | DRM_GHCI_SUBMIT_BO_WRITE;
+		bo_count++;
+	}
+	if (tctx->use_bg_copy != 0) {
+		drain_bos[bo_count].handle = tctx->bg_buf->handle;
+		drain_bos[bo_count].flags = DRM_GHCI_SUBMIT_BO_READ;
+		bo_count++;
+	}
+
+	wait_ghci_bos(drain_bos, bo_count);
+	check_ghci_vm_usable();
+
+	/* Succeeded: all GPU work has drained cleanly. */
+	return 0;
+}
+
 /* Runs the GPU-rendered rotating 3D scene on GHCI scanout BOs. */
 static void
 run_gpu_3d_scene(
 	const struct run_options *opts)
 {
 	struct ghci_caps_info caps_info;
-	struct scanout_buffer color_bufs[BUFFER_COUNT];
+	struct scanout_buffer color_bufs[MAX_BUFFER_COUNT];
 	struct ghci_buffer depth_buf;
 	struct ghci_buffer res_buf;
 	struct ghci_buffer bg_buf;
 	struct gpu_scene_layout layout;
 	struct gpu_scene_edit_params edit_params;
 	struct gpu_scene_res_saved res_saved;
-	struct gpu_scene_rect prev_rect[BUFFER_COUNT];
+	struct gpu_scene_rect prev_rect[MAX_BUFFER_COUNT];
 	struct gpu_scene_rect cur_rect;
 	struct gpu_scene_rect copy_rect;
 	struct gpu_scene_vertex *mesh_verts;
+	struct gpu_scene_pace report_pace;
+	struct gpu_scene_pace total_pace;
+	struct gpu_scene_triple_ops triple_ops;
+	struct triple_scene_ctx triple_ctx;
 	struct drm_mode_crtc crtc;
 	struct drm_mode_crtc_page_flip flip;
 	struct drm_ghci_submit_bo submit_bos[4];
@@ -3604,16 +4110,31 @@ run_gpu_3d_scene(
 	uint32_t width;
 	uint32_t height;
 	uint32_t depth_pitch;
+	uint32_t num_buffers;
+	uint32_t init_buf;
 	uint32_t front;
 	uint32_t back;
+	uint32_t last_target;
+	uint32_t prev_seq;
+	uint32_t seq;
 	unsigned long frames_done;
 	unsigned long report_frames;
+	unsigned long completed_frames;
 	uint64_t bg_bytes;
 	uint64_t first_nonbg;
 	uint64_t last_nonbg;
 	int64_t start_ns;
 	int64_t report_ns;
 	int64_t now_ns;
+	int64_t t_build0;
+	int64_t t_build1;
+	int64_t t_sub0;
+	int64_t t_sub1;
+	int64_t t_wait1;
+	int64_t t_flip0;
+	int64_t t_flip1;
+	int64_t t_ev0;
+	int64_t t_ev1;
 	double elapsed_sec;
 	double gpu_ms;
 	double report_gpu_ms;
@@ -3627,8 +4148,10 @@ run_gpu_3d_scene(
 	const char *short_name;
 	enum gpu_scene_variant copy_variant;
 	int shown;
+	int have_prev_seq;
 	int fill_ret;
 	int res_ret;
+	int loop_ret;
 	int cmp_ret;
 	int is_tex;
 	int is_smooth;
@@ -3639,6 +4162,7 @@ run_gpu_3d_scene(
 
 	name = scene_name(opts->scene);
 	short_name = scene_short_name(opts->scene);
+	num_buffers = opts->buffer_count;
 	is_smooth = 0;
 	if (opts->scene == SCENE_TEXCUBE_SMOOTH)
 		is_smooth = 1;
@@ -3661,6 +4185,7 @@ run_gpu_3d_scene(
 	memset(&res_buf, 0, sizeof(res_buf));
 	memset(&bg_buf, 0, sizeof(bg_buf));
 	memset(&layout, 0, sizeof(layout));
+	memset(&cur_rect, 0, sizeof(cur_rect));
 
 	/* Verify the GHCI driver capabilities and create a VM. */
 	snprintf(current_stage, sizeof(current_stage), "querying GHCI device");
@@ -3678,9 +4203,9 @@ run_gpu_3d_scene(
 	snprintf(current_stage, sizeof(current_stage), "creating GHCI VM");
 	ghci_vm_setup();
 
-	/* Allocate two scanout BOs, optional depth BO, static resource BO, and background BO. */
+	/* Allocate two or three scanout BOs, optional depth BO, static resource BO, and background BO. */
 	snprintf(current_stage, sizeof(current_stage), "creating GHCI scanout buffers");
-	for (i = 0; i < BUFFER_COUNT; i++)
+	for (i = 0U; i < num_buffers; i++)
 		ghci_scanout_create(&color_bufs[i], width, height);
 
 	depth_pitch = (width * 4U + 63U) & ~63U;
@@ -3702,6 +4227,7 @@ run_gpu_3d_scene(
 	/* Populate shaders, PSOs, render pass descriptors, and mesh buffers. */
 	layout.color_va[0] = color_bufs[0].gpu_addr;
 	layout.color_va[1] = color_bufs[1].gpu_addr;
+	layout.color_va[2] = num_buffers >= 3U ? color_bufs[2].gpu_addr : 0ULL;
 	layout.depth_va = depth_buf.gpu_addr;
 	layout.res_va = res_buf.gpu_addr;
 	layout.width = width;
@@ -3738,14 +4264,19 @@ run_gpu_3d_scene(
 			fail_errno(EINVAL, "failed patching render-pass and PSO state for copy mode");
 	}
 
-	/* Clear scanout buffer 0 and perform the initial CRTC modeset. */
+	/*
+	 * Clear the initial scanout buffer and perform the initial CRTC modeset.
+	 * Three-buffer mode starts with buffer 2 on screen so frame 0 draws into
+	 * off-screen buffer 0 without colliding with active scanout.
+	 */
+	init_buf = num_buffers == 3U ? 2U : 0U;
 	snprintf(current_stage, sizeof(current_stage), "setting initial CRTC mode");
-	fill_buffer_solid(&color_bufs[0], INITIAL_CLEAR_XRGB);
+	fill_buffer_solid(&color_bufs[init_buf], INITIAL_CLEAR_XRGB);
 
 	conn_id = active_kms.connector_id;
 	memset(&crtc, 0, sizeof(crtc));
 	crtc.crtc_id = active_kms.crtc_id;
-	crtc.fb_id = color_bufs[0].fb_id;
+	crtc.fb_id = color_bufs[init_buf].fb_id;
 	crtc.x = 0;
 	crtc.y = 0;
 	crtc.set_connectors_ptr = (uint64_t)(uintptr_t)&conn_id;
@@ -3759,167 +4290,259 @@ run_gpu_3d_scene(
 	printf("gpu-scene: %s depth %s\n", short_name, use_depth != 0 ? "on" : "off");
 	fflush(stdout);
 
-	/* Mark both color buffers as needing a full-screen background copy on first use. */
-	for (i = 0U; i < BUFFER_COUNT; i++) {
+	/* Mark every color buffer as needing a full-screen background copy on first use. */
+	for (i = 0U; i < num_buffers; i++) {
 		prev_rect[i].x = 0U;
 		prev_rect[i].y = 0U;
 		prev_rect[i].width = width;
 		prev_rect[i].height = height;
 	}
 
-	front = 0;
-	frames_done = 0;
-	report_frames = 0;
+	gpu_scene_pace_reset(&report_pace);
+	gpu_scene_pace_reset(&total_pace);
+
+	front = init_buf;
+	frames_done = 0UL;
+	report_frames = 0UL;
 	report_gpu_ms = 0.0;
-	first_nonbg = 0;
-	last_nonbg = 0;
+	first_nonbg = 0ULL;
+	last_nonbg = 0ULL;
 	last_angle_x = CUBE_START_AX;
 	last_angle_y = CUBE_START_AY;
+	have_prev_seq = 0;
+	prev_seq = 0U;
 	shown = 0;
 	start_ns = monotonic_ns();
 	report_ns = start_ns;
 
-	/* Render and page-flip GPU frames until the requested count, time, or signal. */
-	while (!stop_requested) {
-		if (opts->max_frames > 0 && frames_done >= opts->max_frames)
-			break;
+	/* Execute either the pipelined 3-buffer loop or the serial 2-buffer loop. */
+	if (num_buffers == 3U) {
+		memset(&triple_ctx, 0, sizeof(triple_ctx));
+		triple_ctx.opts = opts;
+		triple_ctx.layout = &layout;
+		triple_ctx.color_bufs = color_bufs;
+		triple_ctx.depth_buf = &depth_buf;
+		triple_ctx.res_buf = &res_buf;
+		triple_ctx.bg_buf = &bg_buf;
+		triple_ctx.mesh_verts = mesh_verts;
+		triple_ctx.prev_rect = prev_rect;
+		triple_ctx.name = name;
+		triple_ctx.short_name = short_name;
+		triple_ctx.copy_variant = copy_variant;
+		triple_ctx.num_buffers = num_buffers;
+		triple_ctx.width = width;
+		triple_ctx.height = height;
+		triple_ctx.mesh_vcount = mesh_vcount;
+		triple_ctx.front = front;
+		triple_ctx.bg_bytes = bg_bytes;
+		triple_ctx.start_ns = start_ns;
+		triple_ctx.report_ns = report_ns;
+		triple_ctx.last_angle_x = last_angle_x;
+		triple_ctx.last_angle_y = last_angle_y;
+		triple_ctx.use_bg_copy = use_bg_copy;
+		triple_ctx.use_object_region = use_object_region;
+		gpu_scene_pace_reset(&triple_ctx.report_pace);
+		gpu_scene_pace_reset(&triple_ctx.total_pace);
 
-		if (opts->max_seconds > 0.0 && frames_done > 0) {
-			elapsed_sec = (double)(monotonic_ns() - start_ns) / 1000000000.0;
-			if (elapsed_sec >= opts->max_seconds)
+		triple_ops.should_stop = triple_should_stop;
+		triple_ops.submit_frame = triple_submit_frame;
+		triple_ops.wait_flip = triple_wait_flip;
+		triple_ops.issue_flip = triple_issue_flip;
+		triple_ops.finish_gpu = triple_finish_gpu;
+
+		completed_frames = 0UL;
+		last_target = front;
+		loop_ret = gpu_scene_run_triple_loop(&triple_ops,
+						     &triple_ctx,
+						     &completed_frames,
+						     &last_target);
+		if (loop_ret != 0)
+			fail_errno(EIO, "triple-buffer loop failed with status %d", loop_ret);
+
+		frames_done = triple_ctx.frames_done;
+		first_nonbg = triple_ctx.first_nonbg;
+		front = triple_ctx.front;
+		last_angle_x = triple_ctx.last_angle_x;
+		last_angle_y = triple_ctx.last_angle_y;
+		total_pace = triple_ctx.total_pace;
+	} else {
+		/* Render and page-flip GPU frames serially on two buffers until stopped. */
+		while (!stop_requested) {
+			if (opts->max_frames > 0 && frames_done >= opts->max_frames)
 				break;
-		}
 
-		back = 1U - front;
-
-		/* Record the active stage before building the per-frame command stream. */
-		snprintf(current_stage, sizeof(current_stage), "%s frame %lu build", name, frames_done);
-
-		/* Compute rotation angles and build commands for the requested 3D scene. */
-		scene_frame_angles(opts->scene, frames_done, &angle_x, &angle_y);
-
-		cmd_dwords = build_scene_frame_cmds(opts->scene,
-						    cmds,
-						    GPU_SCENE_MAX_CMD_DWORDS,
-						    &layout,
-						    back,
-						    angle_x,
-						    angle_y);
-		if (cmd_dwords == 0U)
-			fail_errno(ENOMEM, "command buffer overflow building frame");
-
-		/* Rewrite packets for the active copy variant, or keep draw packets verbatim. */
-		if (use_bg_copy != 0) {
-			memset(&edit_params, 0, sizeof(edit_params));
-			edit_params.variant = copy_variant;
-			edit_params.bg_src_va = bg_buf.gpu_addr;
-			edit_params.color_dst_va = color_bufs[back].gpu_addr;
-			edit_params.write_timestamps = 0;
-			if (use_object_region != 0) {
-				gpu_scene_compute_object_rect(mesh_verts,
-							      mesh_vcount,
-							      width,
-							      height,
-							      angle_x,
-							      angle_y,
-							      &cur_rect);
-				gpu_scene_rect_union(&copy_rect, &prev_rect[back], &cur_rect);
-				edit_params.color_pitch = color_bufs[back].pitch;
-				edit_params.copy_rect = copy_rect;
-				edit_params.render_rect = cur_rect;
-			} else {
-				edit_params.copy_bytes = (uint32_t)bg_bytes;
+			if (opts->max_seconds > 0.0 && frames_done > 0) {
+				elapsed_sec = (double)(monotonic_ns() - start_ns) / 1000000000.0;
+				if (elapsed_sec >= opts->max_seconds)
+					break;
 			}
-			submit_dwords = gpu_scene_edit_frame_cmds(edit_cmds,
-								  GPU_SCENE_MAX_CMD_DWORDS,
-								  cmds,
-								  cmd_dwords,
-								  &edit_params);
-			if (submit_dwords == 0U)
-				fail_errno(ENOMEM, "command buffer overflow editing copy frame");
-			submit_cmds = edit_cmds;
-		} else {
-			submit_cmds = cmds;
-			submit_dwords = cmd_dwords;
-		}
 
-		last_angle_x = angle_x;
-		last_angle_y = angle_y;
+			back = 1U - front;
 
-		/* List all BOs referenced by the command stream for flat-mode submission. */
-		memset(submit_bos, 0, sizeof(submit_bos));
-		submit_bos[0].handle = color_bufs[back].handle;
-		submit_bos[0].flags = DRM_GHCI_SUBMIT_BO_WRITE;
-		submit_bos[1].handle = res_buf.handle;
-		submit_bos[1].flags = DRM_GHCI_SUBMIT_BO_READ;
-		bo_count = 2U;
-		if (depth_buf.handle != 0) {
-			submit_bos[bo_count].handle = depth_buf.handle;
-			submit_bos[bo_count].flags = DRM_GHCI_SUBMIT_BO_READ | DRM_GHCI_SUBMIT_BO_WRITE;
-			bo_count++;
-		}
-		if (use_bg_copy != 0) {
-			submit_bos[bo_count].handle = bg_buf.handle;
-			submit_bos[bo_count].flags = DRM_GHCI_SUBMIT_BO_READ;
-			bo_count++;
-		}
+			/* Record the active stage before building the per-frame command stream. */
+			snprintf(current_stage, sizeof(current_stage), "%s frame %lu build", name, frames_done);
 
-		/* Submit to the GPU and wait for completion. */
-		snprintf(current_stage, sizeof(current_stage), "%s frame %lu gpu", name, frames_done);
-		gpu_ms = submit_and_wait_ghci(submit_cmds, submit_dwords, submit_bos, bo_count);
-		report_gpu_ms += gpu_ms;
+			/* Measure angle, rect, command build, packet edit, and BO list assembly. */
+			t_build0 = monotonic_ns();
+			scene_frame_angles(opts->scene, frames_done, &angle_x, &angle_y);
 
-		/* Record the region dirtied in this back buffer for its next reuse. */
-		if (use_object_region != 0)
-			prev_rect[back] = cur_rect;
+			cmd_dwords = build_scene_frame_cmds(opts->scene,
+							    cmds,
+							    GPU_SCENE_MAX_CMD_DWORDS,
+							    &layout,
+							    back,
+							    angle_x,
+							    angle_y);
+			if (cmd_dwords == 0U)
+				fail_errno(ENOMEM, "command buffer overflow building frame");
 
-		/* Confirm non-background pixels appeared on the first rendered frame. */
-		if (frames_done == 0) {
-			first_nonbg = gpu_scene_count_3d_foreground(color_bufs[back].pixels,
-								    color_bufs[back].width,
-								    color_bufs[back].height,
-								    color_bufs[back].pitch);
-			if (first_nonbg == 0)
-				fail_errno(EIO, "first %s frame has no non-background pixels", name);
-		}
+			/* Rewrite packets for the active copy variant, or keep draw packets verbatim. */
+			if (use_bg_copy != 0) {
+				memset(&edit_params, 0, sizeof(edit_params));
+				edit_params.variant = copy_variant;
+				edit_params.bg_src_va = bg_buf.gpu_addr;
+				edit_params.color_dst_va = color_bufs[back].gpu_addr;
+				edit_params.write_timestamps = 0;
+				if (use_object_region != 0) {
+					gpu_scene_compute_object_rect(mesh_verts,
+								      mesh_vcount,
+								      width,
+								      height,
+								      angle_x,
+								      angle_y,
+								      &cur_rect);
+					gpu_scene_rect_union(&copy_rect, &prev_rect[back], &cur_rect);
+					edit_params.color_pitch = color_bufs[back].pitch;
+					edit_params.copy_rect = copy_rect;
+					edit_params.render_rect = cur_rect;
+				} else {
+					edit_params.copy_bytes = (uint32_t)bg_bytes;
+				}
+				submit_dwords = gpu_scene_edit_frame_cmds(edit_cmds,
+									  GPU_SCENE_MAX_CMD_DWORDS,
+									  cmds,
+									  cmd_dwords,
+									  &edit_params);
+				if (submit_dwords == 0U)
+					fail_errno(ENOMEM, "command buffer overflow editing copy frame");
+				submit_cmds = edit_cmds;
+			} else {
+				submit_cmds = cmds;
+				submit_dwords = cmd_dwords;
+			}
 
-		/* Page-flip the completed scanout BO and wait for the flip event. */
-		snprintf(current_stage, sizeof(current_stage), "%s frame %lu flip", name, frames_done);
-		memset(&flip, 0, sizeof(flip));
-		flip.crtc_id = active_kms.crtc_id;
-		flip.fb_id = color_bufs[back].fb_id;
-		flip.flags = DRM_MODE_PAGE_FLIP_EVENT;
-		flip.user_data = (uint64_t)(frames_done + 1UL);
-		must_drm_ioctl("DRM_IOCTL_MODE_PAGE_FLIP", DRM_IOCTL_MODE_PAGE_FLIP, &flip);
+			last_angle_x = angle_x;
+			last_angle_y = angle_y;
 
-		snprintf(current_stage, sizeof(current_stage), "%s frame %lu wait", name, frames_done);
-		wait_flip_event(flip.user_data);
+			/* List all BOs referenced by the command stream for flat-mode submission. */
+			memset(submit_bos, 0, sizeof(submit_bos));
+			submit_bos[0].handle = color_bufs[back].handle;
+			submit_bos[0].flags = DRM_GHCI_SUBMIT_BO_WRITE;
+			submit_bos[1].handle = res_buf.handle;
+			submit_bos[1].flags = DRM_GHCI_SUBMIT_BO_READ;
+			bo_count = 2U;
+			if (depth_buf.handle != 0) {
+				submit_bos[bo_count].handle = depth_buf.handle;
+				submit_bos[bo_count].flags = DRM_GHCI_SUBMIT_BO_READ | DRM_GHCI_SUBMIT_BO_WRITE;
+				bo_count++;
+			}
+			if (use_bg_copy != 0) {
+				submit_bos[bo_count].handle = bg_buf.handle;
+				submit_bos[bo_count].flags = DRM_GHCI_SUBMIT_BO_READ;
+				bo_count++;
+			}
+			t_build1 = monotonic_ns();
 
-		front = back;
-		frames_done++;
-		report_frames++;
+			/* Submit to the GPU and wait for completion, timing submit and BO_WAIT separately. */
+			snprintf(current_stage, sizeof(current_stage), "%s frame %lu gpu", name, frames_done);
+			t_sub0 = monotonic_ns();
+			submit_ghci(submit_cmds, submit_dwords, submit_bos, bo_count);
+			t_sub1 = monotonic_ns();
+			wait_ghci_bos(submit_bos, bo_count);
+			t_wait1 = monotonic_ns();
+			check_ghci_vm_usable();
 
-		/* Announce display readiness as soon as the first flip completes. */
-		if (!shown) {
-			printf("gpu-scene: SHOWING %s %ux%u\n", name, width, height);
-			fflush(stdout);
-			shown = 1;
-		}
+			gpu_ms = (double)(t_wait1 - t_sub0) / 1000000.0;
+			report_gpu_ms += gpu_ms;
 
-		/* Report frame rate and average GPU time every 5 seconds. */
-		now_ns = monotonic_ns();
-		if (now_ns - report_ns >= REPORT_INTERVAL_NS) {
-			dt = (double)(now_ns - report_ns) / 1000000000.0;
-			fps = dt > 0.0 ? (double)report_frames / dt : 0.0;
-			printf("gpu-scene: %s frame %lu, %.1f fps, gpu %.2f ms\n",
-			       name,
-			       frames_done,
-			       fps,
-			       report_frames > 0 ? report_gpu_ms / (double)report_frames : 0.0);
-			fflush(stdout);
-			report_ns = now_ns;
-			report_frames = 0;
-			report_gpu_ms = 0.0;
+			/* Record the region dirtied in this back buffer for its next reuse. */
+			if (use_object_region != 0)
+				prev_rect[back] = cur_rect;
+
+			/* Confirm non-background pixels appeared on the first rendered frame. */
+			if (frames_done == 0) {
+				first_nonbg = gpu_scene_count_3d_foreground(color_bufs[back].pixels,
+									    color_bufs[back].width,
+									    color_bufs[back].height,
+									    color_bufs[back].pitch);
+				if (first_nonbg == 0)
+					fail_errno(EIO, "first %s frame has no non-background pixels", name);
+			}
+
+			/* Page-flip the completed scanout BO and wait for the flip event. */
+			snprintf(current_stage, sizeof(current_stage), "%s frame %lu flip", name, frames_done);
+			memset(&flip, 0, sizeof(flip));
+			flip.crtc_id = active_kms.crtc_id;
+			flip.fb_id = color_bufs[back].fb_id;
+			flip.flags = DRM_MODE_PAGE_FLIP_EVENT;
+			flip.user_data = (uint64_t)(frames_done + 1UL);
+			t_flip0 = monotonic_ns();
+			must_drm_ioctl("DRM_IOCTL_MODE_PAGE_FLIP", DRM_IOCTL_MODE_PAGE_FLIP, &flip);
+			t_flip1 = monotonic_ns();
+
+			snprintf(current_stage, sizeof(current_stage), "%s frame %lu wait", name, frames_done);
+			t_ev0 = monotonic_ns();
+			seq = wait_flip_event_seq(flip.user_data);
+			t_ev1 = monotonic_ns();
+
+			gpu_scene_pace_add_frame(&report_pace,
+						 have_prev_seq,
+						 prev_seq,
+						 seq,
+						 t_build1 - t_build0,
+						 t_sub1 - t_sub0,
+						 t_wait1 - t_sub1,
+						 t_flip1 - t_flip0,
+						 t_ev1 - t_ev0);
+			gpu_scene_pace_add_frame(&total_pace,
+						 have_prev_seq,
+						 prev_seq,
+						 seq,
+						 t_build1 - t_build0,
+						 t_sub1 - t_sub0,
+						 t_wait1 - t_sub1,
+						 t_flip1 - t_flip0,
+						 t_ev1 - t_ev0);
+			have_prev_seq = 1;
+			prev_seq = seq;
+
+			front = back;
+			frames_done++;
+			report_frames++;
+
+			/* Announce display readiness as soon as the first flip completes. */
+			if (!shown) {
+				printf("gpu-scene: SHOWING %s %ux%u\n", name, width, height);
+				fflush(stdout);
+				shown = 1;
+			}
+
+			/* Report frame rate, average GPU time, and pacing breakdown every 5 seconds. */
+			now_ns = monotonic_ns();
+			if (now_ns - report_ns >= REPORT_INTERVAL_NS) {
+				dt = (double)(now_ns - report_ns) / 1000000000.0;
+				fps = dt > 0.0 ? (double)report_frames / dt : 0.0;
+				printf("gpu-scene: %s frame %lu, %.1f fps, gpu %.2f ms\n",
+				       name,
+				       frames_done,
+				       fps,
+				       report_frames > 0 ? report_gpu_ms / (double)report_frames : 0.0);
+				print_pace_line(short_name, "pace", num_buffers, &report_pace);
+				report_ns = now_ns;
+				report_frames = 0;
+				report_gpu_ms = 0.0;
+				gpu_scene_pace_reset(&report_pace);
+			}
 		}
 	}
 
@@ -3927,6 +4550,9 @@ run_gpu_3d_scene(
 	snprintf(current_stage, sizeof(current_stage), "verifying final %s frame", name);
 	if (frames_done == 0 || first_nonbg == 0)
 		fail_errno(EIO, "no completed %s frames", name);
+
+	/* Report overall pacing breakdown across all completed frames. */
+	print_pace_line(short_name, "pace-total", num_buffers, &total_pace);
 
 	last_nonbg = gpu_scene_count_3d_foreground(color_bufs[front].pixels,
 						   color_bufs[front].width,
@@ -3984,7 +4610,7 @@ run_gpu_3d_scene(
 
 			restore_crtc();
 			free(mesh_verts);
-			for (i = 0U; i < BUFFER_COUNT; i++)
+			for (i = 0U; i < num_buffers; i++)
 				scanout_buffer_destroy(&color_bufs[i]);
 			ghci_buffer_destroy(&bg_buf);
 			ghci_buffer_destroy(&depth_buf);
@@ -4007,7 +4633,7 @@ run_gpu_3d_scene(
 	/* Restore the console CRTC before freeing scanout FBs and GPU buffers. */
 	restore_crtc();
 	free(mesh_verts);
-	for (i = 0; i < BUFFER_COUNT; i++)
+	for (i = 0U; i < num_buffers; i++)
 		scanout_buffer_destroy(&color_bufs[i]);
 	ghci_buffer_destroy(&bg_buf);
 	ghci_buffer_destroy(&depth_buf);
@@ -4175,7 +4801,7 @@ static void
 usage_exit(void)
 {
 	fprintf(stderr,
-		"usage: gpu-scene [-d DEVICE] [-n FRAMES] [-t SECONDS] [--profile] [--check-fast] [--gpu-mhz N] [--background=copy|draw] [--depth=auto|on|off] [--region=object|full] [--save FILE] [--hold] <pattern|cube|torus|texcube|texcube-smooth>\n"
+		"usage: gpu-scene [-d DEVICE] [-n FRAMES] [-t SECONDS] [--profile] [--check-fast] [--gpu-mhz N] [--background=copy|draw] [--buffers=2|3] [--depth=auto|on|off] [--region=object|full] [--save FILE] [--hold] <pattern|cube|torus|texcube|texcube-smooth>\n"
 		"       gpu-scene [-d DEVICE] --profile-mem\n"
 		"  texcube-smooth: interpolation of four texels in the shader\n");
 	exit(1);
@@ -4190,6 +4816,7 @@ parse_arguments(
 {
 	const char *arg;
 	const char *bg_val;
+	const char *buf_val;
 	const char *depth_val;
 	const char *region_val;
 	unsigned long count;
@@ -4203,6 +4830,7 @@ parse_arguments(
 	opts->device_path = DEVICE_DEFAULT;
 	opts->scene = SCENE_NONE;
 	opts->bg_mode = BG_MODE_COPY;
+	opts->buffer_count = GPU_SCENE_MAX_COLOR_TARGETS;
 	opts->depth_mode = DEPTH_MODE_AUTO;
 	opts->region_mode = REGION_MODE_OBJECT;
 
@@ -4269,6 +4897,22 @@ parse_arguments(
 				usage_exit();
 			}
 			opts->bg_opt_set = 1;
+		} else if (strcmp(arg, "--buffers") == 0 || strncmp(arg, "--buffers=", 10) == 0) {
+			if (strcmp(arg, "--buffers") == 0) {
+				if (i + 1 >= argc)
+					usage_exit();
+				buf_val = argv[++i];
+			} else {
+				buf_val = arg + 10;
+			}
+			if (strcmp(buf_val, "2") == 0) {
+				opts->buffer_count = 2U;
+			} else if (strcmp(buf_val, "3") == 0) {
+				opts->buffer_count = 3U;
+			} else {
+				usage_exit();
+			}
+			opts->buffers_opt_set = 1;
 		} else if (strcmp(arg, "--depth") == 0 || strncmp(arg, "--depth=", 8) == 0) {
 			if (strcmp(arg, "--depth") == 0) {
 				if (i + 1 >= argc)
@@ -4339,6 +4983,7 @@ parse_arguments(
 		    opts->time_opt_set != 0 ||
 		    opts->gpu_mhz_set != 0 ||
 		    opts->bg_opt_set != 0 ||
+		    opts->buffers_opt_set != 0 ||
 		    opts->depth_opt_set != 0 ||
 		    opts->region_opt_set != 0 ||
 		    opts->save_path != NULL ||
@@ -4353,14 +4998,27 @@ parse_arguments(
 		usage_exit();
 	if (opts->profile != 0 && opts->check_fast != 0)
 		usage_exit();
-	if (opts->bg_mode == BG_MODE_DRAW && (opts->depth_opt_set != 0 || opts->region_opt_set != 0))
-		usage_exit();
+	if (opts->bg_mode == BG_MODE_DRAW) {
+		if (opts->depth_opt_set != 0 || opts->region_opt_set != 0)
+			usage_exit();
+		if (opts->buffers_opt_set == 0)
+			opts->buffer_count = 2U;
+		else if (opts->buffer_count != 2U)
+			usage_exit();
+	}
 	if (opts->scene == SCENE_TORUS && opts->depth_mode == DEPTH_MODE_OFF)
 		usage_exit();
-	if (opts->scene == SCENE_PATTERN && (opts->depth_opt_set != 0 || opts->region_opt_set != 0))
+	if (opts->scene == SCENE_PATTERN &&
+	    (opts->buffers_opt_set != 0 || opts->depth_opt_set != 0 || opts->region_opt_set != 0)) {
 		usage_exit();
-	if (opts->profile != 0 && (opts->scene == SCENE_PATTERN || opts->depth_opt_set != 0 || opts->region_opt_set != 0))
+	}
+	if (opts->profile != 0 &&
+	    (opts->scene == SCENE_PATTERN ||
+	     opts->buffers_opt_set != 0 ||
+	     opts->depth_opt_set != 0 ||
+	     opts->region_opt_set != 0)) {
 		usage_exit();
+	}
 	if (opts->profile != 0 && opts->frames_set != 0 && opts->max_frames == 0UL)
 		usage_exit();
 	if (opts->profile != 0 && opts->frames_set == 0)

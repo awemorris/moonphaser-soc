@@ -201,6 +201,7 @@ if [ "${GPU:-0}" = 1 ]; then
 #define TEST_DEPTH_VA		0x00500000ULL
 #define TEST_RES_VA		0x00700000ULL
 #define TEST_BG_VA		0x00900000ULL
+#define TEST_FB2_VA		0x00B00000ULL
 #define TEST_HOST_LIMIT		0x40000000ULL
 
 static uint64_t
@@ -660,23 +661,27 @@ static int
 check_resource_variant(
 	uint8_t *res,
 	const uint8_t *res_orig,
-	enum gpu_scene_variant variant)
+	enum gpu_scene_variant variant,
+	int has_rp2)
 {
 	struct gpu_scene_res_saved saved;
 	GhciRenderPassDesc rp0;
 	GhciRenderPassDesc rp1;
+	GhciRenderPassDesc rp2;
 	GhciPipelineState pso_bg;
 	GhciPipelineState pso_3d;
 	GhciPipelineState pso_tex;
 	GhciPipelineState pso_smooth;
 	uint8_t exp_color_load;
 	uint8_t exp_depth_load;
+	uint32_t i;
 
 	if (gpu_scene_apply_variant_resources(res, GPU_SCENE_RES_SIZE, variant, &saved) != 0)
 		return -1;
 
 	memcpy(&rp0, res + GPU_SCENE_OFF_RP0, sizeof(rp0));
 	memcpy(&rp1, res + GPU_SCENE_OFF_RP1, sizeof(rp1));
+	memcpy(&rp2, res + GPU_SCENE_OFF_RP2, sizeof(rp2));
 	memcpy(&pso_bg, res + GPU_SCENE_OFF_PSO_BG, sizeof(pso_bg));
 	memcpy(&pso_3d, res + GPU_SCENE_OFF_PSO_3D, sizeof(pso_3d));
 	memcpy(&pso_tex, res + GPU_SCENE_OFF_PSO_TEX, sizeof(pso_tex));
@@ -695,9 +700,26 @@ check_resource_variant(
 	    (rp1.colors[0].ops & 0x03U) != exp_color_load ||
 	    (rp0.depth_stencil.ops & 0x33U) != exp_depth_load ||
 	    (rp1.depth_stencil.ops & 0x33U) != exp_depth_load) {
-		fprintf(stderr, "resource RP ops mismatch for variant %s\n",
+		fprintf(stderr, "resource RP0/RP1 ops mismatch for variant %s\n",
 			gpu_scene_variant_name(variant));
 		return -1;
+	}
+
+	if (has_rp2 != 0) {
+		if ((rp2.colors[0].ops & 0x03U) != exp_color_load ||
+		    (rp2.depth_stencil.ops & 0x33U) != exp_depth_load) {
+			fprintf(stderr, "resource RP2 ops mismatch for variant %s\n",
+				gpu_scene_variant_name(variant));
+			return -1;
+		}
+	} else {
+		for (i = 0U; i < sizeof(rp2); i++) {
+			if (res[GPU_SCENE_OFF_RP2 + i] != 0U) {
+				fprintf(stderr, "2-buffer resource RP2 unexpectedly modified for %s\n",
+					gpu_scene_variant_name(variant));
+				return -1;
+			}
+		}
 	}
 
 	if (exp_depth_load == 0U) {
@@ -1069,6 +1091,726 @@ run_cpu_double_buffer_model(
 	return total_diffs;
 }
 
+static uint64_t
+run_cpu_triple_buffer_model(
+	int mutation_mode)
+{
+	static const uint32_t mw = 160U;
+	static const uint32_t mh = 120U;
+	struct gpu_scene_vertex cube_verts[GPU_SCENE_CUBE_VERTICES];
+	struct gpu_scene_rect full_rect;
+	struct gpu_scene_rect prev_rect[3];
+	struct gpu_scene_rect cur_rect;
+	struct gpu_scene_rect copy_rect;
+	uint32_t *bg;
+	uint32_t *fb[3];
+	uint32_t *ref;
+	uint32_t *target;
+	uint64_t total_diffs;
+	uint32_t f;
+	uint32_t step;
+	uint32_t front;
+	uint32_t back;
+	uint32_t i;
+	uint32_t y;
+	uint32_t x;
+	float ax;
+	float ay;
+
+	gpu_scene_get_cube_vertices(cube_verts, GPU_SCENE_CUBE_VERTICES);
+	bg = malloc((size_t)mw * mh * sizeof(uint32_t));
+	fb[0] = malloc((size_t)mw * mh * sizeof(uint32_t));
+	fb[1] = malloc((size_t)mw * mh * sizeof(uint32_t));
+	fb[2] = malloc((size_t)mw * mh * sizeof(uint32_t));
+	ref = malloc((size_t)mw * mh * sizeof(uint32_t));
+	if (bg == NULL || fb[0] == NULL || fb[1] == NULL || fb[2] == NULL || ref == NULL) {
+		free(bg); free(fb[0]); free(fb[1]); free(fb[2]); free(ref);
+		return 1ULL;
+	}
+
+	for (y = 0U; y < mh; y++) {
+		for (x = 0U; x < mw; x++) {
+			bg[(size_t)y * mw + x] = 0xFF102030U | ((y & 0xFFU) << 8) | (x & 0xFFU);
+			fb[0][(size_t)y * mw + x] = 0xDEADBEEFU;
+			fb[1][(size_t)y * mw + x] = 0xCAFEBABEU;
+			fb[2][(size_t)y * mw + x] = 0xFEEDFACEU;
+		}
+	}
+
+	full_rect.x = 0U;
+	full_rect.y = 0U;
+	full_rect.width = mw;
+	full_rect.height = mh;
+	for (i = 0U; i < 3U; i++)
+		prev_rect[i] = full_rect;
+
+	front = 2U;
+	step = 0U;
+	total_diffs = 0ULL;
+	for (f = 0U; f < 36U; f++) {
+		if (f == 0U)
+			step = 0U;
+		else if (f < 18U)
+			step += 1U;
+		else
+			step += 37U;
+
+		ax = 0.45f + (float)step * 0.017f;
+		ay = -0.62f + (float)step * 0.025f;
+		back = (front + 1U) % 3U;
+		target = fb[back];
+
+		gpu_scene_compute_object_rect(cube_verts, GPU_SCENE_CUBE_VERTICES, mw, mh, ax, ay, &cur_rect);
+		if (mutation_mode == 1 && f >= 3U) {
+			copy_rect = cur_rect;
+		} else if (mutation_mode == 2 && f >= 3U) {
+			/* Use the rect drawn 2 frames ago instead of 3 frames ago. */
+			gpu_scene_rect_union(&copy_rect, &prev_rect[(back + 1U) % 3U], &cur_rect);
+		} else {
+			gpu_scene_rect_union(&copy_rect, &prev_rect[back], &cur_rect);
+		}
+
+		model_copy_rect(target, bg, mw, &copy_rect);
+		model_draw_object(target, mw, mh, cube_verts, GPU_SCENE_CUBE_VERTICES, ax, ay, 0xFF804020U + f, &cur_rect);
+		prev_rect[back] = cur_rect;
+
+		model_copy_rect(ref, bg, mw, &full_rect);
+		model_draw_object(ref, mw, mh, cube_verts, GPU_SCENE_CUBE_VERTICES, ax, ay, 0xFF804020U + f, &full_rect);
+
+		for (i = 0U; i < mw * mh; i++) {
+			if (target[i] != ref[i])
+				total_diffs++;
+		}
+		front = back;
+	}
+
+	free(bg);
+	free(fb[0]);
+	free(fb[1]);
+	free(fb[2]);
+	free(ref);
+	return total_diffs;
+}
+
+static int
+check_target2_diff_only(
+	const uint32_t *cmds0,
+	const uint32_t *cmds2,
+	uint32_t count,
+	const struct gpu_scene_layout *layout,
+	int expect_copy_dst)
+{
+	uint32_t pos;
+	uint32_t len0;
+	uint32_t len2;
+	uint32_t op0;
+	uint32_t op2;
+	uint32_t k;
+	uint64_t va0;
+	uint64_t va2;
+	int rp_checked;
+	int copy_checked;
+
+	pos = 0U;
+	rp_checked = 0;
+	copy_checked = 0;
+	while (pos < count) {
+		op0 = GHCI_HEADER_OPCODE(cmds0[pos]);
+		op2 = GHCI_HEADER_OPCODE(cmds2[pos]);
+		len0 = GHCI_HEADER_DWORDS(cmds0[pos]);
+		len2 = GHCI_HEADER_DWORDS(cmds2[pos]);
+		if (op0 != op2 || len0 != len2 || len0 == 0U || len0 > count - pos) {
+			fprintf(stderr, "target2 packet structure diverged at pos=%u\n", pos);
+			return -1;
+		}
+		for (k = 0U; k < len0; k++) {
+			if (op0 == GHCI_CMD_BEGIN_RENDER_PASS && (k == 1U || k == 2U))
+				continue;
+			if ((op0 == GHCI_CMD_COPY_BUFFER || op0 == GHCI_CMD_COPY_IMAGE) &&
+			    (k == 3U || k == 4U))
+				continue;
+			if (cmds0[pos + k] != cmds2[pos + k]) {
+				fprintf(stderr, "target2 unexpected dword diff at pos=%u+%u op=0x%x (0x%x vs 0x%x)\n",
+					pos, k, op0, cmds0[pos + k], cmds2[pos + k]);
+				return -1;
+			}
+		}
+		if (op0 == GHCI_CMD_BEGIN_RENDER_PASS) {
+			va0 = ((uint64_t)cmds0[pos + 2U] << 32) | cmds0[pos + 1U];
+			va2 = ((uint64_t)cmds2[pos + 2U] << 32) | cmds2[pos + 1U];
+			if (va0 != layout->res_va + GPU_SCENE_OFF_RP0 ||
+			    va2 != layout->res_va + GPU_SCENE_OFF_RP2) {
+				fprintf(stderr, "target2 RP descriptor VA mismatch (0x%llx vs 0x%llx)\n",
+					(unsigned long long)va0, (unsigned long long)va2);
+				return -1;
+			}
+			rp_checked++;
+		} else if (op0 == GHCI_CMD_COPY_BUFFER || op0 == GHCI_CMD_COPY_IMAGE) {
+			va0 = ((uint64_t)cmds0[pos + 4U] << 32) | cmds0[pos + 3U];
+			va2 = ((uint64_t)cmds2[pos + 4U] << 32) | cmds2[pos + 3U];
+			if (va0 != layout->color_va[0] || va2 != layout->color_va[2]) {
+				fprintf(stderr, "target2 copy color VA mismatch (0x%llx vs 0x%llx)\n",
+					(unsigned long long)va0, (unsigned long long)va2);
+				return -1;
+			}
+			copy_checked++;
+		}
+		pos += len0;
+	}
+
+	if (rp_checked != 1 || copy_checked != expect_copy_dst) {
+		fprintf(stderr, "target2 diff check counts wrong: rp=%d copy=%d (exp %d)\n",
+			rp_checked, copy_checked, expect_copy_dst);
+		return -1;
+	}
+	return 0;
+}
+
+static int
+check_target2_resource_and_packets(
+	const struct gpu_scene_layout *base_layout,
+	const struct gpu_scene_rect *copy_rect,
+	const struct gpu_scene_rect *render_rect)
+{
+	static uint8_t res3[GPU_SCENE_RES_SIZE];
+	static uint8_t res3_orig[GPU_SCENE_RES_SIZE];
+	struct gpu_scene_layout layout3;
+	struct gpu_scene_edit_params p0;
+	struct gpu_scene_edit_params p2;
+	struct ghci_validate_ctx vctx;
+	GhciRenderPassDesc rp0;
+	GhciRenderPassDesc rp2;
+	uint32_t base0[GPU_SCENE_MAX_CMD_DWORDS];
+	uint32_t base2[GPU_SCENE_MAX_CMD_DWORDS];
+	uint32_t edit0[GPU_SCENE_MAX_CMD_DWORDS];
+	uint32_t edit2[GPU_SCENE_MAX_CMD_DWORDS];
+	uint32_t n0;
+	uint32_t n2;
+	uint32_t e0;
+	uint32_t e2;
+	uint32_t s;
+	uint32_t v;
+	int l2_mode;
+	int with_ts;
+	int has_copy;
+	int vret;
+
+	/* Reject target 2 when color_va[2] is 0 (2-buffer layout). */
+	for (s = 0U; s < 4U; s++) {
+		if (build_scene(s, base2, base_layout, 2U, 0.45f, -0.62f) != 0U) {
+			fprintf(stderr, "scene %u allowed target 2 with color_va[2]==0\n", s);
+			return -1;
+		}
+	}
+
+	layout3 = *base_layout;
+	layout3.color_va[2] = TEST_FB2_VA;
+
+	if (gpu_scene_fill_resources(res3, sizeof(res3), &layout3) != 0 ||
+	    gpu_scene_fill_tex_resources(res3, sizeof(res3), &layout3) != 0) {
+		fprintf(stderr, "3-buffer resource initialization failed\n");
+		return -1;
+	}
+	memcpy(res3_orig, res3, sizeof(res3));
+
+	/* Confirm RP2 differs from RP0 solely in color attachment 0 image_va. */
+	memcpy(&rp0, res3 + GPU_SCENE_OFF_RP0, sizeof(rp0));
+	memcpy(&rp2, res3 + GPU_SCENE_OFF_RP2, sizeof(rp2));
+	if (rp0.colors[0].image_va != TEST_FB0_VA || rp2.colors[0].image_va != TEST_FB2_VA) {
+		fprintf(stderr, "RP0/RP2 color_va mismatch\n");
+		return -1;
+	}
+	rp2.colors[0].image_va = rp0.colors[0].image_va;
+	if (memcmp(&rp0, &rp2, sizeof(rp0)) != 0) {
+		fprintf(stderr, "RP2 differs from RP0 in fields other than color_va\n");
+		return -1;
+	}
+
+	/* Verify variant resource editing patches and restores all 3 RP descriptors. */
+	for (v = 0U; v < (uint32_t)GPU_SCENE_VARIANT_COUNT; v++) {
+		if (check_resource_variant(res3, res3_orig, (enum gpu_scene_variant)v, 1) != 0)
+			return -1;
+	}
+
+	/* Verify target 2 packets validate and differ from target 0 only in color/RP addresses. */
+	for (l2_mode = 0; l2_mode <= 1; l2_mode++) {
+		layout3.invalidate_l2 = l2_mode;
+		memset(&vctx, 0, sizeof(vctx));
+		vctx.is_v11 = (l2_mode != 0);
+		vctx.dev_caps = GHCI_DEV_CAP_BLT;
+		vctx.max_viewports = 1U;
+		vctx.flat_addr_bits = 32U;
+		vctx.host_limit = TEST_HOST_LIMIT;
+
+		for (s = 0U; s < 4U; s++) {
+			if (build_scene(s, base2, &layout3, 3U, 0.45f, -0.62f) != 0U) {
+				fprintf(stderr, "scene %u allowed out-of-range target 3\n", s);
+				return -1;
+			}
+
+			n0 = build_scene(s, base0, &layout3, 0U, 0.45f, -0.62f);
+			n2 = build_scene(s, base2, &layout3, 2U, 0.45f, -0.62f);
+			if (n0 == 0U || n2 != n0) {
+				fprintf(stderr, "target2 base len mismatch scene %u (%u vs %u)\n", s, n2, n0);
+				return -1;
+			}
+			vret = ghci_validate_packets_ctx(&vctx, base2, n2, true);
+			if (vret != 0) {
+				fprintf(stderr, "target2 base scene %u l2=%d failed validator: %d\n", s, l2_mode, vret);
+				return -1;
+			}
+			if (check_target2_diff_only(base0, base2, n0, &layout3, 0) != 0)
+				return -1;
+
+			for (v = 0U; v < (uint32_t)GPU_SCENE_VARIANT_COUNT; v++) {
+				has_copy = (v == (uint32_t)GPU_SCENE_VARIANT_COPY_BACKGROUND ||
+					    v == (uint32_t)GPU_SCENE_VARIANT_COPY_NO_DEPTH ||
+					    v == (uint32_t)GPU_SCENE_VARIANT_COPY_OBJECT ||
+					    v == (uint32_t)GPU_SCENE_VARIANT_COPY_OBJECT_NO_DEPTH) ? 1 : 0;
+				for (with_ts = 0; with_ts <= 1; with_ts++) {
+					memset(&p0, 0, sizeof(p0));
+					p0.variant = (enum gpu_scene_variant)v;
+					p0.bg_src_va = TEST_BG_VA;
+					p0.color_dst_va = layout3.color_va[0];
+					p0.copy_bytes = TEST_COPY_BYTES;
+					p0.color_pitch = layout3.color_pitch;
+					p0.copy_rect = *copy_rect;
+					p0.render_rect = *render_rect;
+					p0.write_timestamps = with_ts;
+					p0.ts_base_va = layout3.res_va + GPU_SCENE_OFF_TIMESTAMPS;
+					p0.ts_stride_bytes = GPU_SCENE_TIMESTAMP_STRIDE;
+
+					p2 = p0;
+					p2.color_dst_va = layout3.color_va[2];
+
+					e0 = gpu_scene_edit_frame_cmds(edit0, GPU_SCENE_MAX_CMD_DWORDS, base0, n0, &p0);
+					e2 = gpu_scene_edit_frame_cmds(edit2, GPU_SCENE_MAX_CMD_DWORDS, base2, n2, &p2);
+					if (e0 == 0U || e2 != e0) {
+						fprintf(stderr, "target2 edit len mismatch scene %u v=%u ts=%d\n",
+							s, v, with_ts);
+						return -1;
+					}
+					vret = ghci_validate_packets_ctx(&vctx, edit2, e2, true);
+					if (vret != 0) {
+						fprintf(stderr, "target2 edit scene %u v=%u ts=%d l2=%d failed validator: %d\n",
+							s, v, with_ts, l2_mode, vret);
+						return -1;
+					}
+					if (check_stream_properties(edit2, e2, s, (enum gpu_scene_variant)v,
+								    with_ts, &layout3, 2U, copy_rect, render_rect) != 0)
+						return -1;
+					if (check_target2_diff_only(edit0, edit2, e0, &layout3, has_copy) != 0)
+						return -1;
+				}
+			}
+		}
+	}
+
+	return 0;
+}
+
+enum triple_sig_stage {
+	SIG_NONE = 0,
+	SIG_ON_SUBMIT,
+	SIG_ON_WAIT,
+	SIG_ON_FLIP
+};
+
+struct triple_loop_model {
+	unsigned long max_frames;
+	uint32_t on_screen;
+	uint32_t pending_buf;
+	unsigned long pending_frame;
+	int flip_pending;
+	int gpu_busy[3];
+	unsigned long submit_count;
+	unsigned long flip_count;
+	unsigned long event_count;
+	unsigned long finish_count;
+	uint32_t vblank_seq;
+	int have_prev_seq;
+	uint32_t prev_seq;
+	const uint32_t *delays;
+	uint32_t delay_count;
+	enum triple_sig_stage sig_stage;
+	unsigned long sig_frame;
+	int signaled;
+	int violation;
+	char violation_msg[128];
+	struct gpu_scene_pace pace;
+};
+
+static int
+model_should_stop(
+	void *ctx,
+	unsigned long submitted_frames)
+{
+	struct triple_loop_model *m;
+
+	m = (struct triple_loop_model *)ctx;
+	if (m->signaled != 0)
+		return 1;
+	if (m->max_frames > 0UL && submitted_frames >= m->max_frames)
+		return 1;
+	return 0;
+}
+
+static int
+model_submit_frame(
+	void *ctx,
+	unsigned long frame_index,
+	uint32_t target_index,
+	int wait_gpu)
+{
+	struct triple_loop_model *m;
+
+	m = (struct triple_loop_model *)ctx;
+	if (target_index >= 3U) {
+		m->violation = 1;
+		snprintf(m->violation_msg, sizeof(m->violation_msg), "target %u out of range", target_index);
+		return -1;
+	}
+	if (target_index == m->on_screen) {
+		m->violation = 1;
+		snprintf(m->violation_msg, sizeof(m->violation_msg),
+			 "frame %lu submitted to on-screen buffer %u", frame_index, target_index);
+		return -1;
+	}
+	if (m->flip_pending != 0 && target_index == m->pending_buf) {
+		m->violation = 1;
+		snprintf(m->violation_msg, sizeof(m->violation_msg),
+			 "frame %lu submitted to pending-flip buffer %u", frame_index, target_index);
+		return -1;
+	}
+	if (m->gpu_busy[target_index] != 0) {
+		m->violation = 1;
+		snprintf(m->violation_msg, sizeof(m->violation_msg),
+			 "frame %lu submitted to GPU-busy buffer %u", frame_index, target_index);
+		return -1;
+	}
+	if ((frame_index == 0UL && wait_gpu == 0) || (frame_index > 0UL && wait_gpu != 0)) {
+		m->violation = 1;
+		snprintf(m->violation_msg, sizeof(m->violation_msg),
+			 "frame %lu unexpected wait_gpu=%d", frame_index, wait_gpu);
+		return -1;
+	}
+
+	m->gpu_busy[target_index] = wait_gpu != 0 ? 0 : 1;
+	m->submit_count++;
+	if (m->sig_stage == SIG_ON_SUBMIT && frame_index == m->sig_frame)
+		m->signaled = 1;
+	return 0;
+}
+
+static int
+model_wait_flip(
+	void *ctx,
+	unsigned long frame_index,
+	uint32_t target_index)
+{
+	struct triple_loop_model *m;
+	uint32_t step;
+
+	m = (struct triple_loop_model *)ctx;
+	if (m->flip_pending == 0 || m->pending_frame != frame_index || m->pending_buf != target_index) {
+		m->violation = 1;
+		snprintf(m->violation_msg, sizeof(m->violation_msg),
+			 "wait_flip mismatch frame=%lu target=%u pending=%d(%lu,%u)",
+			 frame_index, target_index, m->flip_pending, m->pending_frame, m->pending_buf);
+		return -1;
+	}
+
+	step = 1U;
+	if (m->delays != NULL && m->delay_count > 0U)
+		step = m->delays[frame_index % m->delay_count];
+	m->vblank_seq += step;
+
+	gpu_scene_pace_add_frame(&m->pace,
+				 m->have_prev_seq,
+				 m->prev_seq,
+				 m->vblank_seq,
+				 100000,
+				 50000,
+				 0,
+				 30000,
+				 (int64_t)step * 16800000LL);
+	m->have_prev_seq = 1;
+	m->prev_seq = m->vblank_seq;
+
+	/* Kernel waited on the framebuffer's GPU write fence before scanning out. */
+	m->gpu_busy[target_index] = 0;
+	m->on_screen = target_index;
+	m->flip_pending = 0;
+	m->event_count++;
+	if (m->sig_stage == SIG_ON_WAIT && frame_index == m->sig_frame)
+		m->signaled = 1;
+	return 0;
+}
+
+static int
+model_issue_flip(
+	void *ctx,
+	unsigned long frame_index,
+	uint32_t target_index)
+{
+	struct triple_loop_model *m;
+
+	m = (struct triple_loop_model *)ctx;
+	if (m->flip_pending != 0) {
+		m->violation = 1;
+		snprintf(m->violation_msg, sizeof(m->violation_msg),
+			 "EBUSY: frame %lu flipped before flip %lu event arrived",
+			 frame_index, m->pending_frame);
+		return -EBUSY;
+	}
+	if (target_index >= 3U) {
+		m->violation = 1;
+		snprintf(m->violation_msg, sizeof(m->violation_msg), "flip target %u out of range", target_index);
+		return -1;
+	}
+
+	m->flip_pending = 1;
+	m->pending_frame = frame_index;
+	m->pending_buf = target_index;
+	m->flip_count++;
+	if (m->sig_stage == SIG_ON_FLIP && frame_index == m->sig_frame)
+		m->signaled = 1;
+	return 0;
+}
+
+static int
+model_finish_gpu(
+	void *ctx,
+	unsigned long frame_index,
+	uint32_t target_index)
+{
+	struct triple_loop_model *m;
+
+	(void)frame_index;
+	m = (struct triple_loop_model *)ctx;
+	if (m->flip_pending != 0) {
+		m->violation = 1;
+		snprintf(m->violation_msg, sizeof(m->violation_msg), "finish_gpu called with pending flip");
+		return -1;
+	}
+	m->gpu_busy[target_index] = 0;
+	m->finish_count++;
+	return 0;
+}
+
+static int
+run_triple_scenario(
+	const char *label,
+	unsigned long max_frames,
+	const uint32_t *delays,
+	uint32_t delay_count,
+	enum triple_sig_stage sig_stage,
+	unsigned long sig_frame,
+	int start_signaled,
+	unsigned long expect_frames)
+{
+	struct triple_loop_model m;
+	struct gpu_scene_triple_ops ops;
+	unsigned long completed;
+	uint32_t last_target;
+	int ret;
+
+	memset(&m, 0, sizeof(m));
+	m.max_frames = max_frames;
+	m.on_screen = 2U;
+	m.delays = delays;
+	m.delay_count = delay_count;
+	m.sig_stage = sig_stage;
+	m.sig_frame = sig_frame;
+	m.signaled = start_signaled;
+	gpu_scene_pace_reset(&m.pace);
+
+	ops.should_stop = model_should_stop;
+	ops.submit_frame = model_submit_frame;
+	ops.wait_flip = model_wait_flip;
+	ops.issue_flip = model_issue_flip;
+	ops.finish_gpu = model_finish_gpu;
+
+	completed = 0UL;
+	last_target = 99U;
+	ret = gpu_scene_run_triple_loop(&ops, &m, &completed, &last_target);
+	if (ret != 0 || m.violation != 0) {
+		fprintf(stderr, "triple scenario %s failed: ret=%d violation=%d (%s)\n",
+			label, ret, m.violation, m.violation_msg);
+		return -1;
+	}
+	if (completed != expect_frames ||
+	    m.submit_count != expect_frames ||
+	    m.flip_count != expect_frames ||
+	    m.event_count != expect_frames ||
+	    m.flip_pending != 0 ||
+	    m.gpu_busy[0] != 0 || m.gpu_busy[1] != 0 || m.gpu_busy[2] != 0) {
+		fprintf(stderr, "triple scenario %s postcondition mismatch (completed=%lu exp=%lu pending=%d)\n",
+			label, completed, expect_frames, m.flip_pending);
+		return -1;
+	}
+	if (expect_frames > 0UL) {
+		uint32_t exp_last = (uint32_t)((expect_frames - 1UL) % 3UL);
+		if (last_target != exp_last || m.on_screen != exp_last || m.finish_count != 1UL) {
+			fprintf(stderr, "triple scenario %s final target mismatch (%u vs %u, finish=%lu)\n",
+				label, last_target, exp_last, m.finish_count);
+			return -1;
+		}
+		if (m.pace.frames != expect_frames ||
+		    m.pace.intervals_1 + m.pace.intervals_2 + m.pace.intervals_3p != expect_frames - 1UL) {
+			fprintf(stderr, "triple scenario %s pace interval sum mismatch\n", label);
+			return -1;
+		}
+	} else {
+		if (m.finish_count != 0UL) {
+			fprintf(stderr, "triple scenario %s unexpected finish_gpu on 0 frames\n", label);
+			return -1;
+		}
+	}
+
+	return 0;
+}
+
+static int
+check_triple_loop_and_mutations(void)
+{
+	static const uint32_t delayed_vblanks[6] = { 1U, 2U, 3U, 5U, 1U, 2U };
+	struct triple_loop_model m;
+	struct gpu_scene_triple_ops ops;
+	unsigned long completed;
+	uint32_t last_target;
+	unsigned long f;
+	int ret;
+
+	/* Positive scenarios on the production gpu_scene_run_triple_loop. */
+	if (run_triple_scenario("steady-24", 24UL, NULL, 0U, SIG_NONE, 0UL, 0, 24UL) != 0)
+		return -1;
+	if (run_triple_scenario("delayed-18", 18UL, delayed_vblanks, 6U, SIG_NONE, 0UL, 0, 18UL) != 0)
+		return -1;
+	if (run_triple_scenario("one-frame", 1UL, NULL, 0U, SIG_NONE, 0UL, 0, 1UL) != 0)
+		return -1;
+	if (run_triple_scenario("two-frames", 2UL, NULL, 0U, SIG_NONE, 0UL, 0, 2UL) != 0)
+		return -1;
+	if (run_triple_scenario("signal-on-submit", 20UL, delayed_vblanks, 6U, SIG_ON_SUBMIT, 4UL, 0, 5UL) != 0)
+		return -1;
+	if (run_triple_scenario("signal-on-wait", 20UL, delayed_vblanks, 6U, SIG_ON_WAIT, 4UL, 0, 6UL) != 0)
+		return -1;
+	if (run_triple_scenario("signal-on-flip", 20UL, delayed_vblanks, 6U, SIG_ON_FLIP, 5UL, 0, 6UL) != 0)
+		return -1;
+	if (run_triple_scenario("signal-before-start", 20UL, NULL, 0U, SIG_NONE, 0UL, 1, 0UL) != 0)
+		return -1;
+
+	ops.should_stop = model_should_stop;
+	ops.submit_frame = model_submit_frame;
+	ops.wait_flip = model_wait_flip;
+	ops.issue_flip = model_issue_flip;
+	ops.finish_gpu = model_finish_gpu;
+
+	/* Mutation 1: issue flip N before receiving flip N-1 event (must hit EBUSY). */
+	memset(&m, 0, sizeof(m));
+	m.on_screen = 2U;
+	ret = model_submit_frame(&m, 0UL, 0U, 1);
+	if (ret == 0)
+		ret = model_issue_flip(&m, 0UL, 0U);
+	if (ret == 0)
+		ret = model_submit_frame(&m, 1UL, 1U, 0);
+	if (ret == 0)
+		ret = model_issue_flip(&m, 1UL, 1U);
+	if (ret != -EBUSY || m.violation == 0) {
+		fprintf(stderr, "mutation 1 (flip before previous event) was not caught\n");
+		return -1;
+	}
+
+	/* Mutation 2: submit to on-screen buffer (wrong initial CRTC buffer 0). */
+	memset(&m, 0, sizeof(m));
+	m.max_frames = 4UL;
+	m.on_screen = 0U;
+	ret = gpu_scene_run_triple_loop(&ops, &m, &completed, &last_target);
+	if (ret == 0 || m.violation == 0) {
+		fprintf(stderr, "mutation 2 (submit to on-screen buffer) was not caught\n");
+		return -1;
+	}
+
+	/* Mutation 3: submit to buffer currently pending flip. */
+	memset(&m, 0, sizeof(m));
+	m.on_screen = 2U;
+	ret = model_submit_frame(&m, 0UL, 0U, 1);
+	if (ret == 0)
+		ret = model_issue_flip(&m, 0UL, 0U);
+	if (ret == 0)
+		ret = model_submit_frame(&m, 1UL, 0U, 0);
+	if (ret == 0 || m.violation == 0) {
+		fprintf(stderr, "mutation 3 (submit to pending-flip buffer) was not caught\n");
+		return -1;
+	}
+
+	/* Mutation 4: 2-buffer target cycling (N % 2) inside 3-buffer pipelined order. */
+	memset(&m, 0, sizeof(m));
+	m.on_screen = 0U;
+	ret = 0;
+	for (f = 0UL; f < 4UL && ret == 0; f++) {
+		uint32_t t = (uint32_t)((f + 1UL) % 2UL);
+		ret = model_submit_frame(&m, f, t, f == 0UL ? 1 : 0);
+		if (ret == 0 && f > 0UL)
+			ret = model_wait_flip(&m, f - 1UL, (uint32_t)(f % 2UL));
+		if (ret == 0)
+			ret = model_issue_flip(&m, f, t);
+	}
+	if (ret == 0 || m.violation == 0) {
+		fprintf(stderr, "mutation 4 (2-buffer modulo in pipelined loop) was not caught\n");
+		return -1;
+	}
+
+	/* Mutation 5: stop without draining final pending flip and GPU completion. */
+	memset(&m, 0, sizeof(m));
+	m.on_screen = 2U;
+	ret = model_submit_frame(&m, 0UL, 0U, 1);
+	if (ret == 0)
+		ret = model_issue_flip(&m, 0UL, 0U);
+	if (ret == 0)
+		ret = model_submit_frame(&m, 1UL, 1U, 0);
+	if (ret == 0)
+		ret = model_wait_flip(&m, 0UL, 0U);
+	if (ret == 0)
+		ret = model_issue_flip(&m, 1UL, 1U);
+	if (ret != 0 || m.flip_pending == 0 || m.gpu_busy[1] == 0) {
+		fprintf(stderr, "mutation 5 (undrained exit state) did not trigger pending/busy state\n");
+		return -1;
+	}
+
+	return 0;
+}
+
+static int
+check_pace_accounting(void)
+{
+	struct gpu_scene_pace pace;
+
+	gpu_scene_pace_reset(&pace);
+	/* First frame does not count toward interval buckets. */
+	gpu_scene_pace_add_frame(&pace, 0, 0U, 0xFFFFFFFEU, 100, 200, 300, 400, 500);
+	/* Wraparound delta = 1 (0xFFFFFFFE -> 0xFFFFFFFF). */
+	gpu_scene_pace_add_frame(&pace, 1, 0xFFFFFFFEU, 0xFFFFFFFFU, 100, 200, 0, 400, 500);
+	/* Wraparound delta = 2 (0xFFFFFFFF -> 1). */
+	gpu_scene_pace_add_frame(&pace, 1, 0xFFFFFFFFU, 1U, 100, 200, 0, 400, 500);
+	/* Delta = 4 (1 -> 5) -> 3+ bucket. */
+	gpu_scene_pace_add_frame(&pace, 1, 1U, 5U, 100, 200, 0, 400, 500);
+
+	if (pace.frames != 4UL ||
+	    pace.intervals_1 != 1UL ||
+	    pace.intervals_2 != 1UL ||
+	    pace.intervals_3p != 1UL ||
+	    pace.build_ns != 400 ||
+	    pace.submit_ns != 800 ||
+	    pace.gpu_wait_ns != 300 ||
+	    pace.flip_ns != 1600 ||
+	    pace.event_wait_ns != 2000) {
+		fprintf(stderr, "pace accounting mismatch\n");
+		return -1;
+	}
+	return 0;
+}
+
 static int
 check_mem_bench_streams(
 	const struct ghci_validate_ctx *vctx,
@@ -1237,10 +1979,36 @@ main(void)
 		return 1;
 	}
 
+	model_diffs = run_cpu_triple_buffer_model(0);
+	if (model_diffs != 0ULL) {
+		fprintf(stderr, "CPU triple-buffer model had %llu stale diffs\n",
+			(unsigned long long)model_diffs);
+		return 1;
+	}
+	model_diffs = run_cpu_triple_buffer_model(1);
+	if (model_diffs == 0ULL) {
+		fprintf(stderr, "CPU triple-buffer mutation (forgetting prev_rect) failed to detect stale pixels\n");
+		return 1;
+	}
+	model_diffs = run_cpu_triple_buffer_model(2);
+	if (model_diffs == 0ULL) {
+		fprintf(stderr, "CPU triple-buffer mutation (2-frames-ago rect) failed to detect stale pixels\n");
+		return 1;
+	}
+
 	for (v = 0U; v < (uint32_t)GPU_SCENE_VARIANT_COUNT; v++) {
-		if (check_resource_variant(res, res_orig, (enum gpu_scene_variant)v) != 0)
+		if (check_resource_variant(res, res_orig, (enum gpu_scene_variant)v, 0) != 0)
 			return 1;
 	}
+
+	if (check_target2_resource_and_packets(&layout, &test_copy_rect, &test_render_rect) != 0)
+		return 1;
+
+	if (check_triple_loop_and_mutations() != 0)
+		return 1;
+
+	if (check_pace_accounting() != 0)
+		return 1;
 
 	if (gpu_scene_clear_timestamps(res, sizeof(res)) != 0 ||
 	    gpu_scene_read_timestamps(res, sizeof(res), ts_vals) != 0) {
