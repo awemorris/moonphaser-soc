@@ -17,6 +17,7 @@
  *     -t SECONDS      stop after SECONDS of monotonic time
  *     --profile       profile seven packet variants with wall and GPU timestamps
  *     --gpu-mhz N     override GPU timestamp clock in MHz for --profile
+ *     --background=M  background path for 3D scenes: copy (default) or draw
  *     --save FILE     write the last displayed frame as a binary PPM
  *     --hold          keep the last frame displayed until stopped
  *
@@ -89,6 +90,12 @@ enum scene_kind {
 	SCENE_TORUS,
 	SCENE_TEXCUBE,
 	SCENE_TEXCUBE_SMOOTH
+};
+
+/* Background rendering strategy for normal 3D scene runs. */
+enum background_mode {
+	BG_MODE_COPY = 0,
+	BG_MODE_DRAW
 };
 
 /*
@@ -165,12 +172,14 @@ struct kms_state {
 /*
  * Parsed command-line options for one run of gpu-scene.
  *
- * Defaults open /dev/dri/card0 and flip frames until interrupted.
+ * Defaults open /dev/dri/card0, use the pre-rendered background copy path
+ * for 3D scenes, and flip frames until interrupted.
  */
 struct run_options {
 	const char *device_path;
 	const char *save_path;
 	enum scene_kind scene;
+	enum background_mode bg_mode;
 	unsigned long max_frames;
 	double max_seconds;
 	double gpu_mhz;
@@ -2210,7 +2219,7 @@ run_gpu_profile(
 	fflush(stdout);
 }
 
-/* Runs the GPU-rendered rotating 3D scene (cube) on GHCI scanout BOs. */
+/* Runs the GPU-rendered rotating 3D scene on GHCI scanout BOs. */
 static void
 run_gpu_3d_scene(
 	const struct run_options *opts)
@@ -2219,14 +2228,20 @@ run_gpu_3d_scene(
 	struct scanout_buffer color_bufs[BUFFER_COUNT];
 	struct ghci_buffer depth_buf;
 	struct ghci_buffer res_buf;
+	struct ghci_buffer bg_buf;
 	struct gpu_scene_layout layout;
+	struct gpu_scene_edit_params edit_params;
+	struct gpu_scene_res_saved res_saved;
 	struct drm_mode_crtc crtc;
 	struct drm_mode_crtc_page_flip flip;
-	struct drm_ghci_submit_bo submit_bos[3];
+	struct drm_ghci_submit_bo submit_bos[4];
 	struct gpu_scene_compare_result cmp_res;
 	char faces_str[32];
 	uint32_t cmds[GPU_SCENE_MAX_CMD_DWORDS];
+	uint32_t edit_cmds[GPU_SCENE_MAX_CMD_DWORDS];
+	const uint32_t *submit_cmds;
 	uint32_t cmd_dwords;
+	uint32_t submit_dwords;
 	uint32_t bo_count;
 	uint32_t conn_id;
 	uint32_t width;
@@ -2236,6 +2251,7 @@ run_gpu_3d_scene(
 	uint32_t back;
 	unsigned long frames_done;
 	unsigned long report_frames;
+	uint64_t bg_bytes;
 	uint64_t first_nonbg;
 	uint64_t last_nonbg;
 	int64_t start_ns;
@@ -2253,19 +2269,30 @@ run_gpu_3d_scene(
 	const char *name;
 	int shown;
 	int fill_ret;
+	int res_ret;
 	int cmp_ret;
 	int is_tex;
 	int is_smooth;
+	int use_bg_copy;
 	uint32_t i;
 
 	name = scene_name(opts->scene);
-	is_smooth = (opts->scene == SCENE_TEXCUBE_SMOOTH);
-	is_tex = (opts->scene == SCENE_TEXCUBE || is_smooth != 0);
+	is_smooth = 0;
+	if (opts->scene == SCENE_TEXCUBE_SMOOTH)
+		is_smooth = 1;
+	is_tex = 0;
+	if (opts->scene == SCENE_TEXCUBE || is_smooth != 0)
+		is_tex = 1;
+	use_bg_copy = 0;
+	if (opts->bg_mode == BG_MODE_COPY)
+		use_bg_copy = 1;
 	width = active_kms.mode.hdisplay;
 	height = active_kms.mode.vdisplay;
+	bg_bytes = 0ULL;
 	memset(color_bufs, 0, sizeof(color_bufs));
 	memset(&depth_buf, 0, sizeof(depth_buf));
 	memset(&res_buf, 0, sizeof(res_buf));
+	memset(&bg_buf, 0, sizeof(bg_buf));
 	memset(&layout, 0, sizeof(layout));
 
 	/* Verify the GHCI driver capabilities and create a VM. */
@@ -2275,7 +2302,7 @@ run_gpu_3d_scene(
 	snprintf(current_stage, sizeof(current_stage), "creating GHCI VM");
 	ghci_vm_setup();
 
-	/* Allocate two scanout BOs, optional depth BO, and the static resource BO. */
+	/* Allocate two scanout BOs, optional depth BO, static resource BO, and background BO. */
 	snprintf(current_stage, sizeof(current_stage), "creating GHCI scanout buffers");
 	for (i = 0; i < BUFFER_COUNT; i++)
 		ghci_scanout_create(&color_bufs[i], width, height);
@@ -2288,6 +2315,13 @@ run_gpu_3d_scene(
 
 	snprintf(current_stage, sizeof(current_stage), "creating GHCI resource buffer");
 	ghci_buffer_create(&res_buf, GPU_SCENE_RES_SIZE, 0U);
+
+	/* Allocate the dedicated background buffer when using --background=copy; fail on error. */
+	if (use_bg_copy != 0) {
+		bg_bytes = (uint64_t)color_bufs[0].pitch * (uint64_t)height;
+		snprintf(current_stage, sizeof(current_stage), "creating GHCI background buffer");
+		ghci_buffer_create(&bg_buf, bg_bytes, 0U);
+	}
 
 	/* Populate shaders, PSOs, render pass descriptors, and mesh buffers. */
 	layout.color_va[0] = color_bufs[0].gpu_addr;
@@ -2313,6 +2347,19 @@ run_gpu_3d_scene(
 		fill_ret = gpu_scene_fill_tex_resources(res_buf.pixels, (size_t)res_buf.size, &layout);
 		if (fill_ret != 0)
 			fail_errno(EINVAL, "failed to populate textured cube resources");
+	}
+
+	/* Pre-render the background once into color buffer 0, copy to bg_buf, and switch color LoadOp to LOAD. */
+	if (use_bg_copy != 0) {
+		snprintf(current_stage, sizeof(current_stage), "capturing %s background buffer", name);
+		capture_background_buffer(opts->scene, &layout, &color_bufs[0], &res_buf, &depth_buf, &bg_buf);
+
+		res_ret = gpu_scene_apply_variant_resources(res_buf.pixels,
+							    (size_t)res_buf.size,
+							    GPU_SCENE_VARIANT_COPY_BACKGROUND,
+							    &res_saved);
+		if (res_ret != 0)
+			fail_errno(EINVAL, "failed patching render-pass color LoadOp for background copy");
 	}
 
 	/* Clear scanout buffer 0 and perform the initial CRTC modeset. */
@@ -2364,42 +2411,41 @@ run_gpu_3d_scene(
 		if (opts->scene == SCENE_TORUS) {
 			angle_x = TORUS_START_AX + (float)frames_done * TORUS_STEP_AX;
 			angle_y = TORUS_START_AY + (float)frames_done * TORUS_STEP_AY;
-			cmd_dwords = gpu_scene_build_torus_cmds(cmds,
-								GPU_SCENE_MAX_CMD_DWORDS,
-								&layout,
-								back,
-								angle_x,
-								angle_y);
-		} else if (opts->scene == SCENE_TEXCUBE) {
-			angle_x = CUBE_START_AX + (float)frames_done * CUBE_STEP_AX;
-			angle_y = CUBE_START_AY + (float)frames_done * CUBE_STEP_AY;
-			cmd_dwords = gpu_scene_build_texcube_cmds(cmds,
-								  GPU_SCENE_MAX_CMD_DWORDS,
-								  &layout,
-								  back,
-								  angle_x,
-								  angle_y);
-		} else if (opts->scene == SCENE_TEXCUBE_SMOOTH) {
-			angle_x = CUBE_START_AX + (float)frames_done * CUBE_STEP_AX;
-			angle_y = CUBE_START_AY + (float)frames_done * CUBE_STEP_AY;
-			cmd_dwords = gpu_scene_build_texcube_smooth_cmds(cmds,
-									 GPU_SCENE_MAX_CMD_DWORDS,
-									 &layout,
-									 back,
-									 angle_x,
-									 angle_y);
 		} else {
 			angle_x = CUBE_START_AX + (float)frames_done * CUBE_STEP_AX;
 			angle_y = CUBE_START_AY + (float)frames_done * CUBE_STEP_AY;
-			cmd_dwords = gpu_scene_build_cube_cmds(cmds,
-							       GPU_SCENE_MAX_CMD_DWORDS,
-							       &layout,
-							       back,
-							       angle_x,
-							       angle_y);
 		}
+
+		cmd_dwords = build_scene_frame_cmds(opts->scene,
+						    cmds,
+						    GPU_SCENE_MAX_CMD_DWORDS,
+						    &layout,
+						    back,
+						    angle_x,
+						    angle_y);
 		if (cmd_dwords == 0U)
 			fail_errno(ENOMEM, "command buffer overflow building frame");
+
+		/* Rewrite packets for copy-background, or keep the original packets verbatim for draw. */
+		if (use_bg_copy != 0) {
+			memset(&edit_params, 0, sizeof(edit_params));
+			edit_params.variant = GPU_SCENE_VARIANT_COPY_BACKGROUND;
+			edit_params.bg_src_va = bg_buf.gpu_addr;
+			edit_params.color_dst_va = color_bufs[back].gpu_addr;
+			edit_params.copy_bytes = (uint32_t)bg_bytes;
+			edit_params.write_timestamps = 0;
+			submit_dwords = gpu_scene_edit_frame_cmds(edit_cmds,
+								  GPU_SCENE_MAX_CMD_DWORDS,
+								  cmds,
+								  cmd_dwords,
+								  &edit_params);
+			if (submit_dwords == 0U)
+				fail_errno(ENOMEM, "command buffer overflow editing copy-background frame");
+			submit_cmds = edit_cmds;
+		} else {
+			submit_cmds = cmds;
+			submit_dwords = cmd_dwords;
+		}
 
 		last_angle_x = angle_x;
 		last_angle_y = angle_y;
@@ -2412,14 +2458,19 @@ run_gpu_3d_scene(
 		submit_bos[1].flags = DRM_GHCI_SUBMIT_BO_READ;
 		bo_count = 2U;
 		if (depth_buf.handle != 0) {
-			submit_bos[2].handle = depth_buf.handle;
-			submit_bos[2].flags = DRM_GHCI_SUBMIT_BO_READ | DRM_GHCI_SUBMIT_BO_WRITE;
-			bo_count = 3U;
+			submit_bos[bo_count].handle = depth_buf.handle;
+			submit_bos[bo_count].flags = DRM_GHCI_SUBMIT_BO_READ | DRM_GHCI_SUBMIT_BO_WRITE;
+			bo_count++;
+		}
+		if (use_bg_copy != 0) {
+			submit_bos[bo_count].handle = bg_buf.handle;
+			submit_bos[bo_count].flags = DRM_GHCI_SUBMIT_BO_READ;
+			bo_count++;
 		}
 
 		/* Submit to the GPU and wait for completion. */
 		snprintf(current_stage, sizeof(current_stage), "%s frame %lu gpu", name, frames_done);
-		gpu_ms = submit_and_wait_ghci(cmds, cmd_dwords, submit_bos, bo_count);
+		gpu_ms = submit_and_wait_ghci(submit_cmds, submit_dwords, submit_bos, bo_count);
 		report_gpu_ms += gpu_ms;
 
 		/* Confirm non-background pixels appeared on the first rendered frame. */
@@ -2534,6 +2585,7 @@ run_gpu_3d_scene(
 			restore_crtc();
 			for (i = 0U; i < BUFFER_COUNT; i++)
 				scanout_buffer_destroy(&color_bufs[i]);
+			ghci_buffer_destroy(&bg_buf);
 			ghci_buffer_destroy(&depth_buf);
 			ghci_buffer_destroy(&res_buf);
 			ghci_vm_teardown();
@@ -2555,6 +2607,7 @@ run_gpu_3d_scene(
 	restore_crtc();
 	for (i = 0; i < BUFFER_COUNT; i++)
 		scanout_buffer_destroy(&color_bufs[i]);
+	ghci_buffer_destroy(&bg_buf);
 	ghci_buffer_destroy(&depth_buf);
 	ghci_buffer_destroy(&res_buf);
 	ghci_vm_teardown();
@@ -2720,7 +2773,7 @@ static void
 usage_exit(void)
 {
 	fprintf(stderr,
-		"usage: gpu-scene [-d DEVICE] [-n FRAMES] [-t SECONDS] [--profile] [--gpu-mhz N] [--save FILE] [--hold] <pattern|cube|torus|texcube|texcube-smooth>\n"
+		"usage: gpu-scene [-d DEVICE] [-n FRAMES] [-t SECONDS] [--profile] [--gpu-mhz N] [--background=copy|draw] [--save FILE] [--hold] <pattern|cube|torus|texcube|texcube-smooth>\n"
 		"  texcube-smooth: interpolation of four texels in the shader\n");
 	exit(1);
 }
@@ -2733,6 +2786,7 @@ parse_arguments(
 	struct run_options *opts)
 {
 	const char *arg;
+	const char *bg_val;
 	unsigned long count;
 	double secs;
 	double mhz;
@@ -2743,6 +2797,7 @@ parse_arguments(
 	memset(opts, 0, sizeof(*opts));
 	opts->device_path = DEVICE_DEFAULT;
 	opts->scene = SCENE_NONE;
+	opts->bg_mode = BG_MODE_COPY;
 
 	/* Walk argv supporting short options, long options, and the scene name. */
 	for (i = 1; i < argc; i++) {
@@ -2784,6 +2839,21 @@ parse_arguments(
 			if (errno != 0 || end == arg + 10 || *end != '\0' || !(mhz > 0.0 && mhz < 1000000000.0))
 				usage_exit();
 			opts->gpu_mhz = mhz;
+		} else if (strcmp(arg, "--background") == 0 || strncmp(arg, "--background=", 13) == 0) {
+			if (strcmp(arg, "--background") == 0) {
+				if (i + 1 >= argc)
+					usage_exit();
+				bg_val = argv[++i];
+			} else {
+				bg_val = arg + 13;
+			}
+			if (strcmp(bg_val, "copy") == 0) {
+				opts->bg_mode = BG_MODE_COPY;
+			} else if (strcmp(bg_val, "draw") == 0) {
+				opts->bg_mode = BG_MODE_DRAW;
+			} else {
+				usage_exit();
+			}
 		} else if (strcmp(arg, "--save") == 0) {
 			if (i + 1 >= argc)
 				usage_exit();
