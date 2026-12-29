@@ -27,12 +27,6 @@
 *startfile:
 %{!shared:%{static:@MUSL@/usr/lib/crt1.o;static-pie:@MUSL@/usr/lib/rcrt1.o;no-pie:@MUSL@/usr/lib/crt1.o;:@MUSL@/usr/lib/Scrt1.o}} @MUSL@/usr/lib/crti.o
 
-*endfile:
-@MUSL@/usr/lib/crtn.o
-
-*link:
--nostdlib -m elf64lriscv --no-relax %{!shared:%{!static:%{!static-pie:-dynamic-linker /lib/ld-musl-riscv64.so.1}}} %{shared:-shared} %{static:-static} %{static-pie:-static -pie --no-dynamic-linker} %{rdynamic:-export-dynamic}
-
 *esp_link:
 
 
@@ -40,3 +34,10 @@
 
 
 *esp_cpp_options:
+
+
+*endfile:
+@MUSL@/usr/lib/crtn.o
+
+*link:
+-nostdlib -m elf64lriscv --no-relax %{!shared:%{!static:%{!static-pie:-dynamic-linker /lib/ld-musl-riscv64.so.1}}} %{shared:-shared} %{static:-static} %{static-pie:-static -pie --no-dynamic-linker} %{rdynamic:-export-dynamic}
