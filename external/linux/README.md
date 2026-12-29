@@ -153,8 +153,10 @@ tree without it.  The build copies the driver into the patched tree, under
 `drivers/gpu/drm/ghci`, where `linux-patches/` has only its `Kconfig`, and builds
 that kernel in `build/linux/linux-gpu/`, apart from the one without the GPU, with
 `linux-patches/gpu.config` and 128 MiB of contiguous memory set aside for large
-buffers.  Give `GPU=1` to every target of that build: `card`, `card-ext4`,
-`check`, `source-bundle` and `check-source-bundle`.
+buffers.  `gpu.config` also turns on the DRM framebuffer console, virtual
+terminals, the 8x16 console font and the boot logo so kernel messages and a
+console appear on the display.  Give `GPU=1` to every target of that build:
+`card`, `card-ext4`, `check`, `source-bundle` and `check-source-bundle`.
 
 The root file systems of `GPU=1` have `/bin/gpu-check` (`tests/gpu-check.c`),
 which tries the render node, `/dev/dri/renderD128`, without any library:
@@ -170,6 +172,40 @@ every word of them.  It ends with `gpu-check: PASS n rounds` and status 0, or
 with one line that says where the first wrong thing was, and status 1.  It
 needs the rights of root, as the driver lets only root submit commands to a GPU
 with no memory protection.
+
+They also have `/bin/gpu-scene` (`tests/gpu-scene.c` and
+`tests/gpu-scene-render.c`), which opens `/dev/dri/card0`, chooses the
+preferred mode of the connected output, drives double-buffered page flips, and
+restores the original CRTC configuration on exit or on `SIGINT`/`SIGTERM`:
+
+```sh
+gpu-scene pattern                          # pure KMS dumb-buffer test pattern
+gpu-scene cube -n 120                      # GPU-rendered rotating 6-color cube
+gpu-scene torus -t 10 --save /tmp/out.ppm  # GPU-rendered smooth-shaded torus
+```
+
+`pattern` uses only standard DRM/KMS dumb buffers and page-flip ioctls (no GHCI
+ioctls), drawing color bars, a grid, a moving square and a 1-pixel border.
+`cube` and `torus` render onto two `DRM_GHCI_BO_SCANOUT` buffers registered via
+`AddFB2` (`XRGB8888`), transforming vertices in a GSI1 vertex shader driven by
+`CMD_LOAD_CONST`; `torus` uses an indexed procedural mesh (512 vertices, 1024
+triangles).  Common options are `-d DEVICE` (default `/dev/dri/card0`),
+`-n FRAMES` (`0` runs until stopped), `-t SECONDS`, `--save FILE` (writes the
+last frame as binary P6 PPM) and `--hold` (keeps the last frame displayed until
+stopped).  Each run prints `gpu-scene: SHOWING <scene> <W>x<H>` after the first
+flip event, progress every five seconds
+(`gpu-scene: <scene> frame N, F fps, gpu G ms`), and
+`gpu-scene: PASS <scene> N frames` after verifying non-background pixels on the
+first and last frames, or one error line and status 1.  All waits are capped at
+ten seconds.
+
+The GSI1 shader sources live in `tests/gpu-scene-vs.gsi1` and
+`tests/gpu-scene-fs.gsi1`.  The build compiles the pre-assembled header
+`tests/gpu-scene-shaders.h`; to regenerate it from a lumiere-gpu tree:
+
+```sh
+python3 external/linux/tests/gen-gpu-scene-shaders.py --ghci-source /path/to/lumiere-gpu
+```
 
 ## The card
 
@@ -189,6 +225,13 @@ kernel a line, `name=value`; the loader takes no other form.  `CMDLINE=` gives
 the arguments, by default
 
     console=ttyS0,115200 earlycon=sbi rdinit=/init panic=10
+
+With `GPU=1`, the default puts `console=tty0` before `console=ttyS0,115200`:
+
+    console=tty0 console=ttyS0,115200 earlycon=sbi rdinit=/init panic=10
+
+so kernel messages also appear on the display while `ttyS0` remains
+`/dev/console`.  Passing `CMDLINE=` overrides this default.
 
 The loader puts `boot0=UUID=...` before them, and the whole command line may be
 1023 bytes at most.  `PCIE=1` and `GPU=1` turn on the PCI Express root port and
@@ -222,6 +265,13 @@ On `reboot`, init remounts the root read-only first; `reboot -f` does not.
 by default
 
     console=ttyS0,115200 earlycon=sbi root=/dev/mmcblk0p2 rootfstype=ext4 rootwait=30 panic=10
+
+With `GPU=1`, the default similarly puts `console=tty0` before
+`console=ttyS0,115200`:
+
+    console=tty0 console=ttyS0,115200 earlycon=sbi root=/dev/mmcblk0p2 rootfstype=ext4 rootwait=30 panic=10
+
+Passing `CMDLINE_EXT4=` overrides this default.
 
 The file system is made with `mke2fs` of e2fsprogs 1.47.1 or newer, from a tar
 archive that `rootfs-tar.py` writes, so that no step needs root.
@@ -298,7 +348,8 @@ Publish the archive of the same build at the same place as the image.
 
 - tries the submodule check, the patching and the checks below on small files
   of its own;
-- with `GPU=1`, builds `gpu-check` and checks the kernel with the GPU's driver
+- with `GPU=1`, builds `gpu-check` and `gpu-scene` (and includes both in the
+  compressed-instruction check) and checks the kernel with the GPU's driver
   instead of the one without it;
 - compares the `.config` of the kernel and of busybox with their fragments;
 - tries the addresses and memory types of page table entries with the uncached
