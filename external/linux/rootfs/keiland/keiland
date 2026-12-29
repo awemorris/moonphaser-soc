@@ -1,0 +1,34 @@
+#!/bin/sh
+
+# Moonphaser SoC
+# Copyright (C) 2026 Awe Morris
+#
+# SPDX-License-Identifier: Zlib
+
+# Starts the Keiland desktop on /dev/gpu0.  Does not load kernel modules;
+# run "modprobe ikvf_ghci" first on a bitstream that has the GPU.
+set -u
+
+gpu=${KEILAND_GPU:-/dev/gpu0}
+
+if [ "$(id -u)" != "0" ]; then
+	echo "keiland: must be run as root" >&2
+	exit 1
+fi
+
+if [ ! -e "$gpu" ]; then
+	echo "keiland: $gpu does not exist (run 'modprobe ikvf_ghci' first)" >&2
+	exit 1
+fi
+
+if [ ! -c "$gpu" ]; then
+	echo "keiland: $gpu is not a character device" >&2
+	exit 1
+fi
+
+HOME=/root
+XDG_RUNTIME_DIR=/run/user/0
+KEILAND_SEAT=direct
+export HOME XDG_RUNTIME_DIR KEILAND_SEAT
+
+exec /opt/keiland-ikvf/bin/keiland-desktop "$@"

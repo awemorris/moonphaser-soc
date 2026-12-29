@@ -1,0 +1,91 @@
+# Moonphaser SoC
+# Copyright (C) 2026 Awe Morris
+#
+# SPDX-License-Identifier: Zlib
+
+# License coverage table for check-root.py.
+#
+# Format:
+#   @always LICENSE_FILE...
+#   PATTERN LICENSE_FILE...
+#
+# Every regular file in the root list must match at least one PATTERN (or be a
+# license file required by a matched rule or @always).  '*' and '?' do not
+# cross '/'.  Catalogue wallpapers under /opt/keiland-ikvf/share/keiland/wallpapers/
+# are intentionally omitted here so that any newly added wallpaper fails the
+# check until its license is audited.
+
+# Kernel, boot firmware and repository scripts (kernel/firmware live on the boot partition).
+@always /usr/share/licenses/linux/COPYING /usr/share/licenses/linux/GPL-2.0 /usr/share/licenses/linux/Linux-syscall-note /usr/share/licenses/moonphaser/LICENSE
+
+# Base root file system: busybox, static musl, compiler runtime and boot scripts.
+/bin/busybox /usr/share/licenses/busybox/LICENSE /usr/share/licenses/musl/COPYRIGHT /usr/share/licenses/zedbsd-runtime/LICENSE
+/usr/bin/mp1-sample /usr/share/licenses/moonphaser/LICENSE /usr/share/licenses/musl/COPYRIGHT /usr/share/licenses/zedbsd-runtime/LICENSE
+/usr/share/udhcpc/default.script /usr/share/licenses/moonphaser/LICENSE
+/etc/inittab /usr/share/licenses/moonphaser/LICENSE
+/etc/init.d/rcS /usr/share/licenses/moonphaser/LICENSE
+/etc/passwd /usr/share/licenses/moonphaser/LICENSE
+/etc/group /usr/share/licenses/moonphaser/LICENSE
+/usr/bin/keiland /usr/share/licenses/moonphaser/LICENSE
+
+# Shared musl C library and compiler runtime.
+/usr/lib/libc.so /usr/share/licenses/musl/COPYRIGHT /usr/share/licenses/zedbsd-runtime/LICENSE
+
+# Out-of-tree GPU kernel modules.
+/lib/modules/*/extra/ikvf.ko /usr/share/licenses/lumiere-gpu/LICENSE /usr/share/licenses/lumiere-gpu/LICENSES.md /usr/share/licenses/khronos/LICENSE-API /usr/share/licenses/khronos/VULKAN-PROVENANCE.md
+/lib/modules/*/extra/ikvf_ghci.ko /usr/share/licenses/lumiere-gpu/LICENSE /usr/share/licenses/lumiere-gpu/LICENSES.md /usr/share/licenses/khronos/LICENSE-API /usr/share/licenses/khronos/VULKAN-PROVENANCE.md
+
+# Shared graphics and Wayland libraries and test tools in /usr.
+/usr/lib/libwayland-client.so.0 /usr/share/licenses/zedbsd/LICENSE /usr/share/licenses/wayland/WAYLAND-PROVENANCE.md
+/usr/lib/libwayland-egl.so.1 /usr/share/licenses/zedbsd/LICENSE /usr/share/licenses/khronos/EGL-PROVENANCE.md /usr/share/licenses/khronos/Apache-2.0.txt /usr/share/licenses/wayland/WAYLAND-PROVENANCE.md
+/usr/lib/libvulkan.so.1 /usr/share/licenses/zedbsd/LICENSE /usr/share/licenses/khronos/LICENSE-API /usr/share/licenses/khronos/VULKAN-PROVENANCE.md
+/usr/lib/libEGL.so.1 /usr/share/licenses/zedbsd/LICENSE /usr/share/licenses/khronos/EGL-PROVENANCE.md /usr/share/licenses/khronos/Apache-2.0.txt /usr/share/licenses/khronos/LICENSE-API /usr/share/licenses/khronos/VULKAN-PROVENANCE.md
+/usr/lib/libGLESv2.so.2 /usr/share/licenses/zedbsd/LICENSE /usr/share/licenses/khronos/EGL-PROVENANCE.md /usr/share/licenses/khronos/Apache-2.0.txt /usr/share/licenses/khronos/LICENSE-API /usr/share/licenses/khronos/VULKAN-PROVENANCE.md
+/usr/lib/libGL.so.1 /usr/share/licenses/zedbsd/LICENSE /usr/share/licenses/khronos/EGL-PROVENANCE.md /usr/share/licenses/khronos/Apache-2.0.txt /usr/share/licenses/khronos/LICENSE-API /usr/share/licenses/khronos/VULKAN-PROVENANCE.md
+/usr/bin/egltest /usr/share/licenses/zedbsd/LICENSE /usr/share/licenses/khronos/EGL-PROVENANCE.md /usr/share/licenses/khronos/Apache-2.0.txt
+/usr/bin/glescompute /usr/share/licenses/zedbsd/LICENSE /usr/share/licenses/khronos/EGL-PROVENANCE.md /usr/share/licenses/khronos/Apache-2.0.txt
+/usr/bin/vkquad /usr/share/licenses/zedbsd/LICENSE /usr/share/licenses/khronos/LICENSE-API /usr/share/licenses/khronos/VULKAN-PROVENANCE.md
+/usr/bin/vkcompute /usr/share/licenses/zedbsd/LICENSE /usr/share/licenses/khronos/LICENSE-API /usr/share/licenses/khronos/VULKAN-PROVENANCE.md
+
+# Keiland desktop programs, libraries, configuration, dictionaries, translations and Dawn wallpaper.
+/opt/keiland-ikvf/bin/* /usr/share/licenses/zedbsd/LICENSE
+/opt/keiland-ikvf/bin/wayland /usr/share/licenses/zedbsd/LICENSE /opt/keiland-ikvf/share/licenses/keiland/Public-Suffix-List-MPL-2.0 /usr/share/licenses/wayland/WAYLAND-PROVENANCE.md /usr/share/licenses/khronos/LICENSE-API /usr/share/licenses/khronos/VULKAN-PROVENANCE.md
+/opt/keiland-ikvf/bin/terminal /usr/share/licenses/zedbsd/LICENSE /opt/keiland-ikvf/share/licenses/unicode/Unicode-License-V3
+/opt/keiland-ikvf/libexec/* /usr/share/licenses/zedbsd/LICENSE
+/opt/keiland-ikvf/sbin/passkey /usr/share/licenses/zedbsd/LICENSE
+/opt/keiland-ikvf/lib/* /usr/share/licenses/zedbsd/LICENSE
+/opt/keiland-ikvf/lib/libwayland-client.so /usr/share/licenses/zedbsd/LICENSE /usr/share/licenses/wayland/WAYLAND-PROVENANCE.md
+/opt/keiland-ikvf/lib/libvulkan.so.1 /usr/share/licenses/zedbsd/LICENSE /usr/share/licenses/khronos/LICENSE-API /usr/share/licenses/khronos/VULKAN-PROVENANCE.md
+/opt/keiland-ikvf/etc/keiland/apps.conf /usr/share/licenses/zedbsd/LICENSE
+/opt/keiland-ikvf/share/keiland/wallpaper.png /usr/share/licenses/zedbsd/LICENSE
+/opt/keiland-ikvf/share/keiland/ime/ja/SKK-JISYO.ja /usr/share/licenses/zedbsd/LICENSE
+/opt/keiland-ikvf/share/keiland/ime/skk/SKK-JISYO.X /usr/share/licenses/zedbsd/LICENSE
+/opt/keiland-ikvf/share/keiland/ime/skk/SKK-JISYO.remacs /usr/share/licenses/zedbsd/LICENSE
+/opt/keiland-ikvf/share/keiland/locale/*/*.tr /usr/share/licenses/zedbsd/LICENSE
+
+# Bundled fonts (mapped one by one so any newly added font must be audited).
+/opt/keiland-ikvf/share/fonts/keiland.ttf /opt/keiland-ikvf/share/licenses/keiland-fonts/Mahora-LICENSE.txt
+/opt/keiland-ikvf/share/fonts/keiland-bold.ttf /opt/keiland-ikvf/share/licenses/keiland-fonts/Mahora-LICENSE.txt
+/opt/keiland-ikvf/share/fonts/keiland-mono.ttf /opt/keiland-ikvf/share/licenses/keiland-fonts/Mahora-LICENSE.txt
+/opt/keiland-ikvf/share/fonts/keiland-fallback-mono.ttf /opt/keiland-ikvf/share/licenses/keiland-fonts/JetBrainsMono-OFL.txt
+/opt/keiland-ikvf/share/fonts/keiland-fallback.ttf /opt/keiland-ikvf/share/licenses/keiland-fonts/DroidSansFallback-LICENSE.txt
+/opt/keiland-ikvf/share/fonts/keiland-arabic.ttf /opt/keiland-ikvf/share/licenses/keiland-fonts/NotoSansArabic-OFL.txt
+/opt/keiland-ikvf/share/fonts/keiland-hebrew.ttf /opt/keiland-ikvf/share/licenses/keiland-fonts/NotoSansHebrew-OFL.txt
+/opt/keiland-ikvf/share/fonts/keiland-thai.ttf /opt/keiland-ikvf/share/licenses/keiland-fonts/NotoSansThai-OFL.txt
+/opt/keiland-ikvf/share/fonts/keiland-hangul.ttf /opt/keiland-ikvf/share/licenses/keiland-fonts/GothicA1-OFL.txt
+/opt/keiland-ikvf/share/fonts/keiland-symbols2.ttf /opt/keiland-ikvf/share/licenses/keiland-fonts/NotoSansSymbols2-OFL.txt
+/opt/keiland-ikvf/share/fonts/keiland-symbols.ttf /opt/keiland-ikvf/share/licenses/keiland-fonts/NotoSansSymbols-OFL.txt
+/opt/keiland-ikvf/share/fonts/keiland-math.ttf /opt/keiland-ikvf/share/licenses/keiland-fonts/NotoSansMath-OFL.txt
+/opt/keiland-ikvf/share/fonts/keiland-latin.ttf /opt/keiland-ikvf/share/licenses/keiland-fonts/NotoSans-OFL.txt
+/opt/keiland-ikvf/share/fonts/keiland-yi.ttf /opt/keiland-ikvf/share/licenses/keiland-fonts/NotoSansYi-OFL.txt
+/opt/keiland-ikvf/share/fonts/keiland-devanagari.ttf /opt/keiland-ikvf/share/licenses/keiland-fonts/NotoSansDevanagari-OFL.txt
+/opt/keiland-ikvf/share/fonts/keiland-bengali.ttf /opt/keiland-ikvf/share/licenses/keiland-fonts/NotoSansBengali-OFL.txt
+/opt/keiland-ikvf/share/fonts/keiland-kannada.ttf /opt/keiland-ikvf/share/licenses/keiland-fonts/NotoSansKannada-OFL.txt
+/opt/keiland-ikvf/share/fonts/keiland-canadian.ttf /opt/keiland-ikvf/share/licenses/keiland-fonts/NotoSansCanadianAboriginal-OFL.txt
+/opt/keiland-ikvf/share/fonts/keiland-tibetan.ttf /opt/keiland-ikvf/share/licenses/keiland-fonts/NotoSerifTibetan-OFL.txt
+/opt/keiland-ikvf/share/fonts/keiland-armenian.ttf /opt/keiland-ikvf/share/licenses/keiland-fonts/NotoSansArmenian-OFL.txt
+/opt/keiland-ikvf/share/fonts/keiland-georgian.ttf /opt/keiland-ikvf/share/licenses/keiland-fonts/NotoSansGeorgian-OFL.txt
+/opt/keiland-ikvf/share/fonts/keiland-ethiopic.ttf /opt/keiland-ikvf/share/licenses/keiland-fonts/NotoSansEthiopic-OFL.txt
+/opt/keiland-ikvf/share/fonts/keiland-lao.ttf /opt/keiland-ikvf/share/licenses/keiland-fonts/NotoSansLao-OFL.txt
+/opt/keiland-ikvf/share/fonts/keiland-thaana.ttf /opt/keiland-ikvf/share/licenses/keiland-fonts/NotoSansThaana-OFL.txt
+/opt/keiland-ikvf/share/fonts/keiland-emoji.ttf /opt/keiland-ikvf/share/licenses/noto-color-emoji/OFL-1.1.txt

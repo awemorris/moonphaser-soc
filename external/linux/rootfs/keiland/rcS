@@ -1,0 +1,41 @@
+#!/bin/sh
+
+# Moonphaser SoC
+# Copyright (C) 2026 Awe Morris
+#
+# SPDX-License-Identifier: Zlib
+
+# The start of the desktop root file system on the SD card (or in a ramdisk).
+# Mounts the kernel file systems, prepares /dev/pts, /dev/shm and /run for
+# Wayland and terminal programs, updates busybox's module index without loading
+# the GPU driver automatically, and prints how to start the driver and desktop.
+mountpoint -q /dev || mount -t devtmpfs devtmpfs /dev
+mount -t proc proc /proc
+mount -o remount,rw /
+mount -t sysfs sysfs /sys
+
+mkdir -p /dev/pts /dev/shm
+mount -t devpts -o ptmxmode=0666 devpts /dev/pts
+mount -t tmpfs -o mode=1777 tmpfs /dev/shm
+
+mkdir -p /run
+mount -t tmpfs -o mode=0755 tmpfs /run
+mkdir -p /run/user/0
+chmod 0700 /run/user/0
+
+hostname mp1
+ip link set lo up
+
+# Busybox's small depmod reads an existing .new file instead of rewriting it,
+# so remove both index files before rebuilding the index.
+moddir="/lib/modules/$(uname -r)"
+if [ -d "$moddir" ]; then
+	rm -f "$moddir/modules.dep.bb" "$moddir/modules.dep.bb.new"
+	depmod
+fi
+
+echo "kernel: $(uname -r)"
+echo "harts: $(nproc)"
+echo "memory: $(awk '/^MemTotal:/ { print $2, $3 }' /proc/meminfo)"
+echo "gpu: run 'modprobe ikvf_ghci' to load the GPU driver"
+echo "desktop: run 'keiland' to start Keiland"
