@@ -64,6 +64,10 @@
 #define CUBE_START_AY		(-0.62f)
 #define CUBE_STEP_AX		0.017f
 #define CUBE_STEP_AY		0.025f
+#define TORUS_START_AX		0.75f
+#define TORUS_START_AY		0.40f
+#define TORUS_STEP_AX		0.019f
+#define TORUS_STEP_AY		0.023f
 #define INITIAL_CLEAR_XRGB	0xFF0A0F1FU
 
 /* Scenes selectable on the command line. */
@@ -229,10 +233,8 @@ main(
 	/* Dispatch to the requested scene implementation. */
 	if (opts.scene == SCENE_PATTERN) {
 		run_pattern_scene(&opts);
-	} else if (opts.scene == SCENE_CUBE) {
-		run_gpu_3d_scene(&opts);
 	} else {
-		fail_errno(ENOSYS, "scene %s is not implemented yet", scene_name(opts.scene));
+		run_gpu_3d_scene(&opts);
 	}
 
 	/* Restore the original CRTC configuration and close the DRM device. */
@@ -1556,17 +1558,30 @@ run_gpu_3d_scene(
 		}
 
 		back = 1U - front;
-		angle_x = CUBE_START_AX + (float)frames_done * CUBE_STEP_AX;
-		angle_y = CUBE_START_AY + (float)frames_done * CUBE_STEP_AY;
 
-		/* Build the command stream for this frame's back buffer. */
+		/* Record the active stage before building the per-frame command stream. */
 		snprintf(current_stage, sizeof(current_stage), "%s frame %lu build", name, frames_done);
-		cmd_dwords = gpu_scene_build_cube_cmds(cmds,
-						       GPU_SCENE_MAX_CMD_DWORDS,
-						       &layout,
-						       back,
-						       angle_x,
-						       angle_y);
+
+		/* Compute rotation angles and build commands for cube or torus. */
+		if (opts->scene == SCENE_TORUS) {
+			angle_x = TORUS_START_AX + (float)frames_done * TORUS_STEP_AX;
+			angle_y = TORUS_START_AY + (float)frames_done * TORUS_STEP_AY;
+			cmd_dwords = gpu_scene_build_torus_cmds(cmds,
+								GPU_SCENE_MAX_CMD_DWORDS,
+								&layout,
+								back,
+								angle_x,
+								angle_y);
+		} else {
+			angle_x = CUBE_START_AX + (float)frames_done * CUBE_STEP_AX;
+			angle_y = CUBE_START_AY + (float)frames_done * CUBE_STEP_AY;
+			cmd_dwords = gpu_scene_build_cube_cmds(cmds,
+							       GPU_SCENE_MAX_CMD_DWORDS,
+							       &layout,
+							       back,
+							       angle_x,
+							       angle_y);
+		}
 		if (cmd_dwords == 0U)
 			fail_errno(ENOMEM, "command buffer overflow building frame");
 

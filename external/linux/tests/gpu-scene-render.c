@@ -20,6 +20,9 @@
 #include "gpu-scene-shaders.h"
 
 #define CUBE_HALF_SIZE		0.9f
+#define TORUS_MAJOR_RADIUS	0.92f
+#define TORUS_MINOR_RADIUS	0.36f
+#define PI_FLOAT		3.14159265f
 #define CAMERA_DISTANCE		4.5f
 #define PROJ_NEAR		1.0f
 #define PROJ_FAR		10.0f
@@ -49,9 +52,11 @@ static void cmd_emit_viewport(struct cmd_writer *writer, uint32_t width, uint32_
 static void cmd_emit_scissor(struct cmd_writer *writer, uint32_t width, uint32_t height);
 static void cmd_emit_bind_pipeline(struct cmd_writer *writer, uint64_t pso_va);
 static void cmd_emit_bind_vb0(struct cmd_writer *writer, uint64_t vb_va, uint32_t size_bytes, uint32_t stride_bytes);
+static void cmd_emit_bind_ib_u16(struct cmd_writer *writer, uint64_t ib_va);
 static void cmd_emit_load_const(struct cmd_writer *writer, uint32_t offset_dwords, const uint32_t *data, uint32_t count_dwords);
 static void cmd_emit_begin_rp(struct cmd_writer *writer, const struct gpu_scene_layout *layout, uint32_t target_index);
 static void cmd_emit_draw(struct cmd_writer *writer, uint32_t vertex_count);
+static void cmd_emit_draw_indexed(struct cmd_writer *writer, uint32_t index_count);
 static void cmd_emit_end_rp(struct cmd_writer *writer);
 static void init_pipeline_state(GhciPipelineState *pso, const struct gpu_scene_layout *layout, int enable_depth, int enable_cull);
 static void init_render_pass_desc(GhciRenderPassDesc *rp, const struct gpu_scene_layout *layout, uint32_t target_index);
@@ -59,14 +64,16 @@ static void set_vertex(struct gpu_scene_vertex *vtx, float px, float py, float p
 static void fill_background_vertices(struct gpu_scene_vertex *verts);
 static void write_cube_face(struct gpu_scene_vertex *out, const float corners[4][3], const float normal[3], const float color[3]);
 static void fill_cube_vertices(struct gpu_scene_vertex *verts);
+static void fill_torus_mesh(struct gpu_scene_vertex *verts, uint16_t *indices);
+static uint32_t build_3d_frame_cmds(uint32_t *out_dwords, uint32_t max_dwords, const struct gpu_scene_layout *layout, uint32_t target_index, float angle_x, float angle_y, int use_torus);
 static void build_bg_constants(uint32_t out_const[CONST_COUNT_DWORDS]);
 static void build_3d_constants(uint32_t out_const[CONST_COUNT_DWORDS], float aspect, float angle_x, float angle_y);
 static int abs_diff_int(int a, int b);
 
 /*
  * Populates the static resource buffer with GSI1 shaders, graphics pipeline
- * state objects, render pass descriptors, background quad vertices, and cube
- * mesh vertices.
+ * state objects, render pass descriptors, background quad vertices, cube mesh
+ * vertices, and indexed torus mesh buffers.
  *
  * Returns 0 on success or -1 if the provided resource buffer is too small.
  */
@@ -82,6 +89,8 @@ gpu_scene_fill_resources(
 	GhciRenderPassDesc rp1;
 	struct gpu_scene_vertex bg_verts[GPU_SCENE_BG_VERTICES];
 	struct gpu_scene_vertex cube_verts[GPU_SCENE_CUBE_VERTICES];
+	struct gpu_scene_vertex *torus_verts;
+	uint16_t *torus_indices;
 
 	/* Refuse an undersized resource buffer before touching memory. */
 	if (res_cpu == NULL || layout == NULL || res_bytes < GPU_SCENE_RES_SIZE)
@@ -106,12 +115,16 @@ gpu_scene_fill_resources(
 	memcpy(res_cpu + GPU_SCENE_OFF_RP0, &rp0, sizeof(rp0));
 	memcpy(res_cpu + GPU_SCENE_OFF_RP1, &rp1, sizeof(rp1));
 
-	/* Build static vertex buffers for the background gradient and unit cube. */
+	/* Build static vertex and index buffers for background, cube, and torus. */
 	fill_background_vertices(bg_verts);
 	memcpy(res_cpu + GPU_SCENE_OFF_VB_BG, bg_verts, sizeof(bg_verts));
 
 	fill_cube_vertices(cube_verts);
 	memcpy(res_cpu + GPU_SCENE_OFF_VB_CUBE, cube_verts, sizeof(cube_verts));
+
+	torus_verts = (struct gpu_scene_vertex *)(void *)(res_cpu + GPU_SCENE_OFF_VB_TORUS);
+	torus_indices = (uint16_t *)(void *)(res_cpu + GPU_SCENE_OFF_IB_TORUS);
+	fill_torus_mesh(torus_verts, torus_indices);
 
 	/* Succeeded: all static GPU resources are written into res_cpu. */
 	return 0;
@@ -132,72 +145,41 @@ gpu_scene_build_cube_cmds(
 	float angle_x,
 	float angle_y)
 {
-	struct cmd_writer writer;
-	uint32_t bg_const[CONST_COUNT_DWORDS];
-	uint32_t cube_const[CONST_COUNT_DWORDS];
-	float aspect;
+	uint32_t count;
 
-	/* Reject invalid pointers or target indices. */
-	if (out_dwords == NULL || layout == NULL || target_index > 1U || layout->height == 0)
+	/* Emit the cube command stream using the shared 3D frame builder. */
+	count = build_3d_frame_cmds(out_dwords, max_dwords, layout, target_index, angle_x, angle_y, 0);
+	if (count == 0U)
 		return 0U;
 
-	/* Initialize the command writer over the caller's packet array. */
-	writer.dwords = out_dwords;
-	writer.capacity = max_dwords;
-	writer.count = 0U;
-	writer.overflow = 0;
+	/* Succeeded: return the emitted command dword count. */
+	return count;
+}
 
-	/* Invalidate L2 if the hardware supports it after host memory writes. */
-	if (layout->invalidate_l2) {
-		cmd_emit_barrier(&writer,
-				 GHCI_STAGE_BLT,
-				 GHCI_STAGE_VF | GHCI_STAGE_VS | GHCI_STAGE_FS,
-				 GHCI_BARRIER_FLAG_WAIT_IDLE | GHCI_BARRIER_FLAG_INVAL_L2);
-	}
+/*
+ * Builds one frame's GHCI command stream for the indexed smooth-shaded torus.
+ *
+ * Returns the number of 32-bit command dwords written, or 0 on error or
+ * insufficient output buffer capacity.
+ */
+uint32_t
+gpu_scene_build_torus_cmds(
+	uint32_t *out_dwords,
+	uint32_t max_dwords,
+	const struct gpu_scene_layout *layout,
+	uint32_t target_index,
+	float angle_x,
+	float angle_y)
+{
+	uint32_t count;
 
-	/* Set viewport and scissor to the full target framebuffer. */
-	cmd_emit_viewport(&writer, layout->width, layout->height);
-	cmd_emit_scissor(&writer, layout->width, layout->height);
-
-	/* Begin the render pass, clearing color and depth attachments. */
-	cmd_emit_begin_rp(&writer, layout, target_index);
-
-	/* Draw the dark vertical-gradient background quad without depth writes. */
-	build_bg_constants(bg_const);
-	cmd_emit_bind_pipeline(&writer, layout->res_va + GPU_SCENE_OFF_PSO_BG);
-	cmd_emit_bind_vb0(&writer,
-			  layout->res_va + GPU_SCENE_OFF_VB_BG,
-			  GPU_SCENE_BG_VERTICES * GPU_SCENE_VERTEX_BYTES,
-			  GPU_SCENE_VERTEX_BYTES);
-	cmd_emit_load_const(&writer, 0U, bg_const, CONST_COUNT_DWORDS);
-	cmd_emit_draw(&writer, GPU_SCENE_BG_VERTICES);
-
-	/* Compute per-frame MVP and object-space light constants, then draw the cube. */
-	aspect = (float)layout->width / (float)layout->height;
-	build_3d_constants(cube_const, aspect, angle_x, angle_y);
-	cmd_emit_bind_pipeline(&writer, layout->res_va + GPU_SCENE_OFF_PSO_3D);
-	cmd_emit_bind_vb0(&writer,
-			  layout->res_va + GPU_SCENE_OFF_VB_CUBE,
-			  GPU_SCENE_CUBE_VERTICES * GPU_SCENE_VERTEX_BYTES,
-			  GPU_SCENE_VERTEX_BYTES);
-	cmd_emit_load_const(&writer, 0U, cube_const, CONST_COUNT_DWORDS);
-	cmd_emit_draw(&writer, GPU_SCENE_CUBE_VERTICES);
-
-	/* Close the render pass and flush ROP writes out to memory. */
-	cmd_emit_end_rp(&writer);
-	cmd_emit_barrier(&writer,
-			 GHCI_STAGE_ROP,
-			 GHCI_STAGE_ROP | GHCI_STAGE_BLT,
-			 GHCI_BARRIER_FLAG_WAIT_IDLE |
-			 GHCI_BARRIER_FLAG_FLUSH_L1_DATA |
-			 GHCI_BARRIER_FLAG_FLUSH_L2);
-
-	/* Report overflow as zero dwords written. */
-	if (writer.overflow)
+	/* Emit the indexed torus command stream using the shared 3D frame builder. */
+	count = build_3d_frame_cmds(out_dwords, max_dwords, layout, target_index, angle_x, angle_y, 1);
+	if (count == 0U)
 		return 0U;
 
-	/* Succeeded: return the number of emitted command dwords. */
-	return writer.count;
+	/* Succeeded: return the emitted command dword count. */
+	return count;
 }
 
 /*
@@ -223,6 +205,9 @@ gpu_scene_count_3d_foreground(
 	int got_r;
 	int got_g;
 	int got_b;
+	int diff_r;
+	int diff_g;
+	int diff_b;
 
 	count = 0;
 
@@ -238,14 +223,20 @@ gpu_scene_count_3d_foreground(
 		exp_b = (int)((GPU_SCENE_BG_TOP_B + (GPU_SCENE_BG_BOT_B - GPU_SCENE_BG_TOP_B) * t) * 255.0f + 0.5f);
 		row = (const uint32_t *)(const void *)(pixels + (size_t)y * pitch);
 
+		/* Scan each pixel in the row and count clear deviations from background. */
 		for (x = 0; x < width; x++) {
 			px = row[x];
 			got_r = (int)((px >> 16) & 0xFFU);
 			got_g = (int)((px >> 8) & 0xFFU);
 			got_b = (int)(px & 0xFFU);
-			if (abs_diff_int(got_r, exp_r) > BG_DIFF_THRESHOLD ||
-			    abs_diff_int(got_g, exp_g) > BG_DIFF_THRESHOLD ||
-			    abs_diff_int(got_b, exp_b) > BG_DIFF_THRESHOLD) {
+			diff_r = abs_diff_int(got_r, exp_r);
+			diff_g = abs_diff_int(got_g, exp_g);
+			diff_b = abs_diff_int(got_b, exp_b);
+
+			/* Count any pixel whose RGB differs beyond the gradient tolerance. */
+			if (diff_r > BG_DIFF_THRESHOLD ||
+			    diff_g > BG_DIFF_THRESHOLD ||
+			    diff_b > BG_DIFF_THRESHOLD) {
 				count++;
 			}
 		}
@@ -376,6 +367,23 @@ cmd_emit_bind_vb0(
 	cmd_append(writer, pkt, 6U);
 }
 
+/* Emits a GHCI CMD_BIND_INDEX_BUFFER packet for 16-bit indices. */
+static void
+cmd_emit_bind_ib_u16(
+	struct cmd_writer *writer,
+	uint64_t ib_va)
+{
+	GhciCmdBindIndexBuffer pkt;
+
+	memset(&pkt, 0, sizeof(pkt));
+	pkt.header = GHCI_MAKE_HEADER(GHCI_CMD_BIND_INDEX_BUFFER, 4U, 0U);
+	pkt.buffer_va_lo = (uint32_t)ib_va;
+	pkt.buffer_va_hi = (uint32_t)(ib_va >> 32);
+	pkt.index_type = 0U;
+	pkt.reserved = 0U;
+	cmd_append(writer, &pkt, 4U);
+}
+
 /* Emits a GHCI CMD_LOAD_CONST packet writing dwords into the constant bank. */
 static void
 cmd_emit_load_const(
@@ -405,8 +413,11 @@ cmd_emit_begin_rp(
 	uint64_t rp_va;
 	uint32_t clear_flags;
 
+	/* Select the target render pass descriptor and clear flags. */
 	rp_va = layout->res_va + (target_index == 0U ? GPU_SCENE_OFF_RP0 : GPU_SCENE_OFF_RP1);
 	clear_flags = (1U << 0);
+
+	/* Clear depth and stencil as well whenever a depth format is active. */
 	if (layout->depth_format != 0)
 		clear_flags |= (1U << 8) | (1U << 9);
 
@@ -439,6 +450,24 @@ cmd_emit_draw(
 	pkt.first_vertex = 0U;
 	pkt.first_instance = 0U;
 	cmd_append(writer, &pkt, 5U);
+}
+
+/* Emits an indexed GHCI CMD_DRAW_INDEXED packet. */
+static void
+cmd_emit_draw_indexed(
+	struct cmd_writer *writer,
+	uint32_t index_count)
+{
+	GhciCmdDrawIndexed pkt;
+
+	memset(&pkt, 0, sizeof(pkt));
+	pkt.header = GHCI_MAKE_HEADER(GHCI_CMD_DRAW_INDEXED, 6U, 0U);
+	pkt.index_count = index_count;
+	pkt.instance_count = 1U;
+	pkt.first_index = 0U;
+	pkt.vertex_offset = 0;
+	pkt.first_instance = 0U;
+	cmd_append(writer, &pkt, 6U);
 }
 
 /* Emits a GHCI CMD_END_RENDER_PASS packet. */
@@ -670,6 +699,183 @@ fill_cube_vertices(
 	write_cube_face(&verts[18], neg_x, n_nx, c_nx);
 	write_cube_face(&verts[24], pos_y, n_py, c_py);
 	write_cube_face(&verts[30], neg_y, n_ny, c_ny);
+}
+
+/* Generates the smooth-normal parametric torus vertex and uint16 index buffers. */
+static void
+fill_torus_mesh(
+	struct gpu_scene_vertex *verts,
+	uint16_t *indices)
+{
+	uint32_t i;
+	uint32_t j;
+	uint32_t i1;
+	uint32_t j1;
+	uint32_t vidx;
+	uint32_t iidx;
+	uint16_t v00;
+	uint16_t v10;
+	uint16_t v11;
+	uint16_t v01;
+	float theta;
+	float phi;
+	float ct;
+	float st;
+	float cp;
+	float sp;
+	float radial;
+	float px;
+	float py;
+	float pz;
+	float nx;
+	float ny;
+	float nz;
+	float cr;
+	float cg;
+	float cb;
+
+	/* Compute 512 vertices with analytical outward unit normals and smooth hue. */
+	vidx = 0U;
+	for (i = 0; i < GPU_SCENE_TORUS_MAJOR_SEG; i++) {
+		theta = (2.0f * PI_FLOAT * (float)i) / (float)GPU_SCENE_TORUS_MAJOR_SEG;
+		ct = cosf(theta);
+		st = sinf(theta);
+		cr = 0.56f + 0.36f * cosf(theta);
+		cg = 0.54f + 0.36f * cosf(theta - 2.0943951f);
+		cb = 0.58f + 0.36f * cosf(theta - 4.1887902f);
+
+		/* Populate every minor ring vertex at this major angle. */
+		for (j = 0; j < GPU_SCENE_TORUS_MINOR_SEG; j++) {
+			phi = (2.0f * PI_FLOAT * (float)j) / (float)GPU_SCENE_TORUS_MINOR_SEG;
+			cp = cosf(phi);
+			sp = sinf(phi);
+
+			radial = TORUS_MAJOR_RADIUS + TORUS_MINOR_RADIUS * cp;
+			px = radial * ct;
+			py = radial * st;
+			pz = TORUS_MINOR_RADIUS * sp;
+
+			nx = cp * ct;
+			ny = cp * st;
+			nz = sp;
+
+			set_vertex(&verts[vidx], px, py, pz, 1.0f, nx, ny, nz, cr, cg, cb);
+			vidx++;
+		}
+	}
+
+	/* Emit two outward-facing CCW triangles per (major, minor) surface quad. */
+	iidx = 0U;
+	for (i = 0; i < GPU_SCENE_TORUS_MAJOR_SEG; i++) {
+		i1 = (i + 1U) % GPU_SCENE_TORUS_MAJOR_SEG;
+
+		/* Emit two CCW triangles for each quad around the minor ring. */
+		for (j = 0; j < GPU_SCENE_TORUS_MINOR_SEG; j++) {
+			j1 = (j + 1U) % GPU_SCENE_TORUS_MINOR_SEG;
+			v00 = (uint16_t)(i * GPU_SCENE_TORUS_MINOR_SEG + j);
+			v10 = (uint16_t)(i1 * GPU_SCENE_TORUS_MINOR_SEG + j);
+			v11 = (uint16_t)(i1 * GPU_SCENE_TORUS_MINOR_SEG + j1);
+			v01 = (uint16_t)(i * GPU_SCENE_TORUS_MINOR_SEG + j1);
+
+			indices[iidx + 0U] = v00;
+			indices[iidx + 1U] = v10;
+			indices[iidx + 2U] = v11;
+			indices[iidx + 3U] = v00;
+			indices[iidx + 4U] = v11;
+			indices[iidx + 5U] = v01;
+			iidx += 6U;
+		}
+	}
+}
+
+/* Emits one complete 3D frame (clear, gradient background, cube or torus, barrier). */
+static uint32_t
+build_3d_frame_cmds(
+	uint32_t *out_dwords,
+	uint32_t max_dwords,
+	const struct gpu_scene_layout *layout,
+	uint32_t target_index,
+	float angle_x,
+	float angle_y,
+	int use_torus)
+{
+	struct cmd_writer writer;
+	uint32_t bg_const[CONST_COUNT_DWORDS];
+	uint32_t mesh_const[CONST_COUNT_DWORDS];
+	float aspect;
+
+	/* Reject invalid pointers or target indices. */
+	if (out_dwords == NULL || layout == NULL || target_index > 1U || layout->height == 0)
+		return 0U;
+
+	/* Initialize the command writer over the caller's packet array. */
+	writer.dwords = out_dwords;
+	writer.capacity = max_dwords;
+	writer.count = 0U;
+	writer.overflow = 0;
+
+	/* Invalidate L2 if the hardware supports it after host memory writes. */
+	if (layout->invalidate_l2) {
+		cmd_emit_barrier(&writer,
+				 GHCI_STAGE_BLT,
+				 GHCI_STAGE_VF | GHCI_STAGE_VS | GHCI_STAGE_FS,
+				 GHCI_BARRIER_FLAG_WAIT_IDLE | GHCI_BARRIER_FLAG_INVAL_L2);
+	}
+
+	/* Set viewport and scissor to the full target framebuffer. */
+	cmd_emit_viewport(&writer, layout->width, layout->height);
+	cmd_emit_scissor(&writer, layout->width, layout->height);
+
+	/* Begin the render pass, clearing color and depth attachments. */
+	cmd_emit_begin_rp(&writer, layout, target_index);
+
+	/* Draw the dark vertical-gradient background quad without depth writes. */
+	build_bg_constants(bg_const);
+	cmd_emit_bind_pipeline(&writer, layout->res_va + GPU_SCENE_OFF_PSO_BG);
+	cmd_emit_bind_vb0(&writer,
+			  layout->res_va + GPU_SCENE_OFF_VB_BG,
+			  GPU_SCENE_BG_VERTICES * GPU_SCENE_VERTEX_BYTES,
+			  GPU_SCENE_VERTEX_BYTES);
+	cmd_emit_load_const(&writer, 0U, bg_const, CONST_COUNT_DWORDS);
+	cmd_emit_draw(&writer, GPU_SCENE_BG_VERTICES);
+
+	/* Compute per-frame MVP and object-space light constants for the 3D mesh. */
+	aspect = (float)layout->width / (float)layout->height;
+	build_3d_constants(mesh_const, aspect, angle_x, angle_y);
+	cmd_emit_bind_pipeline(&writer, layout->res_va + GPU_SCENE_OFF_PSO_3D);
+	cmd_emit_load_const(&writer, 0U, mesh_const, CONST_COUNT_DWORDS);
+
+	/* Bind either the indexed torus or non-indexed cube and issue the draw. */
+	if (use_torus) {
+		cmd_emit_bind_vb0(&writer,
+				  layout->res_va + GPU_SCENE_OFF_VB_TORUS,
+				  GPU_SCENE_TORUS_VERTICES * GPU_SCENE_VERTEX_BYTES,
+				  GPU_SCENE_VERTEX_BYTES);
+		cmd_emit_bind_ib_u16(&writer, layout->res_va + GPU_SCENE_OFF_IB_TORUS);
+		cmd_emit_draw_indexed(&writer, GPU_SCENE_TORUS_INDICES);
+	} else {
+		cmd_emit_bind_vb0(&writer,
+				  layout->res_va + GPU_SCENE_OFF_VB_CUBE,
+				  GPU_SCENE_CUBE_VERTICES * GPU_SCENE_VERTEX_BYTES,
+				  GPU_SCENE_VERTEX_BYTES);
+		cmd_emit_draw(&writer, GPU_SCENE_CUBE_VERTICES);
+	}
+
+	/* Close the render pass and flush ROP writes out to memory. */
+	cmd_emit_end_rp(&writer);
+	cmd_emit_barrier(&writer,
+			 GHCI_STAGE_ROP,
+			 GHCI_STAGE_ROP | GHCI_STAGE_BLT,
+			 GHCI_BARRIER_FLAG_WAIT_IDLE |
+			 GHCI_BARRIER_FLAG_FLUSH_L1_DATA |
+			 GHCI_BARRIER_FLAG_FLUSH_L2);
+
+	/* Report overflow as zero dwords written. */
+	if (writer.overflow)
+		return 0U;
+
+	/* Succeeded: return the number of emitted command dwords. */
+	return writer.count;
 }
 
 /* Fills constant bank values for an unlit clip-space background quad draw. */

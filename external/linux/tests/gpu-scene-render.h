@@ -39,6 +39,10 @@
 #define GPU_SCENE_VERTEX_BYTES		48U
 #define GPU_SCENE_BG_VERTICES		6U
 #define GPU_SCENE_CUBE_VERTICES		36U
+#define GPU_SCENE_TORUS_MAJOR_SEG	32U
+#define GPU_SCENE_TORUS_MINOR_SEG	16U
+#define GPU_SCENE_TORUS_VERTICES	(GPU_SCENE_TORUS_MAJOR_SEG * GPU_SCENE_TORUS_MINOR_SEG)
+#define GPU_SCENE_TORUS_INDICES		(GPU_SCENE_TORUS_MAJOR_SEG * GPU_SCENE_TORUS_MINOR_SEG * 6U)
 
 /* Maximum command dwords emitted for a single 3D frame. */
 #define GPU_SCENE_MAX_CMD_DWORDS	256U
@@ -86,6 +90,7 @@ struct gpu_scene_vertex {
 
 int gpu_scene_fill_resources(uint8_t *res_cpu, size_t res_bytes, const struct gpu_scene_layout *layout);
 uint32_t gpu_scene_build_cube_cmds(uint32_t *out_dwords, uint32_t max_dwords, const struct gpu_scene_layout *layout, uint32_t target_index, float angle_x, float angle_y);
+uint32_t gpu_scene_build_torus_cmds(uint32_t *out_dwords, uint32_t max_dwords, const struct gpu_scene_layout *layout, uint32_t target_index, float angle_x, float angle_y);
 uint64_t gpu_scene_count_3d_foreground(const uint8_t *pixels, uint32_t width, uint32_t height, uint32_t pitch);
 
 #endif /* GPU_SCENE_RENDER_H */
