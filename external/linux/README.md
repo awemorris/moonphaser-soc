@@ -50,7 +50,8 @@ make -C external/linux -j4 check   # the same, then the tests on the host
 | `rootfs-ext4` | `rootfs.ext4`, the root file system for the card |
 | `card-ext4` | `card-ext4.img`, the card with that root file system |
 
-With `GPU=1` the kernel is in `linux-gpu/`, not in `linux/` (see
+With `GPU=1` the kernel is in `linux-gpu/`, not in `linux/`; with
+`VENDOR_GPU=1` the kernel is in `linux-vendor-gpu/` (see
 [The GPU](#the-gpu)).
 
 `OUT=DIR` puts the outputs in another directory; a relative `DIR`, or a
@@ -175,6 +176,14 @@ buffers.  `gpu.config` also turns on the DRM framebuffer console, virtual
 terminals, the 8x16 console font and the boot logo so kernel messages and a
 console appear on the display.  Give `GPU=1` to every target of that build:
 `card`, `card-ext4`, `check`, `source-bundle` and `check-source-bundle`.
+
+For the out-of-tree vendor GPU modules (`ikvf.ko` and `ikvf_ghci.ko`), pass
+`VENDOR_GPU=1` instead of `GPU=1` (`GPU=1` and `VENDOR_GPU=1` cannot be set
+together).  `VENDOR_GPU=1` requires no `GHCI_SOURCE=`, merges
+`linux-patches/vendor-gpu.config` (256 MiB CMA, `SYNC_FILE`/`DMA_SHARED_BUFFER`,
+`PREEMPT_LAZY`, `VMAP_STACK`, stack usage checks, `VT`, `INPUT_EVDEV`, no DRM),
+turns on `/soc/gpu@20000000` in the card device tree, and builds the kernel in
+`build/linux/linux-vendor-gpu/` with UART console only.
 
 The root file systems of `GPU=1` have `/bin/gpu-check` (`tests/gpu-check.c`),
 which tries the render node, `/dev/dri/renderD128`, without any library:
