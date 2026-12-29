@@ -154,8 +154,11 @@ RT_SOURCES := $(addprefix $(ZEDBSD)/src/libc/,softfloat.c softfloat128.c \
 CC_MP1 := $(OUTDIR)/bin/mp1-linux-cc
 SAMPLE := $(OUTDIR)/sample/sample
 GPU_CHECK := $(OUTDIR)/sample/gpu-check
+GPU_SCENE := $(OUTDIR)/sample/gpu-scene
+GPU_SCENE_REF_TEST := $(OUTDIR)/tests/test-gpu-scene-ref
 ifeq ($(GPU),1)
-GPU_PROGRAMS := $(GPU_CHECK)
+GPU_PROGRAMS := $(GPU_CHECK) $(GPU_SCENE)
+GPU_HOST_TESTS := $(GPU_SCENE_REF_TEST)
 endif
 UNALIGNED := $(OUTDIR)/sample/unaligned
 SWITCH := $(OUTDIR)/sample/switch
@@ -210,7 +213,11 @@ CARD_DIR := $(OUTDIR)/card
 CARD_TOOL := $(ROOT)/fw/mp1-bootloader/tools/mp1-card.py
 STAGE_TOOL := $(ROOT)/fw/mp1-bootloader/tools/mp1-stage.py
 # The arguments of the kernel, name=value only: the loader takes no other.
+ifeq ($(GPU),1)
+CMDLINE ?= console=tty0 console=ttyS0,115200 earlycon=sbi rdinit=/init panic=10
+else
 CMDLINE ?= console=ttyS0,115200 earlycon=sbi rdinit=/init panic=10
+endif
 export CARD_CMDLINE = $(CMDLINE)
 CARD_BASE_ARGS = --stage1 $(FW_OUT)/stage1.bin --stage2 $(FW_OUT)/stage2.bin --sbi $(FW_OUT)/sbi.bin \
 	--dtb $(CARD_DIR)/mp1.dtb --kernel $(IMAGE) --kernel-name Image
@@ -234,7 +241,11 @@ ifneq ($(words x$(CARD_EXT4)x),1)
 $(error CARD_EXT4 must be one path without spaces)
 endif
 CARD_EXT4_PATH := $(abspath $(CARD_EXT4))
+ifeq ($(GPU),1)
+CMDLINE_EXT4 ?= console=tty0 console=ttyS0,115200 earlycon=sbi root=/dev/mmcblk0p2 rootfstype=ext4 rootwait=30 panic=10
+else
 CMDLINE_EXT4 ?= console=ttyS0,115200 earlycon=sbi root=/dev/mmcblk0p2 rootfstype=ext4 rootwait=30 panic=10
+endif
 export CARD_CMDLINE_EXT4 = $(CMDLINE_EXT4)
 CARD_EXT4_ARGS = $(CARD_BASE_ARGS) --config $(CARD_DIR)/zedbsd-ext4.cfg \
 	--partition linux-root,linux,$(ROOTFS_EXT4)
@@ -504,7 +515,8 @@ $(ROOTFS_DIR)/.inputs: FORCE $(BB_BUILT) $(SAMPLE) $(GPU_PROGRAMS) $(GEN_INIT_CP
 	@mkdir -p $(@D)
 	@{ $(CPIO_LIST) $(LINUX_DIR)/rootfs/init $(BUSYBOX) $(BB_OBJ)/busybox.links $(SAMPLE) \
 		$(LINUX_DIR)/rootfs/udhcpc.script $(ROOTFS_LICENSES) && \
-		$(if $(GPU_PROGRAMS),echo 'file /bin/gpu-check $(GPU_CHECK) 0755 0 0',:); } > $(@D)/list.new
+		$(if $(GPU_PROGRAMS),echo 'file /bin/gpu-check $(GPU_CHECK) 0755 0 0' && \
+		echo 'file /bin/gpu-scene $(GPU_SCENE) 0755 0 0',:); } > $(@D)/list.new
 	@$(call keep,$(@D)/list)
 	@{ sha256sum < $(@D)/list; awk '$$1 == "file" { print $$3 }' $(@D)/list | xargs sha256sum; \
 		sha256sum < $(GEN_INIT_CPIO); git -C $(LINUX_DIR)/linux log -1 --format=%ct; } > $@.new
@@ -629,6 +641,31 @@ $(GPU_CHECK): $(LINUX_DIR)/tests/gpu-check.c $(CC_MP1) $(HDRS)/.installed $(GPU_
 	$(CC_MP1) -O2 -Wall -Wextra -Werror -idirafter $(HDRS)/include -idirafter $(HDRS)/include/drm \
 		-I$(GHCI_DRIVER)/include/uapi/drm -I$(GHCI_SRC)/include $< -o $@
 
+# The KMS and 3D scene program: uses the DRM uapi headers and the GHCI headers
+# without libdrm.
+$(GPU_SCENE).inputs: FORCE
+	@mkdir -p $(@D)
+	@{ echo '$(GHCI_SRC)'; cat $(GHCI_DRIVER)/include/uapi/drm/ghci_drm.h $(GHCI_SRC)/include/ghci_cmd.h | \
+		sha256sum; } > $@.new
+	@$(call keep,$@)
+
+$(GPU_SCENE): $(LINUX_DIR)/tests/gpu-scene.c $(LINUX_DIR)/tests/gpu-scene-render.c \
+		$(LINUX_DIR)/tests/gpu-scene-render.h $(LINUX_DIR)/tests/gpu-scene-edit.c \
+		$(LINUX_DIR)/tests/gpu-scene-edit.h $(LINUX_DIR)/tests/gpu-scene-ref.c \
+		$(LINUX_DIR)/tests/gpu-scene-ref.h $(LINUX_DIR)/tests/gpu-scene-shaders.h \
+		$(CC_MP1) $(HDRS)/.installed $(GPU_SCENE).inputs
+	@mkdir -p $(@D)
+	$(CC_MP1) -O2 -Wall -Wextra -Werror -idirafter $(HDRS)/include -idirafter $(HDRS)/include/drm \
+		-I$(GHCI_DRIVER)/include/uapi/drm -I$(GHCI_SRC)/include \
+		$(LINUX_DIR)/tests/gpu-scene.c $(LINUX_DIR)/tests/gpu-scene-render.c \
+		$(LINUX_DIR)/tests/gpu-scene-edit.c $(LINUX_DIR)/tests/gpu-scene-ref.c -lm -o $@
+
+$(GPU_SCENE_REF_TEST): $(LINUX_DIR)/tests/test-gpu-scene-ref.c $(LINUX_DIR)/tests/gpu-scene-ref.c \
+		$(LINUX_DIR)/tests/gpu-scene-ref.h
+	@mkdir -p $(@D)
+	$(HOSTCC) -O2 -Wall -Wextra -Werror -I$(LINUX_DIR)/tests \
+		$(LINUX_DIR)/tests/test-gpu-scene-ref.c $(LINUX_DIR)/tests/gpu-scene-ref.c -lm -o $@
+
 # The last line fails on a warning of the builds above, and on a missing log.
 $(UNALIGNED) $(SWITCH): $(OUTDIR)/sample/%: $(LINUX_DIR)/tests/qemu/%.c $(CC_MP1)
 	@mkdir -p $(@D)
@@ -645,12 +682,14 @@ qemu-check: fw qemu-kernel rootfs $(UNALIGNED) $(SWITCH) $(COMPRESSED)
 		--compressed $(COMPRESSED) --unaligned $(UNALIGNED) --switch $(SWITCH)
 
 # The build of busybox warns in its own sources, so its log is not looked at.
-check: kernel runtime $(SAMPLE) $(UNALIGNED) $(SWITCH) $(GPU_PROGRAMS) busybox rootfs card card-ext4
+check: kernel runtime $(SAMPLE) $(UNALIGNED) $(SWITCH) $(GPU_PROGRAMS) $(GPU_HOST_TESTS) busybox rootfs card card-ext4
 	$(LINUX_DIR)/tests/test-sources.sh $(OUTDIR)/tests
-	PYTHON=$(PYTHON) $(LINUX_DIR)/tests/test-checks.sh $(OUTDIR)/tests $(CROSS) $(KERNEL_CONFIG) $(KOBJ)/.config
+	PYTHON=$(PYTHON) GPU=$(GPU) HOSTCC="$(HOSTCC)" GHCI_SRC="$(GHCI_SRC)" \
+		$(LINUX_DIR)/tests/test-checks.sh $(OUTDIR)/tests $(CROSS) $(KERNEL_CONFIG) $(KOBJ)/.config
 	$(LINUX_DIR)/check-config.sh $(KERNEL_CONFIG) $(KOBJ)/.config
 	$(PYTHON) $(LINUX_DIR)/tests/test-alias.py --tree $(KSRC) --autoconf $(KOBJ)/include/generated/autoconf.h \
 		--work $(OUTDIR)/tests --cc $(HOSTCC)
+	$(if $(GPU_HOST_TESTS),$(GPU_SCENE_REF_TEST))
 	$(PYTHON) $(NO_COMPRESSED) $(addprefix --data ,$(VMLINUX_DATA)) $(KOBJ)/vmlinux
 	$(CHECK_OBJECTS) --tree $(KOBJ) $(addprefix --section ,$(VMLINUX_DATA))
 	$(PYTHON) $(NO_COMPRESSED) $(KOBJ)/arch/riscv/kernel/vdso/vdso.so $(SAMPLE) $(UNALIGNED) $(SWITCH) $(BUSYBOX) \

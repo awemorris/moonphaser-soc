@@ -1,0 +1,50 @@
+# Moonphaser SoC
+# Copyright (C) 2026 Awe Morris
+#
+# SPDX-License-Identifier: Zlib
+#
+# Nearest-sampled textured-cube fragment shader for gpu-scene (GSI1 scalar FP32, <= 32 registers).
+#
+# Inputs:
+#   r0, r1, r2  perspective-corrected barycentric weights (b0, b1, b2)
+#   varying 0   interpolated (u, v, light, 1.0) in PT words 4..7 (lda 16..30)
+#
+# Exports:
+#   256..259    color attachment 0 (R, G, B, A)
+
+# Interpolate U without saturation (varying word 0 -> PT word 4 -> lda 16, 17, 18)
+lda     r8, 16
+lda     r9, 17
+lda     r10, 18
+fmul.s  r12, r8, r0
+fmadd.s r12, r9, r1, r12
+fmadd.s r12, r10, r2, r12
+
+# Interpolate V without saturation (varying word 1 -> PT word 5 -> lda 20, 21, 22)
+lda     r8, 20
+lda     r9, 21
+lda     r10, 22
+fmul.s  r13, r8, r0
+fmadd.s r13, r9, r1, r13
+fmadd.s r13, r10, r2, r13
+
+# Interpolate lighting factor (varying word 2 -> PT word 6 -> lda 24, 25, 26)
+lda         r8, 24
+lda         r9, 25
+lda         r10, 26
+fmul.s      r14, r8, r0
+fmadd.s     r14, r9, r1, r14
+fmadd.s.sat r14, r10, r2, r14
+
+# Sample texture 0 with sampler 0 at explicit LOD 0 using nearest filtering
+texl    r16, r12, zero, 0
+
+# Modulate sampled RGB by face brightness and export RGBA to color attachment 0
+fmul.s.sat  r20, r16, r14
+exp         r20, 256
+fmul.s.sat  r21, r17, r14
+exp         r21, 257
+fmul.s.sat  r22, r18, r14
+exp         r22, 258
+exp         r19, 259
+end

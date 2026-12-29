@@ -14,8 +14,8 @@ first.  The .gitignore there keeps them out of the tree's state.
  drivers/gpu/drm/Kconfig         |  2 ++
  drivers/gpu/drm/Makefile        |  1 +
  drivers/gpu/drm/ghci/.gitignore |  6 ++++++
- drivers/gpu/drm/ghci/Kconfig    | 17 +++++++++++++++++
- 4 files changed, 26 insertions(+)
+ drivers/gpu/drm/ghci/Kconfig    | 21 +++++++++++++++++++++
+ 4 files changed, 30 insertions(+)
  create mode 100644 drivers/gpu/drm/ghci/.gitignore
  create mode 100644 drivers/gpu/drm/ghci/Kconfig
 
@@ -58,19 +58,23 @@ index 000000000..81d0f3560
 +!Kconfig
 diff --git a/drivers/gpu/drm/ghci/Kconfig b/drivers/gpu/drm/ghci/Kconfig
 new file mode 100644
-index 000000000..2dc98e685
+index 000000000..4c36076d1
 --- /dev/null
 +++ b/drivers/gpu/drm/ghci/Kconfig
-@@ -0,0 +1,17 @@
+@@ -0,0 +1,21 @@
 +# SPDX-License-Identifier: GPL-2.0-only
 +
 +config DRM_GHCI
 +	tristate "GHCI GPUs"
 +	depends on DRM && MMU && (PCI || OF)
++	select DRM_CLIENT_SELECTION
++	select DRM_DISPLAY_HDMI_HELPER
++	select DRM_DISPLAY_HELPER
 +	select DRM_EXEC
 +	select DRM_GEM_SHMEM_HELPER
 +	select DRM_KMS_HELPER
 +	select DRM_SCHED
++	select DRM_TTM_HELPER
 +	select MFD_SYSCON if OF
 +	help
 +	  This is the DRM driver for GPUs with the GHCI 1.0 or 1.1

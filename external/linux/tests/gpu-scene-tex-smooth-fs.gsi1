@@ -1,0 +1,112 @@
+# Moonphaser SoC
+# Copyright (C) 2026 Awe Morris
+#
+# SPDX-License-Identifier: Zlib
+#
+# Textured-cube fragment shader performing interpolation of four texels in the
+# shader via integer texf lookups (GSI1 scalar FP32, <= 32 registers).
+#
+# Inputs:
+#   r0, r1, r2  perspective-corrected barycentric weights (b0, b1, b2)
+#   varying 0   interpolated (u, v, light, 1.0) in PT words 4..7 (lda 16..30)
+#
+# Exports:
+#   256..259    color attachment 0 (R, G, B, A)
+
+# Interpolate U without saturation (varying word 0 -> PT word 4 -> lda 16, 17, 18)
+lda     r8, 16
+lda     r9, 17
+lda     r10, 18
+fmul.s  r12, r8, r0
+fmadd.s r12, r9, r1, r12
+fmadd.s r12, r10, r2, r12
+
+# Interpolate V without saturation (varying word 1 -> PT word 5 -> lda 20, 21, 22)
+lda     r8, 20
+lda     r9, 21
+lda     r10, 22
+fmul.s  r13, r8, r0
+fmadd.s r13, r9, r1, r13
+fmadd.s r13, r10, r2, r13
+
+# Interpolate lighting factor (varying word 2 -> PT word 6 -> lda 24, 25, 26)
+lda         r8, 24
+lda         r9, 25
+lda         r10, 26
+fmul.s      r14, r8, r0
+fmadd.s     r14, r9, r1, r14
+fmadd.s.sat r14, r10, r2, r14
+
+# Map normalized (u, v) to texel-center space: su = u * 64 - 0.5, sv = v * 64 - 0.5
+movi    r7, 0x42800000
+fmadd.s r12, r12, r7, -half
+fmadd.s r13, r13, r7, -half
+
+# Fractional interpolation weights: wu = fract(su), wv = fract(sv)
+fract   r10, r12
+fract   r11, r13
+
+# Compute integer neighbor coordinates floor(s) and floor(s) + 1, clamped to 0..63
+addi        r7, zero, 63
+fcvt.w.s    r0, r12, rdn
+fcvt.w.s    r1, r13, rdn
+addi        r2, r0, 1
+addi        r5, r1, 1
+
+max     r0, r0, zero
+min     r0, r0, r7
+max     r1, r1, zero
+min     r1, r1, r7
+max     r2, r2, zero
+min     r2, r2, r7
+max     r5, r5, zero
+min     r5, r5, r7
+
+# Arrange four integer coordinate pairs: (x0,y0)=r0..1, (x1,y0)=r2..3, (x0,y1)=r4..5, (x1,y1)=r6..7
+addi    r3, r1, 0
+addi    r4, r0, 0
+addi    r6, r2, 0
+addi    r7, r5, 0
+
+# Fetch top row texels (x0, y0) and (x1, y0) at mip level 0
+texf    r16, r0, zero, 0
+texf    r20, r2, zero, 0
+
+# Horizontal interpolation of top row into (r12, r13, r15)
+fsub.s  r8, r20, r16
+fmadd.s r12, r8, r10, r16
+fsub.s  r8, r21, r17
+fmadd.s r13, r8, r10, r17
+fsub.s  r8, r22, r18
+fmadd.s r15, r8, r10, r18
+
+# Fetch bottom row texels (x0, y1) and (x1, y1) at mip level 0
+texf    r16, r4, zero, 0
+texf    r20, r6, zero, 0
+
+# Horizontal interpolation of bottom row into (r16, r17, r18); r19 retains alpha 1.0
+fsub.s  r8, r20, r16
+fmadd.s r16, r8, r10, r16
+fsub.s  r8, r21, r17
+fmadd.s r17, r8, r10, r17
+fsub.s  r8, r22, r18
+fmadd.s r18, r8, r10, r18
+
+# Vertical interpolation, lighting modulation, and RGBA export
+fsub.s      r8, r16, r12
+fmadd.s     r12, r8, r11, r12
+fmul.s.sat  r12, r12, r14
+exp         r12, 256
+
+fsub.s      r8, r17, r13
+fmadd.s     r13, r8, r11, r13
+fmul.s.sat  r13, r13, r14
+exp         r13, 257
+
+fsub.s      r8, r18, r15
+fmadd.s     r15, r8, r11, r15
+fmul.s.sat  r15, r15, r14
+exp         r15, 258
+
+exp         r19, 259
+end

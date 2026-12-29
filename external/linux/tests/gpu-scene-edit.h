@@ -1,0 +1,96 @@
+/*
+ * Moonphaser SoC
+ * Copyright (C) 2026 Awe Morris
+ *
+ * SPDX-License-Identifier: Zlib
+ */
+
+/*
+ * DRM-independent GHCI packet and resource editor for gpu-scene variants,
+ * background capture, and GPU timestamp instrumentation.
+ *
+ * Rewrites command streams produced by gpu-scene-render.c without altering
+ * those builders, and saves/restores mutable render-pass and pipeline-state
+ * fields in the static resource buffer while the GPU is idle.
+ */
+
+#ifndef GPU_SCENE_EDIT_H
+#define GPU_SCENE_EDIT_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include "gpu-scene-render.h"
+
+/* Profiling and rendering variants derived from a standard 3D frame stream. */
+enum gpu_scene_variant {
+	GPU_SCENE_VARIANT_FULL = 0,
+	GPU_SCENE_VARIANT_CLEARS,
+	GPU_SCENE_VARIANT_BACKGROUND,
+	GPU_SCENE_VARIANT_OBJECT,
+	GPU_SCENE_VARIANT_NO_COLOR_CLEAR,
+	GPU_SCENE_VARIANT_NO_DEPTH,
+	GPU_SCENE_VARIANT_COPY_BACKGROUND,
+	GPU_SCENE_VARIANT_COPY_NO_DEPTH,
+	GPU_SCENE_VARIANT_COPY_OBJECT,
+	GPU_SCENE_VARIANT_COPY_OBJECT_NO_DEPTH,
+	GPU_SCENE_VARIANT_COUNT
+};
+
+/* Ordered indices of the five BOTTOM timestamps emitted around one frame. */
+enum gpu_scene_timestamp_slot {
+	GPU_SCENE_TS_START = 0,
+	GPU_SCENE_TS_CLEARS,
+	GPU_SCENE_TS_BACKGROUND,
+	GPU_SCENE_TS_OBJECT,
+	GPU_SCENE_TS_FLUSH
+};
+
+/*
+ * Parameters controlling how one frame's command packets are edited.
+ *
+ * Callers set variant, populate full-buffer copy fields for COPY_BACKGROUND
+ * and COPY_NO_DEPTH, populate color_pitch and copy/render rects for
+ * COPY_OBJECT and COPY_OBJECT_NO_DEPTH, and supply an 8-byte aligned
+ * timestamp base address and stride when write_timestamps is nonzero.
+ */
+struct gpu_scene_edit_params {
+	enum gpu_scene_variant variant;
+	uint64_t bg_src_va;
+	uint64_t color_dst_va;
+	uint32_t copy_bytes;
+	int write_timestamps;
+	uint64_t ts_base_va;
+	uint32_t ts_stride_bytes;
+	uint32_t color_pitch;
+	struct gpu_scene_rect copy_rect;
+	struct gpu_scene_rect render_rect;
+};
+
+/*
+ * Saved copy of render-pass attachment ops and PSO depth-stencil words from
+ * the static resource buffer.
+ *
+ * Captured before editing descriptors for a variant while the GPU is idle and
+ * written back unchanged once the variant finishes.
+ */
+struct gpu_scene_res_saved {
+	uint8_t rp0_color_ops;
+	uint8_t rp0_depth_ops;
+	uint8_t rp1_color_ops;
+	uint8_t rp1_depth_ops;
+	uint32_t pso_bg_ds;
+	uint32_t pso_3d_ds;
+	uint32_t pso_tex_ds;
+	uint32_t pso_tex_smooth_ds;
+};
+
+const char *gpu_scene_variant_name(enum gpu_scene_variant variant);
+uint32_t gpu_scene_edit_frame_cmds(uint32_t *out_dwords, uint32_t max_dwords, const uint32_t *in_dwords, uint32_t in_count, const struct gpu_scene_edit_params *params);
+uint32_t gpu_scene_build_bg_capture_cmds(uint32_t *out_dwords, uint32_t max_dwords, const uint32_t *in_dwords, uint32_t in_count, uint64_t color_src_va, uint64_t bg_dst_va, uint32_t copy_bytes);
+int gpu_scene_apply_variant_resources(uint8_t *res_cpu, size_t res_bytes, enum gpu_scene_variant variant, struct gpu_scene_res_saved *saved);
+int gpu_scene_restore_variant_resources(uint8_t *res_cpu, size_t res_bytes, const struct gpu_scene_res_saved *saved);
+int gpu_scene_clear_timestamps(uint8_t *res_cpu, size_t res_bytes);
+int gpu_scene_read_timestamps(const uint8_t *res_cpu, size_t res_bytes, uint64_t out_ts[GPU_SCENE_TIMESTAMP_COUNT]);
+
+#endif /* GPU_SCENE_EDIT_H */

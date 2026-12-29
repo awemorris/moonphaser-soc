@@ -171,8 +171,10 @@ tree without it.  The build copies the driver into the patched tree, under
 `drivers/gpu/drm/ghci`, where `linux-patches/` has only its `Kconfig`, and builds
 that kernel in `build/linux/linux-gpu/`, apart from the one without the GPU, with
 `linux-patches/gpu.config` and 128 MiB of contiguous memory set aside for large
-buffers.  Give `GPU=1` to every target of that build: `card`, `card-ext4`,
-`check`, `source-bundle` and `check-source-bundle`.
+buffers.  `gpu.config` also turns on the DRM framebuffer console, virtual
+terminals, the 8x16 console font and the boot logo so kernel messages and a
+console appear on the display.  Give `GPU=1` to every target of that build:
+`card`, `card-ext4`, `check`, `source-bundle` and `check-source-bundle`.
 
 The root file systems of `GPU=1` have `/bin/gpu-check` (`tests/gpu-check.c`),
 which tries the render node, `/dev/dri/renderD128`, without any library:
@@ -188,6 +190,122 @@ every word of them.  It ends with `gpu-check: PASS n rounds` and status 0, or
 with one line that says where the first wrong thing was, and status 1.  It
 needs the rights of root, as the driver lets only root submit commands to a GPU
 with no memory protection.
+
+They also have `/bin/gpu-scene` (`tests/gpu-scene.c`,
+`tests/gpu-scene-render.c`, `tests/gpu-scene-edit.c`, and
+`tests/gpu-scene-ref.c`), which opens `/dev/dri/card0`, chooses the preferred
+mode of the connected output, drives double-buffered page flips, and restores
+the original CRTC configuration on exit or on `SIGINT`/`SIGTERM`:
+
+```sh
+gpu-scene pattern                          # pure KMS dumb-buffer test pattern
+gpu-scene cube -n 120                      # GPU-rendered rotating 6-color cube
+gpu-scene torus -t 10 --save /tmp/out.ppm  # GPU-rendered smooth-shaded torus
+gpu-scene texcube -n 120                   # rotating textured cube (nearest texl)
+gpu-scene texcube-smooth -n 120            # rotating textured cube (interpolation of four texels in the shader)
+gpu-scene --background=draw texcube -n 120 # redraw background quad each frame instead of copying
+gpu-scene --profile -n 20 texcube          # measure per-stage timing across seven variants
+```
+
+`pattern` uses only standard DRM/KMS dumb buffers and page-flip ioctls (no GHCI
+ioctls), drawing color bars, a grid, a moving square and a 1-pixel border.
+`cube`, `torus`, `texcube`, and `texcube-smooth` render onto two
+`DRM_GHCI_BO_SCANOUT` buffers registered via `AddFB2` (`XRGB8888`), transforming
+vertices in a GSI1 vertex shader driven by `CMD_LOAD_CONST`; `torus` uses an
+indexed procedural mesh (512 vertices, 1024 triangles).  `texcube` and
+`texcube-smooth` draw six procedurally generated 64x64 linear `R8G8B8A8_UNORM`
+face textures (digits 1 to 6, per-face checkerboard colors, orthogonal U/V
+channel gradients, an outer frame, and red/green/blue/yellow corner markers) on
+the same rotation path as `cube`: `texcube` samples one texel with `texl`
+(nearest, ClampToEdge), while `texcube-smooth` performs interpolation of four
+texels in the shader using clamped integer `texf` lookups.
+
+Common options are `-d DEVICE` (default `/dev/dri/card0`), `-n FRAMES` (`0`
+runs until stopped; default `20` with `--profile`), `-t SECONDS`,
+`--background=copy|draw` (default `copy`), `--profile`, `--gpu-mhz N`,
+`--save FILE` (writes the last frame as binary P6 PPM) and `--hold` (keeps the
+last frame displayed until stopped).  For 3D scenes, `--background=copy` renders
+the background gradient once on the GPU into color buffer 0, copies it into a
+dedicated background buffer with the same row pitch, and then replaces each
+frame's color clear and background draw with `CMD_COPY_BUFFER` plus a BLT
+barrier before `CMD_BEGIN_RENDER_PASS`; if allocating the background buffer
+fails, `gpu-scene` exits with an error instead of falling back to `draw`.
+`--background=draw` submits the original unedited command stream with full-screen
+background rendering every frame.
+
+Each normal run prints `gpu-scene: SHOWING <scene> <W>x<H>` after the first flip
+event, progress every five seconds
+(`gpu-scene: <scene> frame N, F fps, gpu G ms`), and
+`gpu-scene: PASS <scene> N frames` after verifying non-background pixels on the
+first and last frames, or one error line and status 1.  For `texcube-smooth`,
+normal output lines print
+`texcube-smooth (interpolation of four texels in the shader)` as `<scene>`.
+All waits are capped at ten seconds.
+
+With `--profile`, `gpu-scene` fixes the rotation at the scene's starting angle
+and runs seven packet variants in order (`full`, `clears`, `background`,
+`object`, `no-color-clear`, `no-depth`, and `copy-background`) on `cube`,
+`torus`, `texcube`, or `texcube-smooth`.  For each variant it first times `N`
+frames (`-n FRAMES`, default `20`) without timestamps from submit to GPU
+completion (still page-flipping each frame, with flip wait excluded from wall
+time), then renders three additional frames with five `CMD_WRITE_TIMESTAMP`
+(`BOTTOM`) stamps (frame start, after `CMD_BEGIN_RENDER_PASS`, after the
+background draw slot, before `CMD_END_RENDER_PASS`, and after the final barrier)
+and reports the last frame's intervals.  Cycles are converted to milliseconds
+using `--gpu-mhz N` if given, otherwise the queried device `timestamp_hz` or
+`gclk_hz`, or `200 MHz` if neither is reported (printed once as
+`gpu-scene: clock <MHz> MHz (<source>)`).  Each variant prints one line using
+the single-token scene name:
+
+```text
+gpu-scene: PROFILE <scene> <variant> frames N wall-avg A ms wall-min M ms gpu-total T ms clears C background B object O flush F
+```
+
+`wall-avg` and `wall-min` are the average and minimum host submit-to-completion
+times across the `N` untimestamped frames; `gpu-total`, `clears`, `background`,
+`object`, and `flush` are GPU timestamp intervals in milliseconds (`clears`
+includes `CMD_COPY_BUFFER` and its barrier in `copy-background`).  For
+`no-color-clear` and `copy-background`, the last frame is compared
+pixel-for-pixel against a cached CPU copy of `full` and prints:
+
+```text
+gpu-scene: PROFILE <scene> <variant> picture same|differs N
+```
+
+If any pixels differ, up to four mismatch coordinates with expected and actual
+values are printed, the remaining variants still run, and `gpu-scene` exits with
+status 1 without printing `PASS`.  Otherwise it prints
+`gpu-scene: PASS profile <scene>` and exits with status 0.
+
+Before printing `PASS`, `texcube` and `texcube-smooth` compare the last
+rendered framebuffer against an independent analytical ray-cube CPU reference
+and print one summary line:
+
+```text
+gpu-scene: COMPARE <scene> face <faces> pixels N skipped S bad B max-diff M PASS|FAIL
+```
+
+`face` lists the visible 1-based face numbers (`1..6`) that contributed
+compared pixels, `pixels` is the number of interior cube pixels compared,
+`skipped` counts cube pixels excluded because their 3x3 neighborhood crosses a
+silhouette or face seam (plus, for `texcube`, pixels within 1/16 texel of a
+texel edge), `bad` counts compared pixels exceeding the per-channel tolerance
+(±2 for `texcube`, ±3 for `texcube-smooth`), and `max-diff` is the largest
+per-channel absolute difference observed.  `COMPARE` passes when at least 99.9%
+of compared pixels are within tolerance, compared pixels cover at least 50% of
+all cube pixels, and at least one face is visible.  On `FAIL`, up to four
+differing pixels are printed with coordinates, face number, expected RGB and
+actual RGB, `PASS` is omitted, and `gpu-scene` exits with status 1.
+
+The GSI1 shader sources live in `tests/gpu-scene-vs.gsi1`,
+`tests/gpu-scene-fs.gsi1`, `tests/gpu-scene-tex-vs.gsi1`,
+`tests/gpu-scene-tex-fs.gsi1`, and `tests/gpu-scene-tex-smooth-fs.gsi1`.  The
+build compiles the pre-assembled header `tests/gpu-scene-shaders.h`; to
+regenerate it from a lumiere-gpu tree:
+
+```sh
+python3 external/linux/tests/gen-gpu-scene-shaders.py --ghci-source /path/to/lumiere-gpu
+```
 
 ## The card
 
@@ -207,6 +325,13 @@ kernel a line, `name=value`; the loader takes no other form.  `CMDLINE=` gives
 the arguments, by default
 
     console=ttyS0,115200 earlycon=sbi rdinit=/init panic=10
+
+With `GPU=1`, the default puts `console=tty0` before `console=ttyS0,115200`:
+
+    console=tty0 console=ttyS0,115200 earlycon=sbi rdinit=/init panic=10
+
+so kernel messages also appear on the display while `ttyS0` remains
+`/dev/console`.  Passing `CMDLINE=` overrides this default.
 
 The loader puts `boot0=UUID=...` before them, and the whole command line may be
 1023 bytes at most.  `PCIE=1` and `GPU=1` turn on the PCI Express root port and
@@ -240,6 +365,13 @@ On `reboot`, init remounts the root read-only first; `reboot -f` does not.
 by default
 
     console=ttyS0,115200 earlycon=sbi root=/dev/mmcblk0p2 rootfstype=ext4 rootwait=30 panic=10
+
+With `GPU=1`, the default similarly puts `console=tty0` before
+`console=ttyS0,115200`:
+
+    console=tty0 console=ttyS0,115200 earlycon=sbi root=/dev/mmcblk0p2 rootfstype=ext4 rootwait=30 panic=10
+
+Passing `CMDLINE_EXT4=` overrides this default.
 
 The file system is made with `mke2fs` of e2fsprogs 1.47.1 or newer, from a tar
 archive that `rootfs-tar.py` writes, so that no step needs root.
@@ -316,8 +448,11 @@ Publish the archive of the same build at the same place as the image.
 
 - tries the submodule check, the patching and the checks below on small files
   of its own;
-- with `GPU=1`, builds `gpu-check` and checks the kernel with the GPU's driver
-  instead of the one without it;
+- with `GPU=1`, builds `gpu-check` and `gpu-scene` (and includes both in the
+  compressed-instruction check), runs the host textured-cube reference and
+  comparator tests (`tests/test-gpu-scene-ref.c`) and the host `gpu-scene`
+  packet-editing and GHCI validator checks (`tests/test-checks.sh`), and checks
+  the kernel with the GPU's driver instead of the one without it;
 - compares the `.config` of the kernel and of busybox with their fragments;
 - tries the addresses and memory types of page table entries with the uncached
   alias, with the functions of the patched headers compiled for the host;
