@@ -32,6 +32,7 @@
 #define GPU_SCENE_OFF_RP1		0x02300U
 #define GPU_SCENE_OFF_VB_BG		0x02400U
 #define GPU_SCENE_OFF_VB_CUBE		0x02800U
+#define GPU_SCENE_OFF_RP2		0x03000U
 #define GPU_SCENE_OFF_VB_TORUS		0x04000U
 #define GPU_SCENE_OFF_IB_TORUS		0x18000U
 #define GPU_SCENE_OFF_TEX_VS		0x20000U
@@ -61,6 +62,9 @@
 /* Maximum command dwords emitted for a single 3D frame. */
 #define GPU_SCENE_MAX_CMD_DWORDS	256U
 
+/* Maximum number of scanout color targets supported in one resource layout. */
+#define GPU_SCENE_MAX_COLOR_TARGETS	3U
+
 /* Screen-space padding and horizontal alignment (16 px = 64 bytes) for object rects. */
 #define GPU_SCENE_RECT_PAD_PX		2U
 #define GPU_SCENE_RECT_ALIGN_X_PX	16U
@@ -81,7 +85,7 @@
  * host RTL simulation harnesses.
  */
 struct gpu_scene_layout {
-	uint64_t color_va[2];
+	uint64_t color_va[GPU_SCENE_MAX_COLOR_TARGETS];
 	uint64_t depth_va;
 	uint64_t res_va;
 	uint32_t width;

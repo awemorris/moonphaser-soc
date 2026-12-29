@@ -103,6 +103,7 @@ gpu_scene_fill_resources(
 	GhciPipelineState pso_3d;
 	GhciRenderPassDesc rp0;
 	GhciRenderPassDesc rp1;
+	GhciRenderPassDesc rp2;
 	struct gpu_scene_vertex bg_verts[GPU_SCENE_BG_VERTICES];
 	struct gpu_scene_vertex cube_verts[GPU_SCENE_CUBE_VERTICES];
 	struct gpu_scene_vertex *torus_verts;
@@ -125,11 +126,15 @@ gpu_scene_fill_resources(
 	memcpy(res_cpu + GPU_SCENE_OFF_PSO_BG, &pso_bg, sizeof(pso_bg));
 	memcpy(res_cpu + GPU_SCENE_OFF_PSO_3D, &pso_3d, sizeof(pso_3d));
 
-	/* Build double-buffered render pass descriptors targeting color BOs 0 and 1. */
+	/* Build render pass descriptors for color targets 0, 1, and optional 2. */
 	init_render_pass_desc(&rp0, layout, 0U);
 	init_render_pass_desc(&rp1, layout, 1U);
 	memcpy(res_cpu + GPU_SCENE_OFF_RP0, &rp0, sizeof(rp0));
 	memcpy(res_cpu + GPU_SCENE_OFF_RP1, &rp1, sizeof(rp1));
+	if (layout->color_va[2] != 0ULL) {
+		init_render_pass_desc(&rp2, layout, 2U);
+		memcpy(res_cpu + GPU_SCENE_OFF_RP2, &rp2, sizeof(rp2));
+	}
 
 	/* Build static vertex and index buffers for background, cube, and torus. */
 	fill_background_vertices(bg_verts);
@@ -855,11 +860,19 @@ cmd_emit_begin_rp(
 	uint32_t target_index)
 {
 	GhciCmdBeginRenderPass pkt;
+	uint64_t rp_off;
 	uint64_t rp_va;
 	uint32_t clear_flags;
 
 	/* Select the target render pass descriptor and clear flags. */
-	rp_va = layout->res_va + (target_index == 0U ? GPU_SCENE_OFF_RP0 : GPU_SCENE_OFF_RP1);
+	if (target_index == 0U)
+		rp_off = GPU_SCENE_OFF_RP0;
+	else if (target_index == 1U)
+		rp_off = GPU_SCENE_OFF_RP1;
+	else
+		rp_off = GPU_SCENE_OFF_RP2;
+
+	rp_va = layout->res_va + rp_off;
 	clear_flags = (1U << 0);
 
 	/* Clear depth and stencil as well whenever a depth format is active. */
@@ -1056,7 +1069,7 @@ init_sampler_descriptor(
 	samp->unnormalized_coords = 0U;
 }
 
-/* Initializes one 192-byte GhciRenderPassDesc for color target 0 or 1. */
+/* Initializes one 192-byte GhciRenderPassDesc for color target 0, 1, or 2. */
 static void
 init_render_pass_desc(
 	GhciRenderPassDesc *rp,
@@ -1412,8 +1425,15 @@ build_3d_frame_cmds(
 	uint32_t mesh_const[CONST_COUNT_DWORDS];
 	float aspect;
 
-	/* Reject invalid pointers or target indices. */
-	if (out_dwords == NULL || layout == NULL || target_index > 1U || layout->height == 0)
+	/* Reject invalid pointers, target indices, or unconfigured third targets. */
+	if (out_dwords == NULL ||
+	    layout == NULL ||
+	    target_index >= GPU_SCENE_MAX_COLOR_TARGETS ||
+	    layout->height == 0U) {
+		return 0U;
+	}
+
+	if (target_index == 2U && layout->color_va[2] == 0ULL)
 		return 0U;
 
 	/* Initialize the command writer over the caller's packet array. */
@@ -1505,8 +1525,15 @@ build_texcube_frame_cmds(
 	uint64_t face_desc_va;
 	float aspect;
 
-	/* Reject invalid pointers or target indices. */
-	if (out_dwords == NULL || layout == NULL || target_index > 1U || layout->height == 0)
+	/* Reject invalid pointers, target indices, or unconfigured third targets. */
+	if (out_dwords == NULL ||
+	    layout == NULL ||
+	    target_index >= GPU_SCENE_MAX_COLOR_TARGETS ||
+	    layout->height == 0U) {
+		return 0U;
+	}
+
+	if (target_index == 2U && layout->color_va[2] == 0ULL)
 		return 0U;
 
 	/* Initialize the command writer over the caller's packet array. */

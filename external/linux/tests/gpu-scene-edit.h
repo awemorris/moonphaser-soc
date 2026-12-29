@@ -108,10 +108,42 @@ struct gpu_scene_res_saved {
 	uint8_t rp0_depth_ops;
 	uint8_t rp1_color_ops;
 	uint8_t rp1_depth_ops;
+	uint8_t rp2_color_ops;
+	uint8_t rp2_depth_ops;
 	uint32_t pso_bg_ds;
 	uint32_t pso_3d_ds;
 	uint32_t pso_tex_ds;
 	uint32_t pso_tex_smooth_ds;
+};
+
+/*
+ * Callback table driving the pipelined three-buffer display loop.
+ *
+ * Separating loop sequencing from DRM ioctls lets both the target binary and
+ * host tests exercise the exact same submit, event-wait, flip, and drain order.
+ */
+struct gpu_scene_triple_ops {
+	int (*should_stop)(void *ctx, unsigned long submitted_frames);
+	int (*submit_frame)(void *ctx, unsigned long frame_index, uint32_t target_index, int wait_gpu);
+	int (*wait_flip)(void *ctx, unsigned long frame_index, uint32_t target_index);
+	int (*issue_flip)(void *ctx, unsigned long frame_index, uint32_t target_index);
+	int (*finish_gpu)(void *ctx, unsigned long frame_index, uint32_t target_index);
+};
+
+/*
+ * Accumulated frame pacing counters and nanosecond phase totals for one
+ * reporting window or an entire 3D run.
+ */
+struct gpu_scene_pace {
+	unsigned long frames;
+	unsigned long intervals_1;
+	unsigned long intervals_2;
+	unsigned long intervals_3p;
+	int64_t build_ns;
+	int64_t submit_ns;
+	int64_t gpu_wait_ns;
+	int64_t flip_ns;
+	int64_t event_wait_ns;
 };
 
 const char *gpu_scene_variant_name(enum gpu_scene_variant variant);
@@ -125,5 +157,8 @@ int gpu_scene_apply_variant_resources(uint8_t *res_cpu, size_t res_bytes, enum g
 int gpu_scene_restore_variant_resources(uint8_t *res_cpu, size_t res_bytes, const struct gpu_scene_res_saved *saved);
 int gpu_scene_clear_timestamps(uint8_t *res_cpu, size_t res_bytes);
 int gpu_scene_read_timestamps(const uint8_t *res_cpu, size_t res_bytes, uint64_t out_ts[GPU_SCENE_TIMESTAMP_COUNT]);
+int gpu_scene_run_triple_loop(const struct gpu_scene_triple_ops *ops, void *ctx, unsigned long *out_completed_frames, uint32_t *out_last_target);
+void gpu_scene_pace_reset(struct gpu_scene_pace *pace);
+void gpu_scene_pace_add_frame(struct gpu_scene_pace *pace, int has_prev_seq, uint32_t prev_seq, uint32_t seq, int64_t build_ns, int64_t submit_ns, int64_t gpu_wait_ns, int64_t flip_ns, int64_t event_wait_ns);
 
 #endif /* GPU_SCENE_EDIT_H */

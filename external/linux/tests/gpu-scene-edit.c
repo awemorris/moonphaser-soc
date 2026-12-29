@@ -712,6 +712,8 @@ gpu_scene_apply_variant_resources(
 	saved->rp0_depth_ops = read_res_u8(res_cpu, GPU_SCENE_OFF_RP0 + depth_ops_off);
 	saved->rp1_color_ops = read_res_u8(res_cpu, GPU_SCENE_OFF_RP1 + color_ops_off);
 	saved->rp1_depth_ops = read_res_u8(res_cpu, GPU_SCENE_OFF_RP1 + depth_ops_off);
+	saved->rp2_color_ops = read_res_u8(res_cpu, GPU_SCENE_OFF_RP2 + color_ops_off);
+	saved->rp2_depth_ops = read_res_u8(res_cpu, GPU_SCENE_OFF_RP2 + depth_ops_off);
 	saved->pso_bg_ds = read_res_u32(res_cpu, GPU_SCENE_OFF_PSO_BG + pso_ds_off);
 	saved->pso_3d_ds = read_res_u32(res_cpu, GPU_SCENE_OFF_PSO_3D + pso_ds_off);
 	saved->pso_tex_ds = read_res_u32(res_cpu, GPU_SCENE_OFF_PSO_TEX + pso_ds_off);
@@ -734,12 +736,14 @@ gpu_scene_apply_variant_resources(
 		depth_off = 1;
 	}
 
-	/* Set color attachment 0 LoadOp [1:0] to LOAD (0) on both targets when requested. */
+	/* Set color attachment 0 LoadOp [1:0] to LOAD (0) on all targets when requested. */
 	if (color_load_off != 0) {
 		patched_ops = (uint8_t)(saved->rp0_color_ops & (uint8_t)~RP_COLOR_LOAD_OP_MASK);
 		write_res_u8(res_cpu, GPU_SCENE_OFF_RP0 + color_ops_off, patched_ops);
 		patched_ops = (uint8_t)(saved->rp1_color_ops & (uint8_t)~RP_COLOR_LOAD_OP_MASK);
 		write_res_u8(res_cpu, GPU_SCENE_OFF_RP1 + color_ops_off, patched_ops);
+		patched_ops = (uint8_t)(saved->rp2_color_ops & (uint8_t)~RP_COLOR_LOAD_OP_MASK);
+		write_res_u8(res_cpu, GPU_SCENE_OFF_RP2 + color_ops_off, patched_ops);
 	}
 
 	/* Disable depth/stencil clear and testing across all targets and PSOs when requested. */
@@ -748,6 +752,8 @@ gpu_scene_apply_variant_resources(
 		write_res_u8(res_cpu, GPU_SCENE_OFF_RP0 + depth_ops_off, patched_ops);
 		patched_ops = (uint8_t)(saved->rp1_depth_ops & (uint8_t)~RP_DEPTH_STENCIL_LOAD_OP_MASK);
 		write_res_u8(res_cpu, GPU_SCENE_OFF_RP1 + depth_ops_off, patched_ops);
+		patched_ops = (uint8_t)(saved->rp2_depth_ops & (uint8_t)~RP_DEPTH_STENCIL_LOAD_OP_MASK);
+		write_res_u8(res_cpu, GPU_SCENE_OFF_RP2 + depth_ops_off, patched_ops);
 
 		write_res_u32(res_cpu, GPU_SCENE_OFF_PSO_BG + pso_ds_off, 0U);
 		write_res_u32(res_cpu, GPU_SCENE_OFF_PSO_3D + pso_ds_off, 0U);
@@ -790,6 +796,8 @@ gpu_scene_restore_variant_resources(
 	write_res_u8(res_cpu, GPU_SCENE_OFF_RP0 + depth_ops_off, saved->rp0_depth_ops);
 	write_res_u8(res_cpu, GPU_SCENE_OFF_RP1 + color_ops_off, saved->rp1_color_ops);
 	write_res_u8(res_cpu, GPU_SCENE_OFF_RP1 + depth_ops_off, saved->rp1_depth_ops);
+	write_res_u8(res_cpu, GPU_SCENE_OFF_RP2 + color_ops_off, saved->rp2_color_ops);
+	write_res_u8(res_cpu, GPU_SCENE_OFF_RP2 + depth_ops_off, saved->rp2_depth_ops);
 	write_res_u32(res_cpu, GPU_SCENE_OFF_PSO_BG + pso_ds_off, saved->pso_bg_ds);
 	write_res_u32(res_cpu, GPU_SCENE_OFF_PSO_3D + pso_ds_off, saved->pso_3d_ds);
 	write_res_u32(res_cpu, GPU_SCENE_OFF_PSO_TEX + pso_ds_off, saved->pso_tex_ds);
@@ -864,6 +872,163 @@ gpu_scene_read_timestamps(
 
 	/* Succeeded: all five GPU timestamps were loaded into out_ts. */
 	return 0;
+}
+
+/*
+ * Executes the pipelined three-buffer display loop using caller-supplied hooks.
+ *
+ * Frame N targets buffer N % 3: each iteration submits frame N (waiting on GPU
+ * completion only for frame 0), waits for flip N - 1 to complete, and issues
+ * flip N without waiting for frame N's GPU work.  When the stop hook triggers,
+ * the final pending flip event and GPU completion are drained before returning.
+ *
+ * Returns 0 on success, -1 on missing callbacks, or the first non-zero hook
+ * status code.
+ */
+int
+gpu_scene_run_triple_loop(
+	const struct gpu_scene_triple_ops *ops,
+	void *ctx,
+	unsigned long *out_completed_frames,
+	uint32_t *out_last_target)
+{
+	unsigned long frame_index;
+	unsigned long pending_frame;
+	uint32_t target;
+	uint32_t pending_target;
+	int has_pending;
+	int wait_gpu;
+	int stop;
+	int ret;
+
+	/* Reject a null hook table or any missing lifecycle callback. */
+	if (ops == NULL ||
+	    ops->should_stop == NULL ||
+	    ops->submit_frame == NULL ||
+	    ops->wait_flip == NULL ||
+	    ops->issue_flip == NULL ||
+	    ops->finish_gpu == NULL) {
+		return -1;
+	}
+
+	frame_index = 0UL;
+	pending_frame = 0UL;
+	pending_target = 0U;
+	has_pending = 0;
+
+	/* Overlap GPU rendering on buffer N % 3 with vblank waiting for flip N - 1. */
+	for (;;) {
+		stop = ops->should_stop(ctx, frame_index);
+		if (stop != 0)
+			break;
+
+		target = (uint32_t)(frame_index % GPU_SCENE_MAX_COLOR_TARGETS);
+		wait_gpu = 0;
+		if (frame_index == 0UL)
+			wait_gpu = 1;
+
+		/* Submit frame N to a buffer that is neither on screen nor pending flip. */
+		ret = ops->submit_frame(ctx, frame_index, target, wait_gpu);
+		if (ret != 0)
+			return ret;
+
+		/* Receive flip N - 1's completion event before scheduling flip N. */
+		if (has_pending != 0) {
+			ret = ops->wait_flip(ctx, pending_frame, pending_target);
+			if (ret != 0)
+				return ret;
+
+			has_pending = 0;
+		}
+
+		/* Schedule flip N so the display commit waits on frame N's GPU fence. */
+		ret = ops->issue_flip(ctx, frame_index, target);
+		if (ret != 0)
+			return ret;
+
+		pending_frame = frame_index;
+		pending_target = target;
+		has_pending = 1;
+		frame_index++;
+	}
+
+	/* Drain the final pending flip event and ensure the GPU finishes all work. */
+	if (has_pending != 0) {
+		ret = ops->wait_flip(ctx, pending_frame, pending_target);
+		if (ret != 0)
+			return ret;
+
+		has_pending = 0;
+
+		ret = ops->finish_gpu(ctx, pending_frame, pending_target);
+		if (ret != 0)
+			return ret;
+	}
+
+	if (out_completed_frames != NULL)
+		*out_completed_frames = frame_index;
+	if (out_last_target != NULL)
+		*out_last_target = pending_target;
+
+	/* Succeeded: every submitted frame flipped, completed, and drained cleanly. */
+	return 0;
+}
+
+/*
+ * Zeroes all counters and phase totals in a pacing accumulator.
+ */
+void
+gpu_scene_pace_reset(
+	struct gpu_scene_pace *pace)
+{
+	/* Ignore a null accumulator pointer safely. */
+	if (pace == NULL)
+		return;
+
+	memset(pace, 0, sizeof(*pace));
+}
+
+/*
+ * Records one completed frame's vblank interval and per-phase durations into a
+ * pacing accumulator.
+ *
+ * Skips interval bucketing on the first completed frame (has_prev_seq == 0).
+ */
+void
+gpu_scene_pace_add_frame(
+	struct gpu_scene_pace *pace,
+	int has_prev_seq,
+	uint32_t prev_seq,
+	uint32_t seq,
+	int64_t build_ns,
+	int64_t submit_ns,
+	int64_t gpu_wait_ns,
+	int64_t flip_ns,
+	int64_t event_wait_ns)
+{
+	uint32_t delta;
+
+	/* Ignore a null accumulator pointer safely. */
+	if (pace == NULL)
+		return;
+
+	/* Bucket the unsigned vblank sequence delta after the first completed flip. */
+	if (has_prev_seq != 0) {
+		delta = seq - prev_seq;
+		if (delta == 1U)
+			pace->intervals_1++;
+		else if (delta == 2U)
+			pace->intervals_2++;
+		else if (delta >= 3U)
+			pace->intervals_3p++;
+	}
+
+	pace->frames++;
+	pace->build_ns += build_ns;
+	pace->submit_ns += submit_ns;
+	pace->gpu_wait_ns += gpu_wait_ns;
+	pace->flip_ns += flip_ns;
+	pace->event_wait_ns += event_wait_ns;
 }
 
 /* Appends raw packet dwords to the bounded output buffer, flagging overflow. */
