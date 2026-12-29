@@ -402,6 +402,76 @@ $(HDRS)/.installed: $(HDRS).inputs
 		INSTALL_HDR_PATH=$(HDRS) headers_install)
 	touch $@
 
+# The userland headers of the kernel, the PIC compiler runtime, the shared musl
+# sysroot and the dynamic compiler wrapper.  None of these is called from all
+# or card.
+RT_SHARED := $(OUTDIR)/runtime-shared
+RT_PIC_LIB := $(RT_SHARED)/libmp1rt-pic.a
+MUSL_SHARED_OBJ := $(OUTDIR)/musl-shared-build
+MUSL_SHARED := $(OUTDIR)/musl-shared
+MUSL_SHARED_STAMP := $(MUSL_SHARED)/.built
+CC_MP1_SHARED := $(OUTDIR)/bin/mp1-linux-cc-shared
+
+# Refuse an empty or root DESTDIR for the shared musl install.
+ifeq ($(filter-out /,$(strip $(MUSL_SHARED))),)
+$(error MUSL_SHARED must not be empty)
+endif
+
+.PHONY: headers musl-shared runtime-shared
+
+headers: $(HDRS)/.installed
+
+# The PIC compiler runtime, compiled against the headers of the static musl
+# with hidden visibility so that shared libraries do not export its symbols.
+$(RT_PIC_LIB): $(MUSL_STAMP) $(LINUX_DIR)/Makefile $(wildcard $(RT_SOURCES) $(ZEDBSD)/src/libc/*.h $(ZEDBSD)/src/libc/rt/*.h)
+	@mkdir -p $(RT_SHARED)/obj
+	@: > $(RT_SHARED)/build.log
+	@set -e; for source in $(RT_SOURCES); do \
+		object=$(RT_SHARED)/obj/$$(basename $$source .c).o; \
+		echo "CC $$source"; \
+		( $(call logged,$(RT_SHARED)/build.log,$(CROSS)gcc $(USER_ARCH) -O2 -fPIC -fvisibility=hidden \
+			-ffreestanding -fno-builtin -Wall -Wextra -nostdinc -isystem $(MUSL)/include \
+			-isystem "$$($(CROSS)gcc -print-file-name=include)" -I$(ZEDBSD) \
+			-c $$source -o $$object) ); \
+	done
+	$(CROSS)ar rcs $@.new $(addprefix $(RT_SHARED)/obj/,$(notdir $(RT_SOURCES:.c=.o)))
+	mv $@.new $@
+
+$(MUSL_SHARED_OBJ)/.inputs: FORCE | fetch
+	@mkdir -p $(@D)
+	@{ git -C $(MUSL_SRC) rev-parse HEAD; $(CROSS)gcc --version | head -n 1; \
+		echo '$(CROSS) $(USER_ARCH) $(RT_PIC_LIB)'; } > $@.new
+	@$(call keep,$@)
+
+# Shared musl installed into a sysroot layout.  LIBCC points to the PIC runtime
+# so configure does not pick up the host's libgcc, which has compressed
+# instructions.  The loader symlink is made relative so it resolves inside any
+# sysroot.
+$(MUSL_SHARED_STAMP): $(MUSL_SHARED_OBJ)/.inputs $(RT_PIC_LIB)
+	$(if $(filter-out /,$(strip $(MUSL_SHARED))),,$(error MUSL_SHARED must not be empty))
+	if [ -f $(MUSL_SHARED_OBJ)/config.mak ]; then $(MAKE) -C $(MUSL_SHARED_OBJ) clean; fi
+	cd $(MUSL_SHARED_OBJ) && $(MUSL_SRC)/configure --disable-wrapper --prefix=/usr --syslibdir=/lib \
+		CROSS_COMPILE=$(CROSS) CC='$(CROSS)gcc $(USER_ARCH)' CFLAGS=-O2 LIBCC='$(RT_PIC_LIB)'
+	$(MAKE) -C $(MUSL_SHARED_OBJ)
+	$(MAKE) -C $(MUSL_SHARED_OBJ) DESTDIR=$(MUSL_SHARED) install
+	ln -sfn ../usr/lib/libc.so $(MUSL_SHARED)/lib/ld-musl-riscv64.so.1
+	touch $@
+
+musl-shared: $(MUSL_SHARED_STAMP)
+
+$(CC_MP1_SHARED): $(RT_PIC_LIB) $(MUSL_SHARED_STAMP) $(LINUX_DIR)/runtime/mp1-shared.specs.in \
+		$(LINUX_DIR)/runtime/mp1-linux-cc-shared.in
+	@mkdir -p $(@D)
+	sed -e 's|@MUSL@|$(MUSL_SHARED)|g' -e 's|@RTLIB@|$(RT_PIC_LIB)|g' \
+		$(LINUX_DIR)/runtime/mp1-shared.specs.in > $(RT_SHARED)/mp1-shared.specs.new
+	mv $(RT_SHARED)/mp1-shared.specs.new $(RT_SHARED)/mp1-shared.specs
+	sed -e 's|@CROSS@|$(CROSS)|g' -e 's|@FLAGS@|$(USER_ARCH)|g' -e 's|@SPECS@|$(RT_SHARED)/mp1-shared.specs|g' \
+		$(LINUX_DIR)/runtime/mp1-linux-cc-shared.in > $@.new
+	chmod +x $@.new
+	mv $@.new $@
+
+runtime-shared: $(CC_MP1_SHARED)
+
 # What busybox is made from: the source, the settings, the compiler and its
 # libraries, and the headers.
 $(BB_OBJ)/.inputs: FORCE $(CC_MP1) $(HDRS)/.installed | fetch
