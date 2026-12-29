@@ -91,7 +91,8 @@ proc _mp1_check_duplicate_files {files} {
 # Resolve build parameters.
 # Default build configuration targets Bitstream #1:
 #   ENABLE_GPU=0, ENABLE_PCIERP=0, ENABLE_ETH=1, ENABLE_JTAG_DEBUG=1,
-#   CPU_DIVIDE=6 (200 MHz), GPU_DIVIDE=4 (300 MHz), PER_DIVIDE=12 (100 MHz), MP1_NO_PCIERP_PORTS=1.
+#   CPU_DIVIDE=6 (200 MHz), GPU_DIVIDE=4 (300 MHz), PER_DIVIDE=12 (100 MHz), MEM_MAX_OUT=4,
+#   MP1_NO_PCIERP_PORTS=1.
 # All parameters can be overridden via environment variables of the same name.
 proc board_get_params {} {
 	set enable_gpu        [_mp1_require_int ENABLE_GPU        [_mp1_env_or ENABLE_GPU 0]]
@@ -101,6 +102,10 @@ proc board_get_params {} {
 	set cpu_divide        [_mp1_require_int CPU_DIVIDE        [_mp1_env_or CPU_DIVIDE 6]]
 	set gpu_divide        [_mp1_require_int GPU_DIVIDE        [_mp1_env_or GPU_DIVIDE 4]]
 	set per_divide        [_mp1_require_int PER_DIVIDE        [_mp1_env_or PER_DIVIDE 12]]
+	set mem_max_out       [_mp1_require_int MEM_MAX_OUT       [_mp1_env_or MEM_MAX_OUT 4]]
+	if {$mem_max_out < 1 || $mem_max_out > 8} {
+		error "soc-mp1-xcku5p/board.tcl: MEM_MAX_OUT must be in 1..8, got '$mem_max_out'"
+	}
 	set default_no_pcie_ports [expr {$enable_pcierp == 0 ? 1 : 0}]
 	set no_pcierp_ports   [_mp1_require_int MP1_NO_PCIERP_PORTS [_mp1_env_or MP1_NO_PCIERP_PORTS $default_no_pcie_ports]]
 	set pcierp_quad       [_mp1_require_int PCIERP_QUAD       [_mp1_env_or PCIERP_QUAD 224]]
@@ -115,6 +120,7 @@ proc board_get_params {} {
 		CPU_DIVIDE             $cpu_divide \
 		GPU_DIVIDE             $gpu_divide \
 		PER_DIVIDE             $per_divide \
+		MEM_MAX_OUT            $mem_max_out \
 		MP1_NO_PCIERP_PORTS    $no_pcierp_ports \
 		PCIERP_QUAD            $pcierp_quad \
 		MP1_PCIE_PERST_DRIVE   $perst_drive \
@@ -239,16 +245,32 @@ proc board_include_dirs {root topdir} {
 		[file join $root [_mp1_cpu_rtl_dir] mpu-ultrascale+ include]]
 }
 
+# Stops the build when the environment (or make's command line) sets a parameter
+# of the top module that the build does not pass on; it would have no effect.
+proc _mp1_check_unused_params {topdir top passed} {
+	set fh [open [file join $topdir $top.v] r]
+	set text [read $fh]
+	close $fh
+	set decl {^\s*parameter\s+(?:integer\s+)?(?:\[[^\]]*\]\s*)?(\w+)\s*=}
+	foreach {match name} [regexp -all -inline -line $decl $text] {
+		if {$name ni $passed && [info exists ::env($name)] && $::env($name) ne ""} {
+			error "soc-mp1-xcku5p/board.tcl: $name is not a build parameter; use VIVADO_GENERICS=\"$name=$::env($name)\" to set it in the top module"
+		}
+	}
+}
+
 proc board_synth_extra_args {root topdir top part} {
 	set params [board_get_params]
 	set args [list]
+	set generics {ENABLE_GPU ENABLE_PCIERP ENABLE_ETH ENABLE_JTAG_DEBUG CPU_DIVIDE GPU_DIVIDE PER_DIVIDE MEM_MAX_OUT}
+	_mp1_check_unused_params $topdir $top $generics
 	if {[dict get $params MP1_NO_PCIERP_PORTS] != 0} {
 		lappend args -verilog_define MP1_NO_PCIERP_PORTS
 	}
 	if {[dict get $params MP1_PCIE_PERST_DRIVE] != 0} {
 		lappend args -verilog_define MP1_PCIE_PERST_DRIVE
 	}
-	foreach k {ENABLE_GPU ENABLE_PCIERP ENABLE_ETH ENABLE_JTAG_DEBUG CPU_DIVIDE GPU_DIVIDE PER_DIVIDE} {
+	foreach k $generics {
 		lappend args -generic "${k}=[dict get $params $k]"
 	}
 	return $args
@@ -311,7 +333,7 @@ proc board_print_log_header {root topdir top part rtl_count} {
 	set ip_sha      [_mp1_env_or VIVADO_META_IP_SHA256 "none"]
 
 	puts "vivado-build: header board=soc-mp1-xcku5p top=$top part=$part"
-	puts [format "vivado-build: header params ENABLE_GPU=%d ENABLE_PCIERP=%d ENABLE_ETH=%d ENABLE_JTAG_DEBUG=%d CPU_DIVIDE=%d GPU_DIVIDE=%d PER_DIVIDE=%d MP1_NO_PCIERP_PORTS=%d VIVADO_RESET_REPLICATE=%d VIVADO_ROUTE_MARGIN_PS=%d" \
+	puts [format "vivado-build: header params ENABLE_GPU=%d ENABLE_PCIERP=%d ENABLE_ETH=%d ENABLE_JTAG_DEBUG=%d CPU_DIVIDE=%d GPU_DIVIDE=%d PER_DIVIDE=%d MEM_MAX_OUT=%d MP1_NO_PCIERP_PORTS=%d VIVADO_RESET_REPLICATE=%d VIVADO_ROUTE_MARGIN_PS=%d" \
 		[dict get $params ENABLE_GPU] \
 		[dict get $params ENABLE_PCIERP] \
 		[dict get $params ENABLE_ETH] \
@@ -319,6 +341,7 @@ proc board_print_log_header {root topdir top part rtl_count} {
 		[dict get $params CPU_DIVIDE] \
 		[dict get $params GPU_DIVIDE] \
 		[dict get $params PER_DIVIDE] \
+		[dict get $params MEM_MAX_OUT] \
 		[dict get $params MP1_NO_PCIERP_PORTS] \
 		[dict get $params VIVADO_RESET_REPLICATE] \
 		[dict get $params VIVADO_ROUTE_MARGIN_PS]]

@@ -65,9 +65,10 @@ module moonphaser_xcku5p_top #(
 	parameter ENABLE_GPU        = 1,
 	parameter ENABLE_ETH        = 1,
 	parameter ENABLE_JTAG_DEBUG = 0,
-	parameter integer CPU_DIVIDE = 6,
-	parameter integer GPU_DIVIDE = 4,
-	parameter integer PER_DIVIDE = 12,
+	parameter integer CPU_DIVIDE  = 6,
+	parameter integer GPU_DIVIDE  = 4,
+	parameter integer PER_DIVIDE  = 12,
+	parameter integer MEM_MAX_OUT = 4,
 	parameter CPU_IMEM_INIT     = "atg1-cp-kc705.imem.hex",
 	parameter CPU_DMEM_INIT     = "atg1-cp-kc705.dmem.hex",
 	parameter CPU_DMEM_INIT_B0  = "atg1-cp-kc705.dmem.b0.hex",
@@ -771,7 +772,8 @@ module moonphaser_xcku5p_top #(
 	mp_soc_xbar #(
 		.A_W             (36),
 		.HAS_SLAVE_RST_IN(1),
-		.ENABLE_PCIERP   (ENABLE_PCIERP)
+		.ENABLE_PCIERP   (ENABLE_PCIERP),
+		.MAX_OUT         (MEM_MAX_OUT)
 	) u_xbar (
 		.clk          (periph_clk),   .rst_n        (soc_rst_n_p),
 		.gpu_in_rst_i ((ENABLE_GPU == 0) || !gpu_sw_rst_n || !gpu_rst_eff_p),
@@ -1598,7 +1600,9 @@ module moonphaser_xcku5p_top #(
 				.m_ddr_rlast       (jd_rlast),   .m_ddr_rvalid (jd_rvalid),  .m_ddr_rready (jd_rready)
 			);
 
-			mp_jtag_ddr_mux u_jtag_ddr_mux (
+			mp_jtag_ddr_mux #(
+				.MAX_OUT(MEM_MAX_OUT)
+			) u_jtag_ddr_mux (
 				.clk          (periph_clk),
 				.rst_n        (periph_rst_n),
 				.soc_rst_req_i(jtag_cpu_hold_rst),

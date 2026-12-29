@@ -1385,9 +1385,10 @@ endmodule
  *        drains remaining DDR R beats without leaking stale data to reset master.
  * ============================================================================ */
 module mp_mem_xbar_256 #(
-	parameter        A_W              = 36,
-	parameter [15:0] W_BEAT_TIMEOUT   = 16'd128,
-	parameter        HAS_SLAVE_RST_IN = 0
+	parameter         A_W              = 36,
+	parameter [15:0]  W_BEAT_TIMEOUT   = 16'd128,
+	parameter         HAS_SLAVE_RST_IN = 0,
+	parameter integer MAX_OUT          = 4
 ) (
 	input  wire           clk,
 	input  wire           rst_n,
@@ -1627,18 +1628,25 @@ module mp_mem_xbar_256 #(
 	wire [7:0] s2_ar_ddrlen = s2_ar_sum[9:2];
 	wire [7:0] s3_ar_ddrlen = s3_ar_sum[8:1];
 
-	/* ---------------- Write Arbiter & Width Adapter ---------------- */
-	localparam [3:0] MW_IDLE      = 4'd0;
-	localparam [3:0] MW_AW        = 4'd1;
-	localparam [3:0] MW_S0_LO     = 4'd2;
-	localparam [3:0] MW_S0_HI     = 4'd3;
-	localparam [3:0] MW_NARROW    = 4'd4;
-	localparam [3:0] MW_B         = 4'd5;
-	localparam [3:0] MW_BRESP     = 4'd6;
-	localparam [3:0] MW_ABORT_PAD = 4'd7;
-	localparam [3:0] MW_DECERR_W  = 4'd8;
+	localparam integer CNT_W = $clog2(MAX_OUT + 1);
+	localparam integer PTR_W = (MAX_OUT <= 1) ? 1 : $clog2(MAX_OUT);
+	localparam [CNT_W-1:0] MAX_OUT_U = MAX_OUT[CNT_W-1:0];
+	localparam [CNT_W-1:0] CNT_ZERO  = {CNT_W{1'b0}};
+	localparam [CNT_W-1:0] CNT_ONE   = {{(CNT_W-1){1'b0}}, 1'b1};
+	localparam [PTR_W-1:0] PTR_ZERO  = {PTR_W{1'b0}};
+	localparam [PTR_W-1:0] PTR_ONE   = {{(PTR_W-1){1'b0}}, 1'b1};
+	localparam [PTR_W-1:0] PTR_LAST  = (MAX_OUT <= 1) ? PTR_ZERO : (MAX_OUT[PTR_W-1:0] - PTR_ONE);
 
-	reg [3:0]   mw_q;
+	/* ---------------- Write Arbiter, Width Adapter & B Meta FIFO ---------------- */
+	localparam [2:0] MW_IDLE      = 3'd0;
+	localparam [2:0] MW_AW        = 3'd1;
+	localparam [2:0] MW_S0_LO     = 3'd2;
+	localparam [2:0] MW_S0_HI     = 3'd3;
+	localparam [2:0] MW_NARROW    = 3'd4;
+	localparam [2:0] MW_ABORT_PAD = 3'd5;
+	localparam [2:0] MW_DECERR_W  = 3'd6;
+
+	reg [2:0]   mw_q;
 	reg [1:0]   w_grant_q;
 	reg [1:0]   w_rr_last_q;
 	reg [7:0]   w_orig_id_q;
@@ -1647,18 +1655,33 @@ module mp_mem_xbar_256 #(
 	reg [7:0]   w_s_rem_q;
 	reg [15:0]  w_to_cnt_q;
 	reg         w_aborted_q;
+	reg [PTR_W-1:0] w_cur_slot_q;
 	reg [255:0] w_pack_data_q;
 	reg [31:0]  w_pack_strb_q;
 	reg [255:0] w_s0_hi_data_q;
 	reg [31:0]  w_s0_hi_strb_q;
 	reg [3:0]   w_drain_q;
-	reg [3:0]   w_drain_b_q;
+	reg [3:0]   w_drain_b_pend_q;
+	reg [3:0]   w_drain_b_sent_q;
 	reg         w_drain_id0_q;
 	reg [7:0]   w_drain_id1_q;
 	reg [3:0]   w_drain_id2_q;
 	reg [3:0]   w_drain_id3_q;
 
-	wire [3:0] w_port_busy = w_drain_q | w_drain_b_q | {s3_bvalid, s2_bvalid, s1_bvalid, s0_bvalid};
+	/* Write response metadata FIFO (FF-backed for per-entry sticky abort) */
+	reg [1:0]       w_fifo_port    [0:MAX_OUT-1];
+	reg [7:0]       w_fifo_id      [0:MAX_OUT-1];
+	reg             w_fifo_decerr  [0:MAX_OUT-1];
+	reg             w_fifo_aborted [0:MAX_OUT-1];
+	reg [PTR_W-1:0] w_fifo_wptr;
+	reg [PTR_W-1:0] w_fifo_rptr;
+	reg [CNT_W-1:0] w_fifo_cnt;
+	reg [CNT_W-1:0] port_w_cnt [0:3];
+
+	wire w_fifo_has_space = (w_fifo_cnt < MAX_OUT_U);
+	wire w_fifo_empty     = (w_fifo_cnt == CNT_ZERO);
+
+	wire [3:0] w_port_busy = w_drain_q | w_drain_b_pend_q | w_drain_b_sent_q;
 	wire [3:0] w_req       = {(s3_awvalid && !s3_in_rst && !w_port_busy[3]),
 	                          (s2_awvalid && !s2_in_rst && !w_port_busy[2]),
 	                          (s1_awvalid               && !w_port_busy[1]),
@@ -1669,10 +1692,10 @@ module mp_mem_xbar_256 #(
 	                    ((w_grant_q == 2'd2) ? s2_in_rst :
 	                    ((w_grant_q == 2'd3) ? s3_in_rst : 1'b0));
 
-	assign s0_awready = (mw_q == MW_IDLE) && (|w_req) && (w_pick == 2'd0);
-	assign s1_awready = (mw_q == MW_IDLE) && (|w_req) && (w_pick == 2'd1);
-	assign s2_awready = (mw_q == MW_IDLE) && (|w_req) && (w_pick == 2'd2);
-	assign s3_awready = (mw_q == MW_IDLE) && (|w_req) && (w_pick == 2'd3);
+	assign s0_awready = (mw_q == MW_IDLE) && w_fifo_has_space && (|w_req) && (w_pick == 2'd0);
+	assign s1_awready = (mw_q == MW_IDLE) && w_fifo_has_space && (|w_req) && (w_pick == 2'd1);
+	assign s2_awready = (mw_q == MW_IDLE) && w_fifo_has_space && (|w_req) && (w_pick == 2'd2);
+	assign s3_awready = (mw_q == MW_IDLE) && w_fifo_has_space && (|w_req) && (w_pick == 2'd3);
 
 	wire m_w_can_load    = !m_wvalid || m_wready;
 	wire w_not_timed_out = (w_to_cnt_q < W_BEAT_TIMEOUT);
@@ -1693,7 +1716,49 @@ module mp_mem_xbar_256 #(
 		w_drain_q[3] ||
 		((mw_q == MW_NARROW)   && (w_grant_q == 2'd3) && m_w_can_load && w_not_timed_out) ||
 		((mw_q == MW_DECERR_W) && (w_grant_q == 2'd3) && w_not_timed_out));
-	assign m_bready  = (mw_q == MW_B);
+
+	/* Write response head decode */
+	wire [1:0] w_h_port    = w_fifo_port[w_fifo_rptr];
+	wire [7:0] w_h_id      = w_fifo_id[w_fifo_rptr];
+	wire       w_h_decerr  = w_fifo_decerr[w_fifo_rptr];
+	wire       w_h_rst_now = (w_h_port == 2'd0) ? s0_in_rst :
+	                         ((w_h_port == 2'd2) ? s2_in_rst :
+	                         ((w_h_port == 2'd3) ? s3_in_rst : 1'b0));
+	wire       w_h_aborted = w_fifo_aborted[w_fifo_rptr] || w_h_rst_now;
+
+	wire s0_b_can = !s0_bvalid || s0_bready;
+	wire s1_b_can = !s1_bvalid || s1_bready;
+	wire s2_b_can = !s2_bvalid || s2_bready;
+	wire s3_b_can = !s3_bvalid || s3_bready;
+	wire w_h_b_can = (w_h_port == 2'd0) ? s0_b_can :
+	                 ((w_h_port == 2'd1) ? s1_b_can :
+	                 ((w_h_port == 2'd2) ? s2_b_can : s3_b_can));
+
+	assign m_bready = !w_fifo_empty && !w_h_decerr && (w_h_aborted || w_h_b_can);
+
+	wire w_resp_pop_decerr_ab = !w_fifo_empty &&  w_h_decerr &&  w_h_aborted;
+	wire w_resp_pop_decerr_ok = !w_fifo_empty &&  w_h_decerr && !w_h_aborted && w_h_b_can;
+	wire w_resp_pop_mig_ab    = !w_fifo_empty && !w_h_decerr &&  w_h_aborted && m_bvalid;
+	wire w_resp_pop_mig_ok    = !w_fifo_empty && !w_h_decerr && !w_h_aborted && m_bvalid && w_h_b_can;
+	wire w_fifo_pop           = w_resp_pop_decerr_ab || w_resp_pop_decerr_ok ||
+	                            w_resp_pop_mig_ab    || w_resp_pop_mig_ok;
+	wire w_resp_emit          = w_resp_pop_decerr_ok || w_resp_pop_mig_ok;
+	wire [1:0] w_resp_code    = w_h_decerr ? 2'b11 : m_bresp;
+
+	wire w_decerr_wlast = (mw_q == MW_DECERR_W) && !w_cur_in_rst && w_not_timed_out &&
+	                      ((w_grant_q == 2'd0 && s0_wvalid && ((w_s_rem_q == 8'd0) || s0_wlast)) ||
+	                       (w_grant_q == 2'd1 && s1_wvalid && ((w_s_rem_q == 8'd0) || s1_wlast)) ||
+	                       (w_grant_q == 2'd2 && s2_wvalid && ((w_s_rem_q == 8'd0) || s2_wlast)) ||
+	                       (w_grant_q == 2'd3 && s3_wvalid && ((w_s_rem_q == 8'd0) || s3_wlast)));
+	wire w_push_aw      = (mw_q == MW_AW) && m_awready;
+	wire w_fifo_push    = w_push_aw || w_decerr_wlast;
+	wire w_push_decerr  = w_decerr_wlast;
+	wire w_push_aborted = w_push_aw && (w_aborted_q || w_cur_in_rst);
+
+	wire [PTR_W-1:0] w_wptr_next = (MAX_OUT <= 1) ? PTR_ZERO :
+		((w_fifo_wptr == PTR_LAST) ? PTR_ZERO : (w_fifo_wptr + PTR_ONE));
+	wire [PTR_W-1:0] w_rptr_next = (MAX_OUT <= 1) ? PTR_ZERO :
+		((w_fifo_rptr == PTR_LAST) ? PTR_ZERO : (w_fifo_rptr + PTR_ONE));
 
 	/* Combinational 256-bit write-beat packer for S1 (128b), S2 (64b), and S3 (128b) */
 	wire [127:0] s13_wdata = (w_grant_q == 2'd1) ? s1_wdata : s3_wdata;
@@ -1725,113 +1790,209 @@ module mp_mem_xbar_256 #(
 	wire s2_emit_256 = (w_lane_q == 2'd3)    || (w_s_rem_q == 8'd0) || s2_wlast;
 	wire s3_emit_256 = (w_lane_q[0] == 1'b1) || (w_s_rem_q == 8'd0) || s3_wlast;
 
+	integer wfi, wpk;
 	always @(posedge clk or negedge rst_n) begin
 		if (!rst_n) begin
-			mw_q           <= MW_IDLE;
-			w_grant_q      <= 2'd0;
-			w_rr_last_q    <= 2'd2;
-			w_orig_id_q    <= 8'd0;
-			w_lane_q       <= 2'd0;
-			w_ddr_rem_q    <= 8'd0;
-			w_s_rem_q      <= 8'd0;
-			w_to_cnt_q     <= 16'd0;
-			w_aborted_q    <= 1'b0;
-			w_pack_data_q  <= 256'd0;
-			w_pack_strb_q  <= 32'd0;
-			w_s0_hi_data_q <= 256'd0;
-			w_s0_hi_strb_q <= 32'd0;
-			w_drain_q      <= 4'd0;
-			w_drain_b_q    <= 4'd0;
-			w_drain_id0_q  <= 1'b0;
-			w_drain_id1_q  <= 8'd0;
-			w_drain_id2_q  <= 4'd0;
-			w_drain_id3_q  <= 4'd0;
-			m_awid         <= 4'd0;
-			m_awaddr       <= 30'd0;
-			m_awlen        <= 8'd0;
-			m_awsize       <= 3'b101;
-			m_awburst      <= 2'b01;
-			m_awcache      <= 4'd0;
-			m_awprot       <= 3'd0;
-			m_awvalid      <= 1'b0;
-			m_wdata        <= 256'd0;
-			m_wstrb        <= 32'd0;
-			m_wlast        <= 1'b0;
-			m_wvalid       <= 1'b0;
-			s0_bid         <= 1'b0; s0_bresp <= 2'b00; s0_bvalid <= 1'b0;
-			s1_bid         <= 8'd0; s1_bresp <= 2'b00; s1_bvalid <= 1'b0;
-			s2_bid         <= 4'd0; s2_bresp <= 2'b00; s2_bvalid <= 1'b0;
-			s3_bid         <= 4'd0; s3_bresp <= 2'b00; s3_bvalid <= 1'b0;
+			mw_q             <= MW_IDLE;
+			w_grant_q        <= 2'd0;
+			w_rr_last_q      <= 2'd2;
+			w_orig_id_q      <= 8'd0;
+			w_lane_q         <= 2'd0;
+			w_ddr_rem_q      <= 8'd0;
+			w_s_rem_q        <= 8'd0;
+			w_to_cnt_q       <= 16'd0;
+			w_aborted_q      <= 1'b0;
+			w_cur_slot_q     <= PTR_ZERO;
+			w_pack_data_q    <= 256'd0;
+			w_pack_strb_q    <= 32'd0;
+			w_s0_hi_data_q   <= 256'd0;
+			w_s0_hi_strb_q   <= 32'd0;
+			w_drain_q        <= 4'd0;
+			w_drain_b_pend_q <= 4'd0;
+			w_drain_b_sent_q <= 4'd0;
+			w_drain_id0_q    <= 1'b0;
+			w_drain_id1_q    <= 8'd0;
+			w_drain_id2_q    <= 4'd0;
+			w_drain_id3_q    <= 4'd0;
+			w_fifo_wptr      <= PTR_ZERO;
+			w_fifo_rptr      <= PTR_ZERO;
+			w_fifo_cnt       <= CNT_ZERO;
+			for (wfi = 0; wfi < MAX_OUT; wfi = wfi + 1) begin
+				w_fifo_port[wfi]    <= 2'd0;
+				w_fifo_id[wfi]      <= 8'd0;
+				w_fifo_decerr[wfi]  <= 1'b0;
+				w_fifo_aborted[wfi] <= 1'b0;
+			end
+			for (wpk = 0; wpk < 4; wpk = wpk + 1)
+				port_w_cnt[wpk] <= CNT_ZERO;
+			m_awid           <= 4'd0;
+			m_awaddr         <= 30'd0;
+			m_awlen          <= 8'd0;
+			m_awsize         <= 3'b101;
+			m_awburst        <= 2'b01;
+			m_awcache        <= 4'd0;
+			m_awprot         <= 3'd0;
+			m_awvalid        <= 1'b0;
+			m_wdata          <= 256'd0;
+			m_wstrb          <= 32'd0;
+			m_wlast          <= 1'b0;
+			m_wvalid         <= 1'b0;
+			s0_bid           <= 1'b0; s0_bresp <= 2'b00; s0_bvalid <= 1'b0;
+			s1_bid           <= 8'd0; s1_bresp <= 2'b00; s1_bvalid <= 1'b0;
+			s2_bid           <= 4'd0; s2_bresp <= 2'b00; s2_bvalid <= 1'b0;
+			s3_bid           <= 4'd0; s3_bresp <= 2'b00; s3_bvalid <= 1'b0;
 		end else begin
 			if (m_wvalid && m_wready)
 				m_wvalid <= 1'b0;
 
-			/* Per-port W drain & synthetic SLVERR B delivery for timed-out live masters */
+			/* Sticky per-entry abort in w_meta_fifo whenever a port is in reset */
+			for (wfi = 0; wfi < MAX_OUT; wfi = wfi + 1) begin
+				if ((w_fifo_port[wfi] == 2'd0 && s0_in_rst) ||
+				    (w_fifo_port[wfi] == 2'd2 && s2_in_rst) ||
+				    (w_fifo_port[wfi] == 2'd3 && s3_in_rst))
+					w_fifo_aborted[wfi] <= 1'b1;
+			end
+
+			/* w_meta_fifo push / pop and per-port in-flight counters */
+			if (w_fifo_push) begin
+				w_fifo_port[w_fifo_wptr]    <= w_grant_q;
+				w_fifo_id[w_fifo_wptr]      <= w_orig_id_q;
+				w_fifo_decerr[w_fifo_wptr]  <= w_push_decerr;
+				w_fifo_aborted[w_fifo_wptr] <= w_push_aborted;
+				w_fifo_wptr                 <= w_wptr_next;
+				if (w_push_aw)
+					w_cur_slot_q <= w_fifo_wptr;
+			end
+			if (w_fifo_pop)
+				w_fifo_rptr <= w_rptr_next;
+
+			case ({w_fifo_push, w_fifo_pop})
+				2'b10:   w_fifo_cnt <= w_fifo_cnt + CNT_ONE;
+				2'b01:   w_fifo_cnt <= w_fifo_cnt - CNT_ONE;
+				default: ;
+			endcase
+
+			for (wpk = 0; wpk < 4; wpk = wpk + 1) begin
+				case ({(w_fifo_push && (w_grant_q == wpk[1:0])), (w_fifo_pop && (w_h_port == wpk[1:0]))})
+					2'b10:   port_w_cnt[wpk] <= port_w_cnt[wpk] + CNT_ONE;
+					2'b01:   port_w_cnt[wpk] <= port_w_cnt[wpk] - CNT_ONE;
+					default: ;
+				endcase
+			end
+
+			/* Unified per-port B output + W drain + synthetic SLVERR delivery */
+			/* Port 0 (GPU) */
 			if (s0_in_rst) begin
-				w_drain_q[0] <= 1'b0;
-				if (w_drain_b_q[0]) begin
-					w_drain_b_q[0] <= 1'b0;
-					s0_bvalid      <= 1'b0;
+				s0_bvalid           <= 1'b0;
+				w_drain_q[0]        <= 1'b0;
+				w_drain_b_pend_q[0] <= 1'b0;
+				w_drain_b_sent_q[0] <= 1'b0;
+			end else begin
+				if (s0_bvalid && s0_bready) begin
+					s0_bvalid <= 1'b0;
+					if (w_drain_b_sent_q[0])
+						w_drain_b_sent_q[0] <= 1'b0;
 				end
-			end else if (w_drain_q[0] && s0_wvalid && s0_wlast) begin
-				w_drain_q[0]   <= 1'b0;
-				w_drain_b_q[0] <= 1'b1;
-				s0_bid         <= w_drain_id0_q;
-				s0_bresp       <= 2'b10; /* SLVERR: write beat timeout */
-				s0_bvalid      <= 1'b1;
-			end else if (w_drain_b_q[0] && s0_bvalid && s0_bready) begin
-				w_drain_b_q[0] <= 1'b0;
-				s0_bvalid      <= 1'b0;
+				if (w_drain_q[0] && s0_wvalid && s0_wlast) begin
+					w_drain_q[0]        <= 1'b0;
+					w_drain_b_pend_q[0] <= 1'b1;
+				end
+				if (w_resp_emit && (w_h_port == 2'd0)) begin
+					s0_bid    <= w_h_id[0];
+					s0_bresp  <= w_resp_code;
+					s0_bvalid <= 1'b1;
+				end else if (w_drain_b_pend_q[0] && (port_w_cnt[0] == CNT_ZERO) && s0_b_can) begin
+					w_drain_b_pend_q[0] <= 1'b0;
+					w_drain_b_sent_q[0] <= 1'b1;
+					s0_bid              <= w_drain_id0_q;
+					s0_bresp            <= 2'b10;
+					s0_bvalid           <= 1'b1;
+				end
 			end
 
+			/* Port 1 (CPU) */
+			if (s1_bvalid && s1_bready) begin
+				s1_bvalid <= 1'b0;
+				if (w_drain_b_sent_q[1])
+					w_drain_b_sent_q[1] <= 1'b0;
+			end
 			if (w_drain_q[1] && s1_wvalid && s1_wlast) begin
-				w_drain_q[1]   <= 1'b0;
-				w_drain_b_q[1] <= 1'b1;
-				s1_bid         <= w_drain_id1_q;
-				s1_bresp       <= 2'b10; /* SLVERR: write beat timeout */
-				s1_bvalid      <= 1'b1;
-			end else if (w_drain_b_q[1] && s1_bvalid && s1_bready) begin
-				w_drain_b_q[1] <= 1'b0;
-				s1_bvalid      <= 1'b0;
+				w_drain_q[1]        <= 1'b0;
+				w_drain_b_pend_q[1] <= 1'b1;
+			end
+			if (w_resp_emit && (w_h_port == 2'd1)) begin
+				s1_bid    <= w_h_id;
+				s1_bresp  <= w_resp_code;
+				s1_bvalid <= 1'b1;
+			end else if (w_drain_b_pend_q[1] && (port_w_cnt[1] == CNT_ZERO) && s1_b_can) begin
+				w_drain_b_pend_q[1] <= 1'b0;
+				w_drain_b_sent_q[1] <= 1'b1;
+				s1_bid              <= w_drain_id1_q;
+				s1_bresp            <= 2'b10;
+				s1_bvalid           <= 1'b1;
 			end
 
+			/* Port 2 (ETH) */
 			if (s2_in_rst) begin
-				w_drain_q[2] <= 1'b0;
-				if (w_drain_b_q[2]) begin
-					w_drain_b_q[2] <= 1'b0;
-					s2_bvalid      <= 1'b0;
+				s2_bvalid           <= 1'b0;
+				w_drain_q[2]        <= 1'b0;
+				w_drain_b_pend_q[2] <= 1'b0;
+				w_drain_b_sent_q[2] <= 1'b0;
+			end else begin
+				if (s2_bvalid && s2_bready) begin
+					s2_bvalid <= 1'b0;
+					if (w_drain_b_sent_q[2])
+						w_drain_b_sent_q[2] <= 1'b0;
 				end
-			end else if (w_drain_q[2] && s2_wvalid && s2_wlast) begin
-				w_drain_q[2]   <= 1'b0;
-				w_drain_b_q[2] <= 1'b1;
-				s2_bid         <= w_drain_id2_q;
-				s2_bresp       <= 2'b10; /* SLVERR: write beat timeout */
-				s2_bvalid      <= 1'b1;
-			end else if (w_drain_b_q[2] && s2_bvalid && s2_bready) begin
-				w_drain_b_q[2] <= 1'b0;
-				s2_bvalid      <= 1'b0;
+				if (w_drain_q[2] && s2_wvalid && s2_wlast) begin
+					w_drain_q[2]        <= 1'b0;
+					w_drain_b_pend_q[2] <= 1'b1;
+				end
+				if (w_resp_emit && (w_h_port == 2'd2)) begin
+					s2_bid    <= w_h_id[3:0];
+					s2_bresp  <= w_resp_code;
+					s2_bvalid <= 1'b1;
+				end else if (w_drain_b_pend_q[2] && (port_w_cnt[2] == CNT_ZERO) && s2_b_can) begin
+					w_drain_b_pend_q[2] <= 1'b0;
+					w_drain_b_sent_q[2] <= 1'b1;
+					s2_bid              <= w_drain_id2_q;
+					s2_bresp            <= 2'b10;
+					s2_bvalid           <= 1'b1;
+				end
 			end
 
+			/* Port 3 (PCIe) */
 			if (s3_in_rst) begin
-				w_drain_q[3] <= 1'b0;
-				if (w_drain_b_q[3]) begin
-					w_drain_b_q[3] <= 1'b0;
-					s3_bvalid      <= 1'b0;
+				s3_bvalid           <= 1'b0;
+				w_drain_q[3]        <= 1'b0;
+				w_drain_b_pend_q[3] <= 1'b0;
+				w_drain_b_sent_q[3] <= 1'b0;
+			end else begin
+				if (s3_bvalid && s3_bready) begin
+					s3_bvalid <= 1'b0;
+					if (w_drain_b_sent_q[3])
+						w_drain_b_sent_q[3] <= 1'b0;
 				end
-			end else if (w_drain_q[3] && s3_wvalid && s3_wlast) begin
-				w_drain_q[3]   <= 1'b0;
-				w_drain_b_q[3] <= 1'b1;
-				s3_bid         <= w_drain_id3_q;
-				s3_bresp       <= 2'b10; /* SLVERR: write beat timeout */
-				s3_bvalid      <= 1'b1;
-			end else if (w_drain_b_q[3] && s3_bvalid && s3_bready) begin
-				w_drain_b_q[3] <= 1'b0;
-				s3_bvalid      <= 1'b0;
+				if (w_drain_q[3] && s3_wvalid && s3_wlast) begin
+					w_drain_q[3]        <= 1'b0;
+					w_drain_b_pend_q[3] <= 1'b1;
+				end
+				if (w_resp_emit && (w_h_port == 2'd3)) begin
+					s3_bid    <= w_h_id[3:0];
+					s3_bresp  <= w_resp_code;
+					s3_bvalid <= 1'b1;
+				end else if (w_drain_b_pend_q[3] && (port_w_cnt[3] == CNT_ZERO) && s3_b_can) begin
+					w_drain_b_pend_q[3] <= 1'b0;
+					w_drain_b_sent_q[3] <= 1'b1;
+					s3_bid              <= w_drain_id3_q;
+					s3_bresp            <= 2'b10;
+					s3_bvalid           <= 1'b1;
+				end
 			end
 
 			case (mw_q)
 				MW_IDLE: begin
-					if (|w_req) begin
+					if (w_fifo_has_space && (|w_req)) begin
 						w_grant_q     <= w_pick;
 						w_rr_last_q   <= w_pick;
 						w_to_cnt_q    <= 16'd0;
@@ -1846,11 +2007,11 @@ module mp_mem_xbar_256 #(
 									mw_q <= MW_DECERR_W;
 								end else begin
 									m_awvalid   <= 1'b1;
-									m_awid      <= {2'd0, 1'b0, s0_awid};
+									m_awid      <= 4'd0;
 									m_awaddr    <= {s0_awaddr[29:5], 5'b00000};
 									m_awlen     <= {s0_awlen[6:0], 1'b1};
 									w_ddr_rem_q <= {s0_awlen[6:0], 1'b1};
-									m_awsize    <= 3'b101; /* 32 bytes */
+									m_awsize    <= 3'b101;
 									m_awburst   <= s0_awburst;
 									m_awcache   <= s0_awcache;
 									m_awprot    <= s0_awprot;
@@ -1865,11 +2026,11 @@ module mp_mem_xbar_256 #(
 									mw_q <= MW_DECERR_W;
 								end else begin
 									m_awvalid   <= 1'b1;
-									m_awid      <= {2'd1, s1_awid[1:0]};
+									m_awid      <= 4'd0;
 									m_awaddr    <= {s1_awaddr[29:5], 5'b00000};
 									m_awlen     <= s1_aw_ddrlen;
 									w_ddr_rem_q <= s1_aw_ddrlen;
-									m_awsize    <= 3'b101; /* 32 bytes */
+									m_awsize    <= 3'b101;
 									m_awburst   <= s1_awburst;
 									m_awcache   <= s1_awcache;
 									m_awprot    <= s1_awprot;
@@ -1884,11 +2045,11 @@ module mp_mem_xbar_256 #(
 									mw_q <= MW_DECERR_W;
 								end else begin
 									m_awvalid   <= 1'b1;
-									m_awid      <= {2'd2, s2_awid[1:0]};
+									m_awid      <= 4'd0;
 									m_awaddr    <= {s2_awaddr[29:5], 5'b00000};
 									m_awlen     <= s2_aw_ddrlen;
 									w_ddr_rem_q <= s2_aw_ddrlen;
-									m_awsize    <= 3'b101; /* 32 bytes */
+									m_awsize    <= 3'b101;
 									m_awburst   <= s2_awburst;
 									m_awcache   <= s2_awcache;
 									m_awprot    <= s2_awprot;
@@ -1903,11 +2064,11 @@ module mp_mem_xbar_256 #(
 									mw_q <= MW_DECERR_W;
 								end else begin
 									m_awvalid   <= 1'b1;
-									m_awid      <= {2'd3, s3_awid[1:0]};
+									m_awid      <= 4'd0;
 									m_awaddr    <= {s3_awaddr[29:5], 5'b00000};
 									m_awlen     <= s3_aw_ddrlen;
 									w_ddr_rem_q <= s3_aw_ddrlen;
-									m_awsize    <= 3'b101; /* 32 bytes */
+									m_awsize    <= 3'b101;
 									m_awburst   <= s3_awburst;
 									m_awcache   <= s3_awcache;
 									m_awprot    <= s3_awprot;
@@ -1933,13 +2094,15 @@ module mp_mem_xbar_256 #(
 
 				MW_S0_LO: begin
 					if (w_cur_in_rst) begin
-						w_aborted_q <= 1'b1;
-						mw_q        <= MW_ABORT_PAD;
+						w_aborted_q                 <= 1'b1;
+						w_fifo_aborted[w_cur_slot_q] <= 1'b1;
+						mw_q                        <= MW_ABORT_PAD;
 					end else if (w_to_cnt_q >= W_BEAT_TIMEOUT) begin
-						w_aborted_q   <= 1'b1;
-						w_drain_q[0]  <= 1'b1;
-						w_drain_id0_q <= w_orig_id_q[0];
-						mw_q          <= MW_ABORT_PAD;
+						w_aborted_q                 <= 1'b1;
+						w_fifo_aborted[w_cur_slot_q] <= 1'b1;
+						w_drain_q[0]                <= 1'b1;
+						w_drain_id0_q               <= w_orig_id_q[0];
+						mw_q                        <= MW_ABORT_PAD;
 					end else if (s0_wvalid && m_w_can_load) begin
 						w_to_cnt_q     <= 16'd0;
 						m_wvalid       <= 1'b1;
@@ -1949,11 +2112,11 @@ module mp_mem_xbar_256 #(
 						w_s0_hi_data_q <= s0_wdata[511:256];
 						w_s0_hi_strb_q <= s0_wstrb[63:32];
 						if (w_ddr_rem_q == 8'd0) begin
-							mw_q <= MW_B;
+							mw_q <= MW_IDLE;
 						end else begin
 							w_ddr_rem_q <= w_ddr_rem_q - 8'd1;
 							if (s0_wlast && (w_s_rem_q != 8'd0))
-								w_s_rem_q <= 8'd0; /* Early wlast: finish HI then pad */
+								w_s_rem_q <= 8'd0;
 							mw_q <= MW_S0_HI;
 						end
 					end else if (m_w_can_load) begin
@@ -1962,15 +2125,17 @@ module mp_mem_xbar_256 #(
 				end
 
 				MW_S0_HI: begin
-					if (w_cur_in_rst)
-						w_aborted_q <= 1'b1;
+					if (w_cur_in_rst) begin
+						w_aborted_q                  <= 1'b1;
+						w_fifo_aborted[w_cur_slot_q] <= 1'b1;
+					end
 					if (m_w_can_load) begin
 						m_wvalid <= 1'b1;
 						m_wdata  <= w_s0_hi_data_q;
 						m_wstrb  <= (w_aborted_q || w_cur_in_rst) ? 32'd0 : w_s0_hi_strb_q;
 						m_wlast  <= (w_ddr_rem_q == 8'd0);
 						if (w_ddr_rem_q == 8'd0) begin
-							mw_q <= MW_B;
+							mw_q <= MW_IDLE;
 						end else begin
 							w_ddr_rem_q <= w_ddr_rem_q - 8'd1;
 							if (w_aborted_q || w_cur_in_rst) begin
@@ -1988,11 +2153,13 @@ module mp_mem_xbar_256 #(
 
 				MW_NARROW: begin
 					if (w_cur_in_rst) begin
-						w_aborted_q <= 1'b1;
-						mw_q        <= MW_ABORT_PAD;
+						w_aborted_q                  <= 1'b1;
+						w_fifo_aborted[w_cur_slot_q] <= 1'b1;
+						mw_q                         <= MW_ABORT_PAD;
 					end else if (w_to_cnt_q >= W_BEAT_TIMEOUT) begin
-						w_aborted_q          <= 1'b1;
-						w_drain_q[w_grant_q] <= 1'b1;
+						w_aborted_q                  <= 1'b1;
+						w_fifo_aborted[w_cur_slot_q] <= 1'b1;
+						w_drain_q[w_grant_q]         <= 1'b1;
 						case (w_grant_q)
 							2'd1:    w_drain_id1_q <= w_orig_id_q;
 							2'd2:    w_drain_id2_q <= w_orig_id_q[3:0];
@@ -2011,7 +2178,7 @@ module mp_mem_xbar_256 #(
 								w_pack_data_q <= 256'd0;
 								w_pack_strb_q <= 32'd0;
 								if (w_ddr_rem_q == 8'd0) begin
-									mw_q <= MW_B;
+									mw_q <= MW_IDLE;
 								end else begin
 									w_ddr_rem_q <= w_ddr_rem_q - 8'd1;
 									if (s1_wlast || (w_s_rem_q == 8'd0))
@@ -2039,7 +2206,7 @@ module mp_mem_xbar_256 #(
 								w_pack_data_q <= 256'd0;
 								w_pack_strb_q <= 32'd0;
 								if (w_ddr_rem_q == 8'd0) begin
-									mw_q <= MW_B;
+									mw_q <= MW_IDLE;
 								end else begin
 									w_ddr_rem_q <= w_ddr_rem_q - 8'd1;
 									if (s2_wlast || (w_s_rem_q == 8'd0))
@@ -2067,7 +2234,7 @@ module mp_mem_xbar_256 #(
 								w_pack_data_q <= 256'd0;
 								w_pack_strb_q <= 32'd0;
 								if (w_ddr_rem_q == 8'd0) begin
-									mw_q <= MW_B;
+									mw_q <= MW_IDLE;
 								end else begin
 									w_ddr_rem_q <= w_ddr_rem_q - 8'd1;
 									if (s3_wlast || (w_s_rem_q == 8'd0))
@@ -2087,10 +2254,10 @@ module mp_mem_xbar_256 #(
 				end
 
 				MW_ABORT_PAD: begin
-					/* Flush any already-accepted partial narrow beat, then pad remaining
-					 * DDR beats with WSTRB=0 so MIG always sees exact awlen + wlast. */
-					if (w_cur_in_rst)
-						w_aborted_q <= 1'b1;
+					if (w_cur_in_rst) begin
+						w_aborted_q                  <= 1'b1;
+						w_fifo_aborted[w_cur_slot_q] <= 1'b1;
+					end
 					if (m_w_can_load) begin
 						m_wvalid      <= 1'b1;
 						m_wdata       <= w_pack_data_q;
@@ -2099,15 +2266,13 @@ module mp_mem_xbar_256 #(
 						w_pack_data_q <= 256'd0;
 						w_pack_strb_q <= 32'd0;
 						if (w_ddr_rem_q == 8'd0)
-							mw_q <= MW_B;
+							mw_q <= MW_IDLE;
 						else
 							w_ddr_rem_q <= w_ddr_rem_q - 8'd1;
 					end
 				end
 
 				MW_DECERR_W: begin
-					/* Out-of-DDR-range write: drain W beats cleanly and return DECERR;
-					 * on beat timeout (live master), hand off to per-port W drain + SLVERR B. */
 					if (w_cur_in_rst) begin
 						mw_q <= MW_IDLE;
 					end else if (w_to_cnt_q >= W_BEAT_TIMEOUT) begin
@@ -2124,60 +2289,12 @@ module mp_mem_xbar_256 #(
 					             (w_grant_q == 2'd2 && s2_wvalid) ||
 					             (w_grant_q == 2'd3 && s3_wvalid)) begin
 						w_to_cnt_q <= 16'd0;
-						if ((w_s_rem_q == 8'd0) ||
-						    (w_grant_q == 2'd0 && s0_wlast) ||
-						    (w_grant_q == 2'd1 && s1_wlast) ||
-						    (w_grant_q == 2'd2 && s2_wlast) ||
-						    (w_grant_q == 2'd3 && s3_wlast)) begin
-							case (w_grant_q)
-								2'd0: begin s0_bid <= w_orig_id_q[0];   s0_bresp <= 2'b11; s0_bvalid <= 1'b1; end
-								2'd1: begin s1_bid <= w_orig_id_q;      s1_bresp <= 2'b11; s1_bvalid <= 1'b1; end
-								2'd2: begin s2_bid <= w_orig_id_q[3:0]; s2_bresp <= 2'b11; s2_bvalid <= 1'b1; end
-								default: begin s3_bid <= w_orig_id_q[3:0]; s3_bresp <= 2'b11; s3_bvalid <= 1'b1; end
-							endcase
-							mw_q <= MW_BRESP;
-						end else begin
+						if (w_decerr_wlast)
+							mw_q <= MW_IDLE;
+						else
 							w_s_rem_q <= w_s_rem_q - 8'd1;
-						end
 					end else begin
 						w_to_cnt_q <= w_to_cnt_q + 16'd1;
-					end
-				end
-
-				MW_B: begin
-					if (w_cur_in_rst)
-						w_aborted_q <= 1'b1;
-					if (m_bvalid) begin
-						if (w_aborted_q || w_cur_in_rst) begin
-							mw_q <= MW_IDLE;
-						end else begin
-							case (w_grant_q)
-								2'd0: begin s0_bid <= w_orig_id_q[0];   s0_bresp <= m_bresp; s0_bvalid <= 1'b1; end
-								2'd1: begin s1_bid <= w_orig_id_q;      s1_bresp <= m_bresp; s1_bvalid <= 1'b1; end
-								2'd2: begin s2_bid <= w_orig_id_q[3:0]; s2_bresp <= m_bresp; s2_bvalid <= 1'b1; end
-								default: begin s3_bid <= w_orig_id_q[3:0]; s3_bresp <= m_bresp; s3_bvalid <= 1'b1; end
-							endcase
-							mw_q <= MW_BRESP;
-						end
-					end
-				end
-
-				MW_BRESP: begin
-					if (w_cur_in_rst) begin
-						case (w_grant_q)
-							2'd0: s0_bvalid <= 1'b0;
-							2'd2: s2_bvalid <= 1'b0;
-							2'd3: s3_bvalid <= 1'b0;
-							default: ;
-						endcase
-						mw_q <= MW_IDLE;
-					end else begin
-						case (w_grant_q)
-							2'd0: if (s0_bready) begin s0_bvalid <= 1'b0; mw_q <= MW_IDLE; end
-							2'd1: if (s1_bready) begin s1_bvalid <= 1'b0; mw_q <= MW_IDLE; end
-							2'd2: if (s2_bready) begin s2_bvalid <= 1'b0; mw_q <= MW_IDLE; end
-							default: if (s3_bready) begin s3_bvalid <= 1'b0; mw_q <= MW_IDLE; end
-						endcase
 					end
 				end
 
@@ -2186,62 +2303,145 @@ module mp_mem_xbar_256 #(
 		end
 	end
 
-	/* ---------------- Read Arbiter & Width Adapter ---------------- */
-	localparam [3:0] MR_IDLE         = 4'd0;
-	localparam [3:0] MR_AR           = 4'd1;
-	localparam [3:0] MR_S0_LO        = 4'd2;
-	localparam [3:0] MR_S0_HI        = 4'd3;
-	localparam [3:0] MR_NARROW_FETCH = 4'd4;
-	localparam [3:0] MR_NARROW_SEND  = 4'd5;
-	localparam [3:0] MR_WAIT         = 4'd6;
-	localparam [3:0] MR_DRAIN        = 4'd7;
-	localparam [3:0] MR_DECERR_R     = 4'd8;
+	/* ---------------- Read Arbiter, Width Adapter & R Meta FIFO ---------------- */
+	localparam [0:0] RI_IDLE = 1'b0;
+	localparam [0:0] RI_AR   = 1'b1;
 
-	reg [3:0]   mr_q;
-	reg [1:0]   r_grant_q;
+	localparam [1:0] MR_HEAD        = 2'd0;
+	localparam [1:0] MR_S0_HI       = 2'd1;
+	localparam [1:0] MR_NARROW_SEND = 2'd2;
+
+	reg         ri_q;
+	reg [1:0]   ri_port_q;
 	reg [1:0]   r_rr_last_q;
-	reg [7:0]   r_orig_id_q;
-	reg [1:0]   r_lane_q;
-	reg [7:0]   r_s_rem_q;
-	reg         r_aborted_q;
+	reg [7:0]   ri_id_q;
+	reg [1:0]   ri_lane_q;
+	reg [7:0]   ri_s_rem_q;
+	reg         ri_aborted_q;
+
+	reg [1:0]   mr_q;
 	reg [255:0] r_pack_buf_q;
 	reg [1:0]   r_pack_resp_q;
 	reg         r_pack_ddr_last_q;
 
+	/* Read response metadata FIFO (FF-backed for per-entry sticky abort) */
+	reg [1:0]       r_fifo_port    [0:MAX_OUT-1];
+	reg [7:0]       r_fifo_id      [0:MAX_OUT-1];
+	reg [1:0]       r_fifo_lane    [0:MAX_OUT-1];
+	reg [7:0]       r_fifo_s_rem   [0:MAX_OUT-1];
+	reg             r_fifo_decerr  [0:MAX_OUT-1];
+	reg             r_fifo_aborted [0:MAX_OUT-1];
+	reg [PTR_W-1:0] r_fifo_wptr;
+	reg [PTR_W-1:0] r_fifo_rptr;
+	reg [CNT_W-1:0] r_fifo_cnt;
+
+	wire r_fifo_has_space = (r_fifo_cnt < MAX_OUT_U);
+	wire r_fifo_empty     = (r_fifo_cnt == CNT_ZERO);
+
 	wire [3:0] r_req  = {(s3_arvalid && !s3_in_rst), (s2_arvalid && !s2_in_rst), s1_arvalid, (s0_arvalid && !s0_in_rst)};
 	wire [1:0] r_pick = rr4(r_req, r_rr_last_q);
 
-	wire r_cur_in_rst = (r_grant_q == 2'd0) ? s0_in_rst :
-	                    ((r_grant_q == 2'd2) ? s2_in_rst :
-	                    ((r_grant_q == 2'd3) ? s3_in_rst : 1'b0));
+	wire ri_cur_in_rst = (ri_port_q == 2'd0) ? s0_in_rst :
+	                     ((ri_port_q == 2'd2) ? s2_in_rst :
+	                     ((ri_port_q == 2'd3) ? s3_in_rst : 1'b0));
 
-	assign s0_arready = (mr_q == MR_IDLE) && (|r_req) && (r_pick == 2'd0);
-	assign s1_arready = (mr_q == MR_IDLE) && (|r_req) && (r_pick == 2'd1);
-	assign s2_arready = (mr_q == MR_IDLE) && (|r_req) && (r_pick == 2'd2);
-	assign s3_arready = (mr_q == MR_IDLE) && (|r_req) && (r_pick == 2'd3);
+	assign s0_arready = (ri_q == RI_IDLE) && r_fifo_has_space && (|r_req) && (r_pick == 2'd0);
+	assign s1_arready = (ri_q == RI_IDLE) && r_fifo_has_space && (|r_req) && (r_pick == 2'd1);
+	assign s2_arready = (ri_q == RI_IDLE) && r_fifo_has_space && (|r_req) && (r_pick == 2'd2);
+	assign s3_arready = (ri_q == RI_IDLE) && r_fifo_has_space && (|r_req) && (r_pick == 2'd3);
+
+	wire r_pick_in_ddr = (r_pick == 2'd0) ? s0_ar_in_ddr :
+	                     ((r_pick == 2'd1) ? s1_ar_in_ddr :
+	                     ((r_pick == 2'd2) ? s2_ar_in_ddr : s3_ar_in_ddr));
+	wire r_push_decerr = (ri_q == RI_IDLE) && r_fifo_has_space && (|r_req) && !r_pick_in_ddr;
+	wire r_push_ar     = (ri_q == RI_AR) && m_arready;
+	wire r_fifo_push   = r_push_decerr || r_push_ar;
+
+	wire [1:0] r_push_port = r_push_decerr ? r_pick : ri_port_q;
+	wire [7:0] r_push_id   = r_push_decerr ?
+		((r_pick == 2'd0) ? {7'd0, s0_arid} :
+		 (r_pick == 2'd1) ? s1_arid :
+		 (r_pick == 2'd2) ? {4'd0, s2_arid} : {4'd0, s3_arid}) : ri_id_q;
+	wire [1:0] r_push_lane = r_push_decerr ?
+		((r_pick == 2'd0) ? 2'd0 :
+		 (r_pick == 2'd1) ? {1'b0, s1_araddr[4]} :
+		 (r_pick == 2'd2) ? s2_araddr[4:3] : {1'b0, s3_araddr[4]}) : ri_lane_q;
+	wire [7:0] r_push_srem = r_push_decerr ?
+		((r_pick == 2'd0) ? {1'b0, s0_arlen[6:0]} :
+		 (r_pick == 2'd1) ? s1_arlen :
+		 (r_pick == 2'd2) ? s2_arlen : s3_arlen) : ri_s_rem_q;
+	wire r_push_aborted = r_push_ar && (ri_aborted_q || ri_cur_in_rst);
+
+	/* Read response head decode */
+	wire [1:0] r_h_port    = r_fifo_port[r_fifo_rptr];
+	wire [7:0] r_h_id      = r_fifo_id[r_fifo_rptr];
+	wire [1:0] r_h_lane    = r_fifo_lane[r_fifo_rptr];
+	wire [7:0] r_h_s_rem   = r_fifo_s_rem[r_fifo_rptr];
+	wire       r_h_decerr  = r_fifo_decerr[r_fifo_rptr];
+	wire       r_h_rst_now = (r_h_port == 2'd0) ? s0_in_rst :
+	                         ((r_h_port == 2'd2) ? s2_in_rst :
+	                         ((r_h_port == 2'd3) ? s3_in_rst : 1'b0));
+	wire       r_h_aborted = r_fifo_aborted[r_fifo_rptr] || r_h_rst_now;
 
 	wire s0_r_can = !s0_rvalid || s0_rready;
 	wire s1_r_can = !s1_rvalid || s1_rready;
 	wire s2_r_can = !s2_rvalid || s2_rready;
 	wire s3_r_can = !s3_rvalid || s3_rready;
+	wire r_h_r_can = (r_h_port == 2'd0) ? s0_r_can :
+	                 ((r_h_port == 2'd1) ? s1_r_can :
+	                 ((r_h_port == 2'd2) ? s2_r_can : s3_r_can));
 
-	assign m_rready = (mr_q == MR_S0_LO) ||
-	                  (mr_q == MR_NARROW_FETCH) ||
-	                  (mr_q == MR_DRAIN) ||
-	                  ((mr_q == MR_S0_HI) && (s0_r_can || r_cur_in_rst));
+	assign m_rready = !r_fifo_empty && !r_h_decerr && (
+		(mr_q == MR_HEAD) ||
+		((mr_q == MR_S0_HI) && (r_h_aborted || s0_r_can)));
 
+	wire r_pop_decerr_ab  = !r_fifo_empty && (mr_q == MR_HEAD) && r_h_decerr && r_h_aborted;
+	wire r_pop_decerr_ok  = !r_fifo_empty && (mr_q == MR_HEAD) && r_h_decerr && !r_h_aborted &&
+	                        r_h_r_can && (r_h_s_rem == 8'd0);
+	wire r_pop_head_ab    = !r_fifo_empty && (mr_q == MR_HEAD) && !r_h_decerr && r_h_aborted &&
+	                        m_rvalid && m_rlast;
+	wire r_pop_s0_hi_ab   = !r_fifo_empty && (mr_q == MR_S0_HI) && r_h_aborted &&
+	                        m_rvalid && m_rlast;
+	wire r_pop_s0_hi_ok   = !r_fifo_empty && (mr_q == MR_S0_HI) && !r_h_aborted &&
+	                        m_rvalid && s0_r_can && m_rlast;
+	wire r_pop_narrow_ab  = !r_fifo_empty && (mr_q == MR_NARROW_SEND) && r_h_aborted &&
+	                        r_pack_ddr_last_q;
+	wire r_pop_narrow_ok  = !r_fifo_empty && (mr_q == MR_NARROW_SEND) && !r_h_aborted &&
+	                        r_h_r_can && (r_h_s_rem == 8'd0);
+	wire r_fifo_pop       = r_pop_decerr_ab || r_pop_decerr_ok || r_pop_head_ab ||
+	                        r_pop_s0_hi_ab  || r_pop_s0_hi_ok  || r_pop_narrow_ab ||
+	                        r_pop_narrow_ok;
+
+	wire [PTR_W-1:0] r_wptr_next = (MAX_OUT <= 1) ? PTR_ZERO :
+		((r_fifo_wptr == PTR_LAST) ? PTR_ZERO : (r_fifo_wptr + PTR_ONE));
+	wire [PTR_W-1:0] r_rptr_next = (MAX_OUT <= 1) ? PTR_ZERO :
+		((r_fifo_rptr == PTR_LAST) ? PTR_ZERO : (r_fifo_rptr + PTR_ONE));
+
+	integer rfi;
 	always @(posedge clk or negedge rst_n) begin
 		if (!rst_n) begin
-			mr_q              <= MR_IDLE;
-			r_grant_q         <= 2'd0;
+			ri_q              <= RI_IDLE;
+			ri_port_q         <= 2'd0;
 			r_rr_last_q       <= 2'd2;
-			r_orig_id_q       <= 8'd0;
-			r_lane_q          <= 2'd0;
-			r_s_rem_q         <= 8'd0;
-			r_aborted_q       <= 1'b0;
+			ri_id_q           <= 8'd0;
+			ri_lane_q         <= 2'd0;
+			ri_s_rem_q        <= 8'd0;
+			ri_aborted_q      <= 1'b0;
+			mr_q              <= MR_HEAD;
 			r_pack_buf_q      <= 256'd0;
 			r_pack_resp_q     <= 2'b00;
 			r_pack_ddr_last_q <= 1'b0;
+			r_fifo_wptr       <= PTR_ZERO;
+			r_fifo_rptr       <= PTR_ZERO;
+			r_fifo_cnt        <= CNT_ZERO;
+			for (rfi = 0; rfi < MAX_OUT; rfi = rfi + 1) begin
+				r_fifo_port[rfi]    <= 2'd0;
+				r_fifo_id[rfi]      <= 8'd0;
+				r_fifo_lane[rfi]    <= 2'd0;
+				r_fifo_s_rem[rfi]   <= 8'd0;
+				r_fifo_decerr[rfi]  <= 1'b0;
+				r_fifo_aborted[rfi] <= 1'b0;
+			end
 			m_arid            <= 4'd0;
 			m_araddr          <= 30'd0;
 			m_arlen           <= 8'd0;
@@ -2260,286 +2460,301 @@ module mp_mem_xbar_256 #(
 			if (s2_rvalid && s2_rready) s2_rvalid <= 1'b0;
 			if (s3_rvalid && s3_rready) s3_rvalid <= 1'b0;
 
-			case (mr_q)
-				MR_IDLE: begin
-					if (|r_req) begin
-						r_grant_q   <= r_pick;
-						r_rr_last_q <= r_pick;
-						r_aborted_q <= 1'b0;
+			/* Sticky per-entry abort in r_meta_fifo whenever a port is in reset */
+			for (rfi = 0; rfi < MAX_OUT; rfi = rfi + 1) begin
+				if ((r_fifo_port[rfi] == 2'd0 && s0_in_rst) ||
+				    (r_fifo_port[rfi] == 2'd2 && s2_in_rst) ||
+				    (r_fifo_port[rfi] == 2'd3 && s3_in_rst))
+					r_fifo_aborted[rfi] <= 1'b1;
+			end
+
+			/* r_meta_fifo push / pop */
+			if (r_fifo_push) begin
+				r_fifo_port[r_fifo_wptr]    <= r_push_port;
+				r_fifo_id[r_fifo_wptr]      <= r_push_id;
+				r_fifo_lane[r_fifo_wptr]    <= r_push_lane;
+				r_fifo_s_rem[r_fifo_wptr]   <= r_push_srem;
+				r_fifo_decerr[r_fifo_wptr]  <= r_push_decerr;
+				r_fifo_aborted[r_fifo_wptr] <= r_push_aborted;
+				r_fifo_wptr                 <= r_wptr_next;
+			end
+			if (r_fifo_pop)
+				r_fifo_rptr <= r_rptr_next;
+
+			case ({r_fifo_push, r_fifo_pop})
+				2'b10:   r_fifo_cnt <= r_fifo_cnt + CNT_ONE;
+				2'b01:   r_fifo_cnt <= r_fifo_cnt - CNT_ONE;
+				default: ;
+			endcase
+
+			/* Read Issue FSM */
+			case (ri_q)
+				RI_IDLE: begin
+					if (r_fifo_has_space && (|r_req)) begin
+						r_rr_last_q  <= r_pick;
+						ri_port_q    <= r_pick;
+						ri_aborted_q <= 1'b0;
 						case (r_pick)
-							2'd0: begin /* GPU 512b -> 2x 256b beats */
-								r_orig_id_q <= {7'd0, s0_arid};
-								r_s_rem_q   <= {1'b0, s0_arlen[6:0]};
-								if (!s0_ar_in_ddr) begin
-									mr_q <= MR_DECERR_R;
-								end else begin
+							2'd0: begin
+								ri_id_q    <= {7'd0, s0_arid};
+								ri_lane_q  <= 2'd0;
+								ri_s_rem_q <= {1'b0, s0_arlen[6:0]};
+								if (s0_ar_in_ddr) begin
 									m_arvalid <= 1'b1;
-									m_arid    <= {2'd0, 1'b0, s0_arid};
+									m_arid    <= 4'd0;
 									m_araddr  <= {s0_araddr[29:5], 5'b00000};
 									m_arlen   <= {s0_arlen[6:0], 1'b1};
 									m_arsize  <= 3'b101;
 									m_arburst <= s0_arburst;
 									m_arcache <= s0_arcache;
 									m_arprot  <= s0_arprot;
-									mr_q      <= MR_AR;
+									ri_q      <= RI_AR;
 								end
 							end
-							2'd1: begin /* CPU 128b -> full-width 256b beats */
-								r_orig_id_q <= s1_arid;
-								r_lane_q    <= {1'b0, s1_araddr[4]};
-								r_s_rem_q   <= s1_arlen;
-								if (!s1_ar_in_ddr) begin
-									mr_q <= MR_DECERR_R;
-								end else begin
+							2'd1: begin
+								ri_id_q    <= s1_arid;
+								ri_lane_q  <= {1'b0, s1_araddr[4]};
+								ri_s_rem_q <= s1_arlen;
+								if (s1_ar_in_ddr) begin
 									m_arvalid <= 1'b1;
-									m_arid    <= {2'd1, s1_arid[1:0]};
+									m_arid    <= 4'd0;
 									m_araddr  <= {s1_araddr[29:5], 5'b00000};
 									m_arlen   <= s1_ar_ddrlen;
 									m_arsize  <= 3'b101;
 									m_arburst <= s1_arburst;
 									m_arcache <= s1_arcache;
 									m_arprot  <= s1_arprot;
-									mr_q      <= MR_AR;
+									ri_q      <= RI_AR;
 								end
 							end
-							2'd2: begin /* ETH DMA 64b -> full-width 256b beats */
-								r_orig_id_q <= {4'd0, s2_arid};
-								r_lane_q    <= s2_araddr[4:3];
-								r_s_rem_q   <= s2_arlen;
-								if (!s2_ar_in_ddr) begin
-									mr_q <= MR_DECERR_R;
-								end else begin
+							2'd2: begin
+								ri_id_q    <= {4'd0, s2_arid};
+								ri_lane_q  <= s2_araddr[4:3];
+								ri_s_rem_q <= s2_arlen;
+								if (s2_ar_in_ddr) begin
 									m_arvalid <= 1'b1;
-									m_arid    <= {2'd2, s2_arid[1:0]};
+									m_arid    <= 4'd0;
 									m_araddr  <= {s2_araddr[29:5], 5'b00000};
 									m_arlen   <= s2_ar_ddrlen;
 									m_arsize  <= 3'b101;
 									m_arburst <= s2_arburst;
 									m_arcache <= s2_arcache;
 									m_arprot  <= s2_arprot;
-									mr_q      <= MR_AR;
+									ri_q      <= RI_AR;
 								end
 							end
-							default: begin /* PCIe Inbound DMA 128b -> full-width 256b beats */
-								r_orig_id_q <= {4'd0, s3_arid};
-								r_lane_q    <= {1'b0, s3_araddr[4]};
-								r_s_rem_q   <= s3_arlen;
-								if (!s3_ar_in_ddr) begin
-									mr_q <= MR_DECERR_R;
-								end else begin
+							default: begin
+								ri_id_q    <= {4'd0, s3_arid};
+								ri_lane_q  <= {1'b0, s3_araddr[4]};
+								ri_s_rem_q <= s3_arlen;
+								if (s3_ar_in_ddr) begin
 									m_arvalid <= 1'b1;
-									m_arid    <= {2'd3, s3_arid[1:0]};
+									m_arid    <= 4'd0;
 									m_araddr  <= {s3_araddr[29:5], 5'b00000};
 									m_arlen   <= s3_ar_ddrlen;
 									m_arsize  <= 3'b101;
 									m_arburst <= s3_arburst;
 									m_arcache <= s3_arcache;
 									m_arprot  <= s3_arprot;
-									mr_q      <= MR_AR;
+									ri_q      <= RI_AR;
 								end
 							end
 						endcase
 					end
 				end
 
-				MR_AR: begin
-					if (r_cur_in_rst)
-						r_aborted_q <= 1'b1;
+				default: begin /* RI_AR */
+					if (ri_cur_in_rst)
+						ri_aborted_q <= 1'b1;
 					if (m_arready) begin
 						m_arvalid <= 1'b0;
-						if (r_aborted_q || r_cur_in_rst)
-							mr_q <= MR_DRAIN;
-						else
-							mr_q <= (r_grant_q == 2'd0) ? MR_S0_LO : MR_NARROW_FETCH;
+						ri_q      <= RI_IDLE;
 					end
 				end
-
-				MR_S0_LO: begin
-					if (r_cur_in_rst) begin
-						s0_rvalid <= 1'b0;
-						if (m_rvalid && m_rlast)
-							mr_q <= MR_IDLE;
-						else
-							mr_q <= MR_DRAIN;
-					end else if (m_rvalid) begin
-						r_pack_buf_q  <= m_rdata;
-						r_pack_resp_q <= m_rresp;
-						mr_q          <= MR_S0_HI;
-					end
-				end
-
-				MR_S0_HI: begin
-					if (r_cur_in_rst) begin
-						s0_rvalid <= 1'b0;
-						if (m_rvalid && m_rlast)
-							mr_q <= MR_IDLE;
-						else
-							mr_q <= MR_DRAIN;
-					end else if (m_rvalid && s0_r_can) begin
-						s0_rid    <= r_orig_id_q[0];
-						s0_rdata  <= {m_rdata, r_pack_buf_q};
-						s0_rresp  <= (m_rresp != 2'b00) ? m_rresp : r_pack_resp_q;
-						s0_rlast  <= m_rlast;
-						s0_rvalid <= 1'b1;
-						mr_q      <= m_rlast ? MR_WAIT : MR_S0_LO;
-					end
-				end
-
-				MR_NARROW_FETCH: begin
-					if (r_cur_in_rst) begin
-						s2_rvalid <= 1'b0;
-						s3_rvalid <= 1'b0;
-						if (m_rvalid && m_rlast)
-							mr_q <= MR_IDLE;
-						else
-							mr_q <= MR_DRAIN;
-					end else if (m_rvalid) begin
-						r_pack_buf_q      <= m_rdata;
-						r_pack_resp_q     <= m_rresp;
-						r_pack_ddr_last_q <= m_rlast;
-						mr_q              <= MR_NARROW_SEND;
-					end
-				end
-
-				MR_NARROW_SEND: begin
-					if (r_cur_in_rst) begin
-						s2_rvalid <= 1'b0;
-						s3_rvalid <= 1'b0;
-						mr_q      <= r_pack_ddr_last_q ? MR_IDLE : MR_DRAIN;
-					end else if (r_grant_q == 2'd1) begin
-						if (s1_r_can) begin
-							s1_rid    <= r_orig_id_q;
-							s1_rdata  <= r_lane_q[0] ? r_pack_buf_q[255:128] : r_pack_buf_q[127:0];
-							s1_rresp  <= r_pack_resp_q;
-							s1_rlast  <= (r_s_rem_q == 8'd0);
-							s1_rvalid <= 1'b1;
-							if (r_s_rem_q == 8'd0) begin
-								mr_q <= MR_WAIT;
-							end else begin
-								r_s_rem_q <= r_s_rem_q - 8'd1;
-								if (r_lane_q[0]) begin
-									r_lane_q <= 2'd0;
-									mr_q     <= MR_NARROW_FETCH;
-								end else begin
-									r_lane_q <= 2'd1;
-								end
-							end
-						end
-					end else if (r_grant_q == 2'd2) begin
-						if (s2_r_can) begin
-							s2_rid <= r_orig_id_q[3:0];
-							case (r_lane_q)
-								2'd0: s2_rdata <= r_pack_buf_q[63:0];
-								2'd1: s2_rdata <= r_pack_buf_q[127:64];
-								2'd2: s2_rdata <= r_pack_buf_q[191:128];
-								2'd3: s2_rdata <= r_pack_buf_q[255:192];
-							endcase
-							s2_rresp  <= r_pack_resp_q;
-							s2_rlast  <= (r_s_rem_q == 8'd0);
-							s2_rvalid <= 1'b1;
-							if (r_s_rem_q == 8'd0) begin
-								mr_q <= MR_WAIT;
-							end else begin
-								r_s_rem_q <= r_s_rem_q - 8'd1;
-								if (r_lane_q == 2'd3) begin
-									r_lane_q <= 2'd0;
-									mr_q     <= MR_NARROW_FETCH;
-								end else begin
-									r_lane_q <= r_lane_q + 2'd1;
-								end
-							end
-						end
-					end else begin
-						if (s3_r_can) begin
-							s3_rid    <= r_orig_id_q[3:0];
-							s3_rdata  <= r_lane_q[0] ? r_pack_buf_q[255:128] : r_pack_buf_q[127:0];
-							s3_rresp  <= r_pack_resp_q;
-							s3_rlast  <= (r_s_rem_q == 8'd0);
-							s3_rvalid <= 1'b1;
-							if (r_s_rem_q == 8'd0) begin
-								mr_q <= MR_WAIT;
-							end else begin
-								r_s_rem_q <= r_s_rem_q - 8'd1;
-								if (r_lane_q[0]) begin
-									r_lane_q <= 2'd0;
-									mr_q     <= MR_NARROW_FETCH;
-								end else begin
-									r_lane_q <= 2'd1;
-								end
-							end
-						end
-					end
-				end
-
-				MR_DRAIN: begin
-					/* Drain remaining DDR4 read beats cleanly without forwarding to reset master */
-					s0_rvalid <= 1'b0;
-					s2_rvalid <= 1'b0;
-					s3_rvalid <= 1'b0;
-					if (m_rvalid && m_rlast)
-						mr_q <= MR_IDLE;
-				end
-
-				MR_DECERR_R: begin
-					/* Out-of-DDR-range read: return arlen+1 DECERR beats without touching MIG */
-					if (r_cur_in_rst) begin
-						s0_rvalid <= 1'b0;
-						s2_rvalid <= 1'b0;
-						s3_rvalid <= 1'b0;
-						mr_q      <= MR_IDLE;
-					end else if (r_grant_q == 2'd0 && s0_r_can) begin
-						s0_rid    <= r_orig_id_q[0];
-						s0_rdata  <= {16{32'hDEAD_BEEF}};
-						s0_rresp  <= 2'b11;
-						s0_rlast  <= (r_s_rem_q == 8'd0);
-						s0_rvalid <= 1'b1;
-						if (r_s_rem_q == 8'd0) mr_q <= MR_WAIT;
-						else r_s_rem_q <= r_s_rem_q - 8'd1;
-					end else if (r_grant_q == 2'd1 && s1_r_can) begin
-						s1_rid    <= r_orig_id_q;
-						s1_rdata  <= {4{32'hDEAD_BEEF}};
-						s1_rresp  <= 2'b11;
-						s1_rlast  <= (r_s_rem_q == 8'd0);
-						s1_rvalid <= 1'b1;
-						if (r_s_rem_q == 8'd0) mr_q <= MR_WAIT;
-						else r_s_rem_q <= r_s_rem_q - 8'd1;
-					end else if (r_grant_q == 2'd2 && s2_r_can) begin
-						s2_rid    <= r_orig_id_q[3:0];
-						s2_rdata  <= {2{32'hDEAD_BEEF}};
-						s2_rresp  <= 2'b11;
-						s2_rlast  <= (r_s_rem_q == 8'd0);
-						s2_rvalid <= 1'b1;
-						if (r_s_rem_q == 8'd0) mr_q <= MR_WAIT;
-						else r_s_rem_q <= r_s_rem_q - 8'd1;
-					end else if (r_grant_q == 2'd3 && s3_r_can) begin
-						s3_rid    <= r_orig_id_q[3:0];
-						s3_rdata  <= {4{32'hDEAD_BEEF}};
-						s3_rresp  <= 2'b11;
-						s3_rlast  <= (r_s_rem_q == 8'd0);
-						s3_rvalid <= 1'b1;
-						if (r_s_rem_q == 8'd0) mr_q <= MR_WAIT;
-						else r_s_rem_q <= r_s_rem_q - 8'd1;
-					end
-				end
-
-				MR_WAIT: begin
-					if (r_cur_in_rst) begin
-						s0_rvalid <= 1'b0;
-						s2_rvalid <= 1'b0;
-						s3_rvalid <= 1'b0;
-						mr_q      <= MR_IDLE;
-					end else if ((r_grant_q == 2'd0 && (!s0_rvalid || s0_rready)) ||
-					             (r_grant_q == 2'd1 && (!s1_rvalid || s1_rready)) ||
-					             (r_grant_q == 2'd2 && (!s2_rvalid || s2_rready)) ||
-					             (r_grant_q == 2'd3 && (!s3_rvalid || s3_rready))) begin
-						mr_q <= MR_IDLE;
-					end
-				end
-
-				default: mr_q <= MR_IDLE;
 			endcase
+
+			/* Read Response FSM */
+			if (r_fifo_empty) begin
+				mr_q              <= MR_HEAD;
+				r_pack_ddr_last_q <= 1'b0;
+			end else begin
+				case (mr_q)
+					MR_HEAD: begin
+						if (r_h_decerr) begin
+							if (r_h_aborted) begin
+								r_pack_ddr_last_q <= 1'b0;
+							end else if (r_h_r_can) begin
+								case (r_h_port)
+									2'd0: begin
+										s0_rid    <= r_h_id[0];
+										s0_rdata  <= {16{32'hDEAD_BEEF}};
+										s0_rresp  <= 2'b11;
+										s0_rlast  <= (r_h_s_rem == 8'd0);
+										s0_rvalid <= 1'b1;
+									end
+									2'd1: begin
+										s1_rid    <= r_h_id;
+										s1_rdata  <= {4{32'hDEAD_BEEF}};
+										s1_rresp  <= 2'b11;
+										s1_rlast  <= (r_h_s_rem == 8'd0);
+										s1_rvalid <= 1'b1;
+									end
+									2'd2: begin
+										s2_rid    <= r_h_id[3:0];
+										s2_rdata  <= {2{32'hDEAD_BEEF}};
+										s2_rresp  <= 2'b11;
+										s2_rlast  <= (r_h_s_rem == 8'd0);
+										s2_rvalid <= 1'b1;
+									end
+									default: begin
+										s3_rid    <= r_h_id[3:0];
+										s3_rdata  <= {4{32'hDEAD_BEEF}};
+										s3_rresp  <= 2'b11;
+										s3_rlast  <= (r_h_s_rem == 8'd0);
+										s3_rvalid <= 1'b1;
+									end
+								endcase
+								if (r_h_s_rem == 8'd0)
+									r_pack_ddr_last_q <= 1'b0;
+								else
+									r_fifo_s_rem[r_fifo_rptr] <= r_h_s_rem - 8'd1;
+							end
+						end else if (r_h_aborted) begin
+							if (m_rvalid && m_rlast)
+								r_pack_ddr_last_q <= 1'b0;
+						end else if (m_rvalid) begin
+							r_pack_buf_q      <= m_rdata;
+							r_pack_resp_q     <= m_rresp;
+							r_pack_ddr_last_q <= m_rlast;
+							mr_q              <= (r_h_port == 2'd0) ? MR_S0_HI : MR_NARROW_SEND;
+						end
+					end
+
+					MR_S0_HI: begin
+						if (r_h_aborted) begin
+							if (m_rvalid) begin
+								mr_q <= MR_HEAD;
+								if (m_rlast)
+									r_pack_ddr_last_q <= 1'b0;
+							end
+						end else if (m_rvalid && s0_r_can) begin
+							s0_rid    <= r_h_id[0];
+							s0_rdata  <= {m_rdata, r_pack_buf_q};
+							s0_rresp  <= (m_rresp != 2'b00) ? m_rresp : r_pack_resp_q;
+							s0_rlast  <= m_rlast;
+							s0_rvalid <= 1'b1;
+							mr_q      <= MR_HEAD;
+							if (m_rlast)
+								r_pack_ddr_last_q <= 1'b0;
+							else
+								r_fifo_s_rem[r_fifo_rptr] <= r_h_s_rem - 8'd1;
+						end
+					end
+
+					MR_NARROW_SEND: begin
+						if (r_h_aborted) begin
+							mr_q              <= MR_HEAD;
+							r_pack_ddr_last_q <= 1'b0;
+						end else if (r_h_port == 2'd1) begin
+							if (s1_r_can) begin
+								s1_rid    <= r_h_id;
+								s1_rdata  <= r_h_lane[0] ? r_pack_buf_q[255:128] : r_pack_buf_q[127:0];
+								s1_rresp  <= r_pack_resp_q;
+								s1_rlast  <= (r_h_s_rem == 8'd0);
+								s1_rvalid <= 1'b1;
+								if (r_h_s_rem == 8'd0) begin
+									mr_q              <= MR_HEAD;
+									r_pack_ddr_last_q <= 1'b0;
+								end else begin
+									r_fifo_s_rem[r_fifo_rptr] <= r_h_s_rem - 8'd1;
+									if (r_h_lane[0]) begin
+										r_fifo_lane[r_fifo_rptr] <= 2'd0;
+										mr_q                     <= MR_HEAD;
+									end else begin
+										r_fifo_lane[r_fifo_rptr] <= 2'd1;
+									end
+								end
+							end
+						end else if (r_h_port == 2'd2) begin
+							if (s2_r_can) begin
+								s2_rid <= r_h_id[3:0];
+								case (r_h_lane)
+									2'd0: s2_rdata <= r_pack_buf_q[63:0];
+									2'd1: s2_rdata <= r_pack_buf_q[127:64];
+									2'd2: s2_rdata <= r_pack_buf_q[191:128];
+									2'd3: s2_rdata <= r_pack_buf_q[255:192];
+								endcase
+								s2_rresp  <= r_pack_resp_q;
+								s2_rlast  <= (r_h_s_rem == 8'd0);
+								s2_rvalid <= 1'b1;
+								if (r_h_s_rem == 8'd0) begin
+									mr_q              <= MR_HEAD;
+									r_pack_ddr_last_q <= 1'b0;
+								end else begin
+									r_fifo_s_rem[r_fifo_rptr] <= r_h_s_rem - 8'd1;
+									if (r_h_lane == 2'd3) begin
+										r_fifo_lane[r_fifo_rptr] <= 2'd0;
+										mr_q                     <= MR_HEAD;
+									end else begin
+										r_fifo_lane[r_fifo_rptr] <= r_h_lane + 2'd1;
+									end
+								end
+							end
+						end else begin
+							if (s3_r_can) begin
+								s3_rid    <= r_h_id[3:0];
+								s3_rdata  <= r_h_lane[0] ? r_pack_buf_q[255:128] : r_pack_buf_q[127:0];
+								s3_rresp  <= r_pack_resp_q;
+								s3_rlast  <= (r_h_s_rem == 8'd0);
+								s3_rvalid <= 1'b1;
+								if (r_h_s_rem == 8'd0) begin
+									mr_q              <= MR_HEAD;
+									r_pack_ddr_last_q <= 1'b0;
+								end else begin
+									r_fifo_s_rem[r_fifo_rptr] <= r_h_s_rem - 8'd1;
+									if (r_h_lane[0]) begin
+										r_fifo_lane[r_fifo_rptr] <= 2'd0;
+										mr_q                     <= MR_HEAD;
+									end else begin
+										r_fifo_lane[r_fifo_rptr] <= 2'd1;
+									end
+								end
+							end
+						end
+					end
+
+					default: begin
+						mr_q              <= MR_HEAD;
+						r_pack_ddr_last_q <= 1'b0;
+					end
+				endcase
+			end
+
+			/* Immediate exit-FF clear when a master enters reset */
+			if (s0_in_rst) s0_rvalid <= 1'b0;
+			if (s2_in_rst) s2_rvalid <= 1'b0;
+			if (s3_in_rst) s3_rvalid <= 1'b0;
 		end
 	end
+
+`ifndef SYNTHESIS
+	always @(posedge clk or negedge rst_n) begin
+		if (rst_n) begin
+			if (!r_fifo_empty && (mr_q == MR_S0_HI) && !r_h_aborted && m_rvalid && s0_r_can) begin
+				if (m_rlast !== (r_h_s_rem == 8'd0)) begin
+					$display("ERROR[mp_mem_xbar_256]: S0 m_rlast=%b != (s_rem==0) s_rem=%0d", m_rlast, r_h_s_rem);
+					$fatal(1);
+				end
+			end
+			if (!r_fifo_empty && (mr_q == MR_NARROW_SEND) && !r_h_aborted && r_h_r_can && (r_h_s_rem == 8'd0)) begin
+				if (r_pack_ddr_last_q !== 1'b1) begin
+					$display("ERROR[mp_mem_xbar_256]: narrow s_rem==0 without r_pack_ddr_last_q port=%0d", r_h_port);
+					$fatal(1);
+				end
+			end
+		end
+	end
+`endif
 
 `ifdef SIMULATION
 	/* Protocol contract checks (m10): verify S0 GPU 64B-aligned <=128-beat bursts */
@@ -2575,7 +2790,8 @@ module mp_soc_xbar #(
 	parameter [15:0] W_BEAT_TIMEOUT    = 16'd128,
 	parameter        HAS_SLAVE_RST_IN  = 0,
 	parameter        ENABLE_PCIERP     = 1,
-	parameter        PCIE_ERR_SLVERR   = 0
+	parameter        PCIE_ERR_SLVERR   = 0,
+	parameter integer MAX_OUT          = 4
 ) (
 	input  wire           clk,
 	input  wire           rst_n,
@@ -3093,7 +3309,8 @@ module mp_soc_xbar #(
 	mp_mem_xbar_256 #(
 		.A_W             (A_W),
 		.W_BEAT_TIMEOUT  (W_BEAT_TIMEOUT),
-		.HAS_SLAVE_RST_IN(HAS_SLAVE_RST_IN)
+		.HAS_SLAVE_RST_IN(HAS_SLAVE_RST_IN),
+		.MAX_OUT         (MAX_OUT)
 	) u_mem_xbar (
 		.clk        (clk),          .rst_n      (rst_n),
 		.s0_in_rst_i(gpu_in_rst),   .s2_in_rst_i(eth_in_rst),   .s3_in_rst_i(pcie_in_rst),
