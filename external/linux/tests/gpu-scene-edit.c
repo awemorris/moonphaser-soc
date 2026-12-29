@@ -19,6 +19,7 @@
 #include "gpu-scene-render.h"
 
 #define RP_BEGIN_DWORDS			10U
+#define SCISSOR_DWORDS			5U
 #define RP_CLEAR_COLOR0_BIT		(1U << 0)
 #define RP_CLEAR_DEPTH_STENCIL_BITS	((1U << 8) | (1U << 9))
 #define RP_COLOR_LOAD_OP_MASK		0x03U
@@ -52,15 +53,20 @@ struct edit_writer {
 struct stream_scan {
 	uint32_t begin_rp_count;
 	uint32_t end_rp_count;
+	uint32_t scissor_count;
 	uint32_t draw_count;
 	uint32_t flush_barrier_pos;
+	uint32_t rp_width;
+	uint32_t rp_height;
 };
 
 static void writer_append(struct edit_writer *writer, const void *packet, uint32_t dwords);
 static void writer_emit_copy_buffer(struct edit_writer *writer, uint64_t src_va, uint64_t dst_va, uint32_t size_bytes);
+static void writer_emit_copy_image(struct edit_writer *writer, uint64_t src_va, uint64_t dst_va, uint32_t pitch_bytes, const struct gpu_scene_rect *rect);
 static void writer_emit_barrier(struct edit_writer *writer, uint32_t src_stage, uint32_t dst_stage, uint32_t flags);
 static void writer_emit_timestamp(struct edit_writer *writer, uint64_t dst_va);
 static int is_draw_opcode(uint32_t opcode);
+static int rect_fits_bounds(const struct gpu_scene_rect *rect, uint32_t max_w, uint32_t max_h);
 static int scan_frame_stream(const uint32_t *in_dwords, uint32_t in_count, struct stream_scan *scan);
 static uint8_t read_res_u8(const uint8_t *res_cpu, size_t offset);
 static void write_res_u8(uint8_t *res_cpu, size_t offset, uint8_t value);
@@ -92,6 +98,12 @@ gpu_scene_variant_name(
 		return "no-depth";
 	case GPU_SCENE_VARIANT_COPY_BACKGROUND:
 		return "copy-background";
+	case GPU_SCENE_VARIANT_COPY_NO_DEPTH:
+		return "copy-no-depth";
+	case GPU_SCENE_VARIANT_COPY_OBJECT:
+		return "copy-object";
+	case GPU_SCENE_VARIANT_COPY_OBJECT_NO_DEPTH:
+		return "copy-object-no-depth";
 	default:
 		return "unknown";
 	}
@@ -115,6 +127,7 @@ gpu_scene_edit_frame_cmds(
 	struct edit_writer writer;
 	struct stream_scan scan;
 	uint32_t rp_pkt[RP_BEGIN_DWORDS];
+	GhciCmdSetScissor scissor_pkt;
 	uint32_t pos;
 	uint32_t len;
 	uint32_t op;
@@ -126,7 +139,11 @@ gpu_scene_edit_frame_cmds(
 	int clear_color_off;
 	int clear_depth_off;
 	int insert_copy_bg;
+	int insert_copy_rect;
+	int edit_render_rect;
 	int scan_ret;
+	int copy_ok;
+	int render_ok;
 	int is_draw;
 
 	/* Reject null pointers, overlapping buffers, empty input, or invalid variant. */
@@ -137,13 +154,25 @@ gpu_scene_edit_frame_cmds(
 	if ((uint32_t)params->variant >= (uint32_t)GPU_SCENE_VARIANT_COUNT)
 		return 0U;
 
-	/* Validate copy parameters whenever the copy-background path is requested. */
-	if (params->variant == GPU_SCENE_VARIANT_COPY_BACKGROUND) {
+	/* Validate full-buffer copy parameters for whole-screen copy variants. */
+	if (params->variant == GPU_SCENE_VARIANT_COPY_BACKGROUND ||
+	    params->variant == GPU_SCENE_VARIANT_COPY_NO_DEPTH) {
 		if (params->bg_src_va == 0ULL || params->color_dst_va == 0ULL)
 			return 0U;
 		if ((params->bg_src_va & 3ULL) != 0ULL || (params->color_dst_va & 3ULL) != 0ULL)
 			return 0U;
 		if (params->copy_bytes == 0U || (params->copy_bytes & 3U) != 0U)
+			return 0U;
+	}
+
+	/* Validate image-copy addresses and pitch for bounded-rect copy variants. */
+	if (params->variant == GPU_SCENE_VARIANT_COPY_OBJECT ||
+	    params->variant == GPU_SCENE_VARIANT_COPY_OBJECT_NO_DEPTH) {
+		if (params->bg_src_va == 0ULL || params->color_dst_va == 0ULL)
+			return 0U;
+		if ((params->bg_src_va & 3ULL) != 0ULL || (params->color_dst_va & 3ULL) != 0ULL)
+			return 0U;
+		if (params->color_pitch == 0U || (params->color_pitch & 3U) != 0U)
 			return 0U;
 	}
 
@@ -166,6 +195,8 @@ gpu_scene_edit_frame_cmds(
 	clear_color_off = 0;
 	clear_depth_off = 0;
 	insert_copy_bg = 0;
+	insert_copy_rect = 0;
+	edit_render_rect = 0;
 	if (params->variant == GPU_SCENE_VARIANT_CLEARS) {
 		omit_bg_draw = 1;
 		omit_obj_draws = 1;
@@ -181,6 +212,41 @@ gpu_scene_edit_frame_cmds(
 		omit_bg_draw = 1;
 		clear_color_off = 1;
 		insert_copy_bg = 1;
+	} else if (params->variant == GPU_SCENE_VARIANT_COPY_NO_DEPTH) {
+		omit_bg_draw = 1;
+		clear_color_off = 1;
+		clear_depth_off = 1;
+		insert_copy_bg = 1;
+	} else if (params->variant == GPU_SCENE_VARIANT_COPY_OBJECT) {
+		omit_bg_draw = 1;
+		clear_color_off = 1;
+		insert_copy_rect = 1;
+		edit_render_rect = 1;
+	} else if (params->variant == GPU_SCENE_VARIANT_COPY_OBJECT_NO_DEPTH) {
+		omit_bg_draw = 1;
+		clear_color_off = 1;
+		clear_depth_off = 1;
+		insert_copy_rect = 1;
+		edit_render_rect = 1;
+	}
+
+	/* Verify scissor presence and rectangle bounds for bounded-rect variants. */
+	if (edit_render_rect != 0) {
+		if (scan.scissor_count != 1U)
+			return 0U;
+
+		copy_ok = rect_fits_bounds(&params->copy_rect, scan.rp_width, scan.rp_height);
+		if (copy_ok == 0)
+			return 0U;
+
+		render_ok = rect_fits_bounds(&params->render_rect, scan.rp_width, scan.rp_height);
+		if (render_ok == 0)
+			return 0U;
+
+		if (((uint64_t)params->copy_rect.x + (uint64_t)params->copy_rect.width) * 4ULL >
+		    (uint64_t)params->color_pitch) {
+			return 0U;
+		}
 	}
 
 	/* Prepare the bounded output writer and packet traversal counters. */
@@ -204,7 +270,20 @@ gpu_scene_edit_frame_cmds(
 		op = GHCI_HEADER_OPCODE(in_dwords[pos]);
 		len = GHCI_HEADER_DWORDS(in_dwords[pos]);
 
-		if (op == GHCI_CMD_BEGIN_RENDER_PASS) {
+		if (op == GHCI_CMD_SET_SCISSOR && edit_render_rect != 0) {
+			/* Reject malformed scissor packets with unexpected length. */
+			if (len != SCISSOR_DWORDS)
+				return 0U;
+
+			/* Narrow the scissor rectangle to the current frame's object bounds. */
+			memset(&scissor_pkt, 0, sizeof(scissor_pkt));
+			scissor_pkt.header = in_dwords[pos];
+			scissor_pkt.x = (int32_t)params->render_rect.x;
+			scissor_pkt.y = (int32_t)params->render_rect.y;
+			scissor_pkt.width = params->render_rect.width;
+			scissor_pkt.height = params->render_rect.height;
+			writer_append(&writer, &scissor_pkt, SCISSOR_DWORDS);
+		} else if (op == GHCI_CMD_BEGIN_RENDER_PASS) {
 			/* Reject malformed begin-render-pass packets with unexpected length. */
 			if (len != RP_BEGIN_DWORDS)
 				return 0U;
@@ -219,10 +298,26 @@ gpu_scene_edit_frame_cmds(
 						    GHCI_STAGE_BLT,
 						    COPY_BG_BARRIER_DST_STAGES,
 						    COPY_BG_BARRIER_FLAGS);
+			} else if (insert_copy_rect != 0) {
+				writer_emit_copy_image(&writer,
+						       params->bg_src_va,
+						       params->color_dst_va,
+						       params->color_pitch,
+						       &params->copy_rect);
+				writer_emit_barrier(&writer,
+						    GHCI_STAGE_BLT,
+						    COPY_BG_BARRIER_DST_STAGES,
+						    COPY_BG_BARRIER_FLAGS);
 			}
 
-			/* Copy the packet and clear requested attachment clear flags in dw8. */
+			/* Copy the packet, update render_area when bounded, and patch clear flags. */
 			memcpy(rp_pkt, &in_dwords[pos], sizeof(rp_pkt));
+			if (edit_render_rect != 0) {
+				rp_pkt[3] = (params->render_rect.x & 0xFFFFU) |
+					    ((params->render_rect.y & 0xFFFFU) << 16);
+				rp_pkt[4] = (params->render_rect.width & 0xFFFFU) |
+					    ((params->render_rect.height & 0xFFFFU) << 16);
+			}
 			if (clear_color_off != 0)
 				rp_pkt[8] &= ~RP_CLEAR_COLOR0_BIT;
 			if (clear_depth_off != 0)
@@ -363,6 +458,8 @@ gpu_scene_apply_variant_resources(
 	size_t depth_ops_off;
 	size_t pso_ds_off;
 	uint8_t patched_ops;
+	int color_load_off;
+	int depth_off;
 
 	/* Reject null pointers, undersized resource buffers, or invalid variant values. */
 	if (res_cpu == NULL || saved == NULL || res_bytes < GPU_SCENE_RES_SIZE)
@@ -385,22 +482,38 @@ gpu_scene_apply_variant_resources(
 	saved->pso_tex_ds = read_res_u32(res_cpu, GPU_SCENE_OFF_PSO_TEX + pso_ds_off);
 	saved->pso_tex_smooth_ds = read_res_u32(res_cpu, GPU_SCENE_OFF_PSO_TEX_SMOOTH + pso_ds_off);
 
-	/* Patch render-pass LoadOps and PSO depth-stencil state for variants that need it. */
+	/* Classify whether color clear and/or depth-stencil state are disabled for this variant. */
+	color_load_off = 0;
 	if (variant == GPU_SCENE_VARIANT_NO_COLOR_CLEAR ||
-	    variant == GPU_SCENE_VARIANT_COPY_BACKGROUND) {
-		/* Set color attachment 0 LoadOp [1:0] to LOAD (0) on both targets. */
+	    variant == GPU_SCENE_VARIANT_COPY_BACKGROUND ||
+	    variant == GPU_SCENE_VARIANT_COPY_NO_DEPTH ||
+	    variant == GPU_SCENE_VARIANT_COPY_OBJECT ||
+	    variant == GPU_SCENE_VARIANT_COPY_OBJECT_NO_DEPTH) {
+		color_load_off = 1;
+	}
+
+	depth_off = 0;
+	if (variant == GPU_SCENE_VARIANT_NO_DEPTH ||
+	    variant == GPU_SCENE_VARIANT_COPY_NO_DEPTH ||
+	    variant == GPU_SCENE_VARIANT_COPY_OBJECT_NO_DEPTH) {
+		depth_off = 1;
+	}
+
+	/* Set color attachment 0 LoadOp [1:0] to LOAD (0) on both targets when requested. */
+	if (color_load_off != 0) {
 		patched_ops = (uint8_t)(saved->rp0_color_ops & (uint8_t)~RP_COLOR_LOAD_OP_MASK);
 		write_res_u8(res_cpu, GPU_SCENE_OFF_RP0 + color_ops_off, patched_ops);
 		patched_ops = (uint8_t)(saved->rp1_color_ops & (uint8_t)~RP_COLOR_LOAD_OP_MASK);
 		write_res_u8(res_cpu, GPU_SCENE_OFF_RP1 + color_ops_off, patched_ops);
-	} else if (variant == GPU_SCENE_VARIANT_NO_DEPTH) {
-		/* Set depth LoadOp [1:0] and stencil LoadOp [5:4] to LOAD (0) on both targets. */
+	}
+
+	/* Disable depth/stencil clear and testing across all targets and PSOs when requested. */
+	if (depth_off != 0) {
 		patched_ops = (uint8_t)(saved->rp0_depth_ops & (uint8_t)~RP_DEPTH_STENCIL_LOAD_OP_MASK);
 		write_res_u8(res_cpu, GPU_SCENE_OFF_RP0 + depth_ops_off, patched_ops);
 		patched_ops = (uint8_t)(saved->rp1_depth_ops & (uint8_t)~RP_DEPTH_STENCIL_LOAD_OP_MASK);
 		write_res_u8(res_cpu, GPU_SCENE_OFF_RP1 + depth_ops_off, patched_ops);
 
-		/* Disable depth and stencil testing/writes across all scene PSOs. */
 		write_res_u32(res_cpu, GPU_SCENE_OFF_PSO_BG + pso_ds_off, 0U);
 		write_res_u32(res_cpu, GPU_SCENE_OFF_PSO_3D + pso_ds_off, 0U);
 		write_res_u32(res_cpu, GPU_SCENE_OFF_PSO_TEX + pso_ds_off, 0U);
@@ -557,6 +670,37 @@ writer_emit_copy_buffer(
 	writer_append(writer, &pkt, 8U);
 }
 
+/* Emits an 11-dword linear-to-linear B8G8R8A8 GHCI CMD_COPY_IMAGE packet. */
+static void
+writer_emit_copy_image(
+	struct edit_writer *writer,
+	uint64_t src_va,
+	uint64_t dst_va,
+	uint32_t pitch_bytes,
+	const struct gpu_scene_rect *rect)
+{
+	GhciCmdCopyImage pkt;
+	uint32_t xy;
+	uint32_t extent;
+
+	xy = (rect->x & 0xFFFFU) | ((rect->y & 0xFFFFU) << 16);
+	extent = (rect->width & 0xFFFFU) | ((rect->height & 0xFFFFU) << 16);
+
+	memset(&pkt, 0, sizeof(pkt));
+	pkt.header = GHCI_MAKE_HEADER(GHCI_CMD_COPY_IMAGE, 11U, 0U);
+	pkt.src_va_lo = (uint32_t)src_va;
+	pkt.src_va_hi = (uint32_t)(src_va >> 32);
+	pkt.dst_va_lo = (uint32_t)dst_va;
+	pkt.dst_va_hi = (uint32_t)(dst_va >> 32);
+	pkt.src_pitch = pitch_bytes;
+	pkt.dst_pitch = pitch_bytes;
+	pkt.src_xy = xy;
+	pkt.dst_xy = xy;
+	pkt.extent = extent;
+	pkt.format_and_flags = GHCI_FMT_B8G8R8A8_UNORM;
+	writer_append(writer, &pkt, 11U);
+}
+
 /* Emits a 4-dword GHCI CMD_BARRIER packet. */
 static void
 writer_emit_barrier(
@@ -606,6 +750,28 @@ is_draw_opcode(
 	return 0;
 }
 
+/* Checks whether a non-empty pixel rectangle fits inside [0, max_w] x [0, max_h]. */
+static int
+rect_fits_bounds(
+	const struct gpu_scene_rect *rect,
+	uint32_t max_w,
+	uint32_t max_h)
+{
+	/* Reject empty rectangles or dimensions exceeding 16-bit packet fields. */
+	if (rect->width == 0U || rect->height == 0U)
+		return 0;
+	if (rect->x > 0xFFFFU || rect->y > 0xFFFFU ||
+	    rect->width > 0xFFFFU || rect->height > 0xFFFFU)
+		return 0;
+	if ((uint64_t)rect->x + (uint64_t)rect->width > (uint64_t)max_w)
+		return 0;
+	if ((uint64_t)rect->y + (uint64_t)rect->height > (uint64_t)max_h)
+		return 0;
+
+	/* Rectangle is non-empty and fits within the render-pass bounds. */
+	return 1;
+}
+
 /* Validates packet framing and locates the post-render-pass flush barrier. */
 static int
 scan_frame_stream(
@@ -629,8 +795,14 @@ scan_frame_stream(
 		if (len == 0U || len > in_count - pos)
 			return -1;
 
-		if (op == GHCI_CMD_BEGIN_RENDER_PASS) {
+		if (op == GHCI_CMD_SET_SCISSOR) {
+			scan->scissor_count++;
+		} else if (op == GHCI_CMD_BEGIN_RENDER_PASS) {
 			scan->begin_rp_count++;
+			if (len == RP_BEGIN_DWORDS) {
+				scan->rp_width = in_dwords[pos + 4U] & 0xFFFFU;
+				scan->rp_height = in_dwords[pos + 4U] >> 16;
+			}
 		} else if (op == GHCI_CMD_END_RENDER_PASS) {
 			scan->end_rp_count++;
 		} else if (op == GHCI_CMD_BARRIER && scan->end_rp_count > 0U) {

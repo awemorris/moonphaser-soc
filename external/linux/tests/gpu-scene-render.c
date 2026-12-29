@@ -327,6 +327,287 @@ gpu_scene_build_texcube_smooth_cmds(
 }
 
 /*
+ * Extracts the 4x4 row-major MVP matrix for one 3D frame directly from
+ * build_3d_constants so screen-space projection uses the exact GPU matrix.
+ */
+void
+gpu_scene_get_3d_mvp(
+	float out_mvp[16],
+	float aspect,
+	float angle_x,
+	float angle_y)
+{
+	uint32_t consts[CONST_COUNT_DWORDS];
+	uint32_t i;
+
+	/* Guard against null output pointers. */
+	if (out_mvp == NULL)
+		return;
+
+	/* Compute the exact constant bank dwords used by the GPU vertex shader. */
+	build_3d_constants(consts, aspect, angle_x, angle_y);
+
+	/* Unpack the leading 16 dwords as row-major IEEE-754 floats. */
+	for (i = 0U; i < 16U; i++)
+		memcpy(&out_mvp[i], &consts[i], sizeof(out_mvp[i]));
+}
+
+/*
+ * Populates a caller-owned array with the 36 vertices of the cube mesh using
+ * the same generator that fills the GPU vertex buffer.
+ *
+ * Returns the vertex count written, or 0 if the buffer is null or too small.
+ */
+uint32_t
+gpu_scene_get_cube_vertices(
+	struct gpu_scene_vertex *out_verts,
+	uint32_t max_verts)
+{
+	/* Reject null pointers or undersized vertex buffers. */
+	if (out_verts == NULL || max_verts < GPU_SCENE_CUBE_VERTICES)
+		return 0U;
+
+	/* Fill the caller's cached array with the cube vertex geometry. */
+	fill_cube_vertices(out_verts);
+
+	/* Succeeded: report the number of cube vertices written. */
+	return GPU_SCENE_CUBE_VERTICES;
+}
+
+/*
+ * Populates a caller-owned array with the 512 vertices of the parametric
+ * torus mesh using the same generator that fills the GPU vertex buffer.
+ *
+ * Returns the vertex count written, or 0 if the buffer is null or too small.
+ */
+uint32_t
+gpu_scene_get_torus_vertices(
+	struct gpu_scene_vertex *out_verts,
+	uint32_t max_verts)
+{
+	/* Reject null pointers or undersized vertex buffers. */
+	if (out_verts == NULL || max_verts < GPU_SCENE_TORUS_VERTICES)
+		return 0U;
+
+	/* Fill only the vertex array, skipping index emission. */
+	fill_torus_mesh(out_verts, NULL);
+
+	/* Succeeded: report the number of torus vertices written. */
+	return GPU_SCENE_TORUS_VERTICES;
+}
+
+/*
+ * Projects an object's vertices through the frame's GPU MVP matrix and
+ * computes a screen-clipped bounding rectangle padded by 2 pixels on all
+ * sides and rounded outward horizontally to 16-pixel (64-byte) boundaries.
+ *
+ * Falls back to the full screen if any vertex has clip w <= 0 or NaN.
+ */
+void
+gpu_scene_compute_object_rect(
+	const struct gpu_scene_vertex *verts,
+	uint32_t vertex_count,
+	uint32_t screen_width,
+	uint32_t screen_height,
+	float angle_x,
+	float angle_y,
+	struct gpu_scene_rect *out_rect)
+{
+	float mvp[16];
+	float aspect;
+	float px;
+	float py;
+	float pz;
+	float pw;
+	float clip_x;
+	float clip_y;
+	float clip_w;
+	float sx;
+	float sy;
+	float min_sx;
+	float max_sx;
+	float min_sy;
+	float max_sy;
+	float min_x_pad;
+	float max_x_pad;
+	float min_y_pad;
+	float max_y_pad;
+	uint32_t x0;
+	uint32_t x1;
+	uint32_t y0;
+	uint32_t y1;
+	uint32_t i;
+
+	/* Guard against null output storage. */
+	if (out_rect == NULL)
+		return;
+
+	/* Default to the full screen so every early exit returns a valid area. */
+	out_rect->x = 0U;
+	out_rect->y = 0U;
+	out_rect->width = screen_width;
+	out_rect->height = screen_height;
+
+	/* Refuse empty inputs or degenerate framebuffer dimensions. */
+	if (verts == NULL || vertex_count == 0U || screen_width == 0U || screen_height == 0U)
+		return;
+
+	/* Obtain the exact MVP matrix used by the GPU vertex shader. */
+	aspect = (float)screen_width / (float)screen_height;
+	gpu_scene_get_3d_mvp(mvp, aspect, angle_x, angle_y);
+
+	/* Project every vertex into screen coordinates and accumulate min/max bounds. */
+	min_sx = 0.0f;
+	max_sx = 0.0f;
+	min_sy = 0.0f;
+	max_sy = 0.0f;
+	for (i = 0U; i < vertex_count; i++) {
+		px = verts[i].pos[0];
+		py = verts[i].pos[1];
+		pz = verts[i].pos[2];
+		pw = verts[i].pos[3];
+
+		clip_x = mvp[0] * px + mvp[1] * py + mvp[2] * pz + mvp[3] * pw;
+		clip_y = mvp[4] * px + mvp[5] * py + mvp[6] * pz + mvp[7] * pw;
+		clip_w = mvp[12] * px + mvp[13] * py + mvp[14] * pz + mvp[15] * pw;
+
+		/* Fall back to the full screen whenever a vertex is on or behind the camera plane. */
+		if (!(clip_w > 0.0f))
+			return;
+
+		sx = (clip_x / clip_w + 1.0f) * 0.5f * (float)screen_width;
+		sy = (clip_y / clip_w + 1.0f) * 0.5f * (float)screen_height;
+
+		/* Fall back to the full screen if projection produced a NaN coordinate. */
+		if (!(sx == sx) || !(sy == sy))
+			return;
+
+		if (i == 0U) {
+			min_sx = sx;
+			max_sx = sx;
+			min_sy = sy;
+			max_sy = sy;
+		} else {
+			if (sx < min_sx)
+				min_sx = sx;
+			if (sx > max_sx)
+				max_sx = sx;
+			if (sy < min_sy)
+				min_sy = sy;
+			if (sy > max_sy)
+				max_sy = sy;
+		}
+	}
+
+	/* Expand bounds outward by 2 pixels on every side before clamping to integers. */
+	min_x_pad = floorf(min_sx) - (float)GPU_SCENE_RECT_PAD_PX;
+	max_x_pad = ceilf(max_sx) + (float)GPU_SCENE_RECT_PAD_PX;
+	min_y_pad = floorf(min_sy) - (float)GPU_SCENE_RECT_PAD_PX;
+	max_y_pad = ceilf(max_sy) + (float)GPU_SCENE_RECT_PAD_PX;
+
+	/* Clamp left edge into [0, screen_width]. */
+	if (min_x_pad <= 0.0f) {
+		x0 = 0U;
+	} else if (min_x_pad >= (float)screen_width) {
+		x0 = screen_width;
+	} else {
+		x0 = (uint32_t)min_x_pad;
+	}
+
+	/* Clamp right edge into [0, screen_width]. */
+	if (max_x_pad <= 0.0f) {
+		x1 = 0U;
+	} else if (max_x_pad >= (float)screen_width) {
+		x1 = screen_width;
+	} else {
+		x1 = (uint32_t)max_x_pad;
+	}
+
+	/* Clamp top edge into [0, screen_height]. */
+	if (min_y_pad <= 0.0f) {
+		y0 = 0U;
+	} else if (min_y_pad >= (float)screen_height) {
+		y0 = screen_height;
+	} else {
+		y0 = (uint32_t)min_y_pad;
+	}
+
+	/* Clamp bottom edge into [0, screen_height]. */
+	if (max_y_pad <= 0.0f) {
+		y1 = 0U;
+	} else if (max_y_pad >= (float)screen_height) {
+		y1 = screen_height;
+	} else {
+		y1 = (uint32_t)max_y_pad;
+	}
+
+	/* Round horizontal bounds outward to 16-pixel (64-byte) alignment, then clip to screen. */
+	x0 &= ~(GPU_SCENE_RECT_ALIGN_X_PX - 1U);
+	x1 = (x1 + GPU_SCENE_RECT_ALIGN_X_PX - 1U) & ~(GPU_SCENE_RECT_ALIGN_X_PX - 1U);
+	if (x1 > screen_width)
+		x1 = screen_width;
+
+	/* Keep the full-screen fallback if the clamped rectangle would be empty. */
+	if (x1 <= x0 || y1 <= y0)
+		return;
+
+	out_rect->x = x0;
+	out_rect->y = y0;
+	out_rect->width = x1 - x0;
+	out_rect->height = y1 - y0;
+}
+
+/*
+ * Computes the smallest screen-space rectangle enclosing both a and b.
+ *
+ * When either input rectangle is empty, copies the other rectangle unchanged.
+ */
+void
+gpu_scene_rect_union(
+	struct gpu_scene_rect *out_rect,
+	const struct gpu_scene_rect *a,
+	const struct gpu_scene_rect *b)
+{
+	uint32_t x0;
+	uint32_t y0;
+	uint32_t x1;
+	uint32_t y1;
+	uint32_t ax1;
+	uint32_t ay1;
+	uint32_t bx1;
+	uint32_t by1;
+
+	/* Guard against null arguments. */
+	if (out_rect == NULL || a == NULL || b == NULL)
+		return;
+
+	/* Handle empty input rectangles cleanly. */
+	if (a->width == 0U || a->height == 0U) {
+		*out_rect = *b;
+		return;
+	}
+	if (b->width == 0U || b->height == 0U) {
+		*out_rect = *a;
+		return;
+	}
+
+	/* Compute outer bounds spanning both rectangles. */
+	x0 = a->x < b->x ? a->x : b->x;
+	y0 = a->y < b->y ? a->y : b->y;
+	ax1 = a->x + a->width;
+	bx1 = b->x + b->width;
+	ay1 = a->y + a->height;
+	by1 = b->y + b->height;
+	x1 = ax1 > bx1 ? ax1 : bx1;
+	y1 = ay1 > by1 ? ay1 : by1;
+
+	out_rect->x = x0;
+	out_rect->y = y0;
+	out_rect->width = x1 - x0;
+	out_rect->height = y1 - y0;
+}
+
+/*
  * Counts pixels in an XRGB8888 / BGRA8 image whose RGB differs clearly from
  * the expected vertical background gradient.
  */
@@ -1086,6 +1367,10 @@ fill_torus_mesh(
 			vidx++;
 		}
 	}
+
+	/* Skip index emission when callers only request the vertex positions. */
+	if (indices == NULL)
+		return;
 
 	/* Emit two outward-facing CCW triangles per (major, minor) surface quad. */
 	iidx = 0U;

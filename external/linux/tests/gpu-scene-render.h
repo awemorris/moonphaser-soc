@@ -61,6 +61,10 @@
 /* Maximum command dwords emitted for a single 3D frame. */
 #define GPU_SCENE_MAX_CMD_DWORDS	256U
 
+/* Screen-space padding and horizontal alignment (16 px = 64 bytes) for object rects. */
+#define GPU_SCENE_RECT_PAD_PX		2U
+#define GPU_SCENE_RECT_ALIGN_X_PX	16U
+
 /* Background vertical gradient endpoints in normalized [0, 1] RGB. */
 #define GPU_SCENE_BG_TOP_R		0.04f
 #define GPU_SCENE_BG_TOP_G		0.06f
@@ -102,12 +106,28 @@ struct gpu_scene_vertex {
 	float col[4];
 };
 
+/*
+ * Screen-space pixel rectangle used for bounded background copies,
+ * scissor clipping, and partial render-pass clears.
+ */
+struct gpu_scene_rect {
+	uint32_t x;
+	uint32_t y;
+	uint32_t width;
+	uint32_t height;
+};
+
 int gpu_scene_fill_resources(uint8_t *res_cpu, size_t res_bytes, const struct gpu_scene_layout *layout);
 int gpu_scene_fill_tex_resources(uint8_t *res_cpu, size_t res_bytes, const struct gpu_scene_layout *layout);
 uint32_t gpu_scene_build_cube_cmds(uint32_t *out_dwords, uint32_t max_dwords, const struct gpu_scene_layout *layout, uint32_t target_index, float angle_x, float angle_y);
 uint32_t gpu_scene_build_torus_cmds(uint32_t *out_dwords, uint32_t max_dwords, const struct gpu_scene_layout *layout, uint32_t target_index, float angle_x, float angle_y);
 uint32_t gpu_scene_build_texcube_cmds(uint32_t *out_dwords, uint32_t max_dwords, const struct gpu_scene_layout *layout, uint32_t target_index, float angle_x, float angle_y);
 uint32_t gpu_scene_build_texcube_smooth_cmds(uint32_t *out_dwords, uint32_t max_dwords, const struct gpu_scene_layout *layout, uint32_t target_index, float angle_x, float angle_y);
+void gpu_scene_get_3d_mvp(float out_mvp[16], float aspect, float angle_x, float angle_y);
+uint32_t gpu_scene_get_cube_vertices(struct gpu_scene_vertex *out_verts, uint32_t max_verts);
+uint32_t gpu_scene_get_torus_vertices(struct gpu_scene_vertex *out_verts, uint32_t max_verts);
+void gpu_scene_compute_object_rect(const struct gpu_scene_vertex *verts, uint32_t vertex_count, uint32_t screen_width, uint32_t screen_height, float angle_x, float angle_y, struct gpu_scene_rect *out_rect);
+void gpu_scene_rect_union(struct gpu_scene_rect *out_rect, const struct gpu_scene_rect *a, const struct gpu_scene_rect *b);
 uint64_t gpu_scene_count_3d_foreground(const uint8_t *pixels, uint32_t width, uint32_t height, uint32_t pitch);
 
 #endif /* GPU_SCENE_RENDER_H */

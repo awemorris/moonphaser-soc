@@ -31,6 +31,9 @@ enum gpu_scene_variant {
 	GPU_SCENE_VARIANT_NO_COLOR_CLEAR,
 	GPU_SCENE_VARIANT_NO_DEPTH,
 	GPU_SCENE_VARIANT_COPY_BACKGROUND,
+	GPU_SCENE_VARIANT_COPY_NO_DEPTH,
+	GPU_SCENE_VARIANT_COPY_OBJECT,
+	GPU_SCENE_VARIANT_COPY_OBJECT_NO_DEPTH,
 	GPU_SCENE_VARIANT_COUNT
 };
 
@@ -46,8 +49,9 @@ enum gpu_scene_timestamp_slot {
 /*
  * Parameters controlling how one frame's command packets are edited.
  *
- * Callers set variant, populate the background copy addresses and byte length
- * for GPU_SCENE_VARIANT_COPY_BACKGROUND, and supply an 8-byte aligned
+ * Callers set variant, populate full-buffer copy fields for COPY_BACKGROUND
+ * and COPY_NO_DEPTH, populate color_pitch and copy/render rects for
+ * COPY_OBJECT and COPY_OBJECT_NO_DEPTH, and supply an 8-byte aligned
  * timestamp base address and stride when write_timestamps is nonzero.
  */
 struct gpu_scene_edit_params {
@@ -58,6 +62,9 @@ struct gpu_scene_edit_params {
 	int write_timestamps;
 	uint64_t ts_base_va;
 	uint32_t ts_stride_bytes;
+	uint32_t color_pitch;
+	struct gpu_scene_rect copy_rect;
+	struct gpu_scene_rect render_rect;
 };
 
 /*

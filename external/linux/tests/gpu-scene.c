@@ -15,9 +15,11 @@
  *     -d DEVICE       DRM card device (default /dev/dri/card0)
  *     -n FRAMES       number of frames to flip (0 runs until stopped; default 20 with --profile)
  *     -t SECONDS      stop after SECONDS of monotonic time
- *     --profile       profile seven packet variants with wall and GPU timestamps
+ *     --profile       profile packet variants with wall and GPU timestamps
  *     --gpu-mhz N     override GPU timestamp clock in MHz for --profile
  *     --background=M  background path for 3D scenes: copy (default) or draw
+ *     --depth=M       depth test policy: auto (default), on, or off
+ *     --region=M      background copy and render area: object (default) or full
  *     --save FILE     write the last displayed frame as a binary PPM
  *     --hold          keep the last frame displayed until stopped
  *
@@ -96,6 +98,19 @@ enum scene_kind {
 enum background_mode {
 	BG_MODE_COPY = 0,
 	BG_MODE_DRAW
+};
+
+/* Depth buffer policy for 3D scene runs. */
+enum depth_mode {
+	DEPTH_MODE_AUTO = 0,
+	DEPTH_MODE_ON,
+	DEPTH_MODE_OFF
+};
+
+/* Background copy and render-area scope for 3D scene runs. */
+enum region_mode {
+	REGION_MODE_OBJECT = 0,
+	REGION_MODE_FULL
 };
 
 /*
@@ -180,12 +195,16 @@ struct run_options {
 	const char *save_path;
 	enum scene_kind scene;
 	enum background_mode bg_mode;
+	enum depth_mode depth_mode;
+	enum region_mode region_mode;
 	unsigned long max_frames;
 	double max_seconds;
 	double gpu_mhz;
 	int hold_last;
 	int profile;
 	int frames_set;
+	int depth_opt_set;
+	int region_opt_set;
 };
 
 /* File descriptor of the opened DRM card device, or -1 before open. */
@@ -211,6 +230,10 @@ static void install_signal_handlers(void);
 static const char *scene_name(enum scene_kind kind);
 static const char *scene_short_name(enum scene_kind kind);
 static void scene_initial_angles(enum scene_kind kind, float *out_ax, float *out_ay);
+static void scene_frame_angles(enum scene_kind kind, unsigned long step_index, float *out_ax, float *out_ay);
+static int resolve_use_depth(const struct run_options *opts, const struct ghci_caps_info *caps);
+static enum gpu_scene_variant select_copy_variant(int use_depth, int use_object_region);
+static struct gpu_scene_vertex *alloc_scene_mesh_vertices(enum scene_kind kind, uint32_t *out_count);
 static uint32_t build_scene_frame_cmds(enum scene_kind kind, uint32_t *out_dwords, uint32_t max_dwords, const struct gpu_scene_layout *layout, uint32_t target_index, float angle_x, float angle_y);
 static const char *query_vm_state_name(void);
 static void restore_crtc(void);
@@ -388,6 +411,111 @@ scene_initial_angles(
 		*out_ax = CUBE_START_AX;
 		*out_ay = CUBE_START_AY;
 	}
+}
+
+/* Computes the rotation angles for a given frame step index of a 3D scene. */
+static void
+scene_frame_angles(
+	enum scene_kind kind,
+	unsigned long step_index,
+	float *out_ax,
+	float *out_ay)
+{
+	/* Advance angles linearly from each scene's starting orientation. */
+	if (kind == SCENE_TORUS) {
+		*out_ax = TORUS_START_AX + (float)step_index * TORUS_STEP_AX;
+		*out_ay = TORUS_START_AY + (float)step_index * TORUS_STEP_AY;
+	} else {
+		*out_ax = CUBE_START_AX + (float)step_index * CUBE_STEP_AX;
+		*out_ay = CUBE_START_AY + (float)step_index * CUBE_STEP_AY;
+	}
+}
+
+/* Resolves whether depth testing and depth clears are enabled for a 3D run. */
+static int
+resolve_use_depth(
+	const struct run_options *opts,
+	const struct ghci_caps_info *caps)
+{
+	/* Disable depth whenever the GPU advertises no depth attachment format. */
+	if (caps->depth_format == 0U)
+		return 0;
+
+	/* Preserve the unedited depth-enabled command stream under --background=draw. */
+	if (opts->bg_mode == BG_MODE_DRAW)
+		return 1;
+
+	/* Honor explicit on/off choices from --depth. */
+	if (opts->depth_mode == DEPTH_MODE_ON)
+		return 1;
+	if (opts->depth_mode == DEPTH_MODE_OFF)
+		return 0;
+
+	/* Under auto, torus requires depth while convex culled cube scenes skip it. */
+	if (opts->scene == SCENE_TORUS)
+		return 1;
+
+	/* Succeeded: depth disabled for convex backface-culled scenes under auto. */
+	return 0;
+}
+
+/* Maps depth and region flags to the matching background-copy packet variant. */
+static enum gpu_scene_variant
+select_copy_variant(
+	int use_depth,
+	int use_object_region)
+{
+	/* Select bounded-rect image copy variants when object region is active. */
+	if (use_object_region != 0) {
+		if (use_depth != 0)
+			return GPU_SCENE_VARIANT_COPY_OBJECT;
+		return GPU_SCENE_VARIANT_COPY_OBJECT_NO_DEPTH;
+	}
+
+	/* Select full-screen buffer copy variants when full region is active. */
+	if (use_depth != 0)
+		return GPU_SCENE_VARIANT_COPY_BACKGROUND;
+
+	/* Return the full-screen no-depth copy variant. */
+	return GPU_SCENE_VARIANT_COPY_NO_DEPTH;
+}
+
+/* Allocates a cached CPU copy of the active 3D scene's vertex array for projection. */
+static struct gpu_scene_vertex *
+alloc_scene_mesh_vertices(
+	enum scene_kind kind,
+	uint32_t *out_count)
+{
+	struct gpu_scene_vertex *verts;
+	uint32_t capacity;
+	uint32_t count;
+
+	/* Choose vertex count matching the scene's GPU vertex buffer. */
+	if (kind == SCENE_TORUS)
+		capacity = GPU_SCENE_TORUS_VERTICES;
+	else
+		capacity = GPU_SCENE_CUBE_VERTICES;
+
+	/* Allocate cached host storage for the mesh vertices. */
+	verts = calloc(capacity, sizeof(*verts));
+	if (verts == NULL)
+		fail_errno(ENOMEM, "cannot allocate mesh vertex buffer for bounds");
+
+	/* Populate vertices from the shared scene geometry generator. */
+	if (kind == SCENE_TORUS)
+		count = gpu_scene_get_torus_vertices(verts, capacity);
+	else
+		count = gpu_scene_get_cube_vertices(verts, capacity);
+
+	if (count == 0U) {
+		free(verts);
+		fail_errno(EINVAL, "failed generating mesh vertices for bounds");
+	}
+
+	*out_count = count;
+
+	/* Succeeded: caller owns the cached vertex array. */
+	return verts;
 }
 
 /* Builds one unedited 3D frame command stream for the requested scene kind. */
@@ -1919,8 +2047,8 @@ run_gpu_profile(
 	scene_initial_angles(opts->scene, &angle_x, &angle_y);
 	front = 0U;
 
-	/* Run each of the seven variants in order, restoring resources between variants. */
-	for (v = 0U; v < (uint32_t)GPU_SCENE_VARIANT_COUNT && !stop_requested; v++) {
+	/* Run each of the baseline seven variants in order, restoring resources between variants. */
+	for (v = 0U; v <= (uint32_t)GPU_SCENE_VARIANT_COPY_BACKGROUND && !stop_requested; v++) {
 		var_name = gpu_scene_variant_name((enum gpu_scene_variant)v);
 		snprintf(current_stage, sizeof(current_stage), "profile %s %s setup", short_name, var_name);
 
@@ -2232,6 +2360,10 @@ run_gpu_3d_scene(
 	struct gpu_scene_layout layout;
 	struct gpu_scene_edit_params edit_params;
 	struct gpu_scene_res_saved res_saved;
+	struct gpu_scene_rect prev_rect[BUFFER_COUNT];
+	struct gpu_scene_rect cur_rect;
+	struct gpu_scene_rect copy_rect;
+	struct gpu_scene_vertex *mesh_verts;
 	struct drm_mode_crtc crtc;
 	struct drm_mode_crtc_page_flip flip;
 	struct drm_ghci_submit_bo submit_bos[4];
@@ -2242,6 +2374,7 @@ run_gpu_3d_scene(
 	const uint32_t *submit_cmds;
 	uint32_t cmd_dwords;
 	uint32_t submit_dwords;
+	uint32_t mesh_vcount;
 	uint32_t bo_count;
 	uint32_t conn_id;
 	uint32_t width;
@@ -2267,6 +2400,8 @@ run_gpu_3d_scene(
 	float last_angle_x;
 	float last_angle_y;
 	const char *name;
+	const char *short_name;
+	enum gpu_scene_variant copy_variant;
 	int shown;
 	int fill_ret;
 	int res_ret;
@@ -2274,9 +2409,12 @@ run_gpu_3d_scene(
 	int is_tex;
 	int is_smooth;
 	int use_bg_copy;
+	int use_depth;
+	int use_object_region;
 	uint32_t i;
 
 	name = scene_name(opts->scene);
+	short_name = scene_short_name(opts->scene);
 	is_smooth = 0;
 	if (opts->scene == SCENE_TEXCUBE_SMOOTH)
 		is_smooth = 1;
@@ -2286,9 +2424,14 @@ run_gpu_3d_scene(
 	use_bg_copy = 0;
 	if (opts->bg_mode == BG_MODE_COPY)
 		use_bg_copy = 1;
+	use_object_region = 0;
+	if (use_bg_copy != 0 && opts->region_mode == REGION_MODE_OBJECT)
+		use_object_region = 1;
 	width = active_kms.mode.hdisplay;
 	height = active_kms.mode.vdisplay;
 	bg_bytes = 0ULL;
+	mesh_verts = NULL;
+	mesh_vcount = 0U;
 	memset(color_bufs, 0, sizeof(color_bufs));
 	memset(&depth_buf, 0, sizeof(depth_buf));
 	memset(&res_buf, 0, sizeof(res_buf));
@@ -2298,6 +2441,15 @@ run_gpu_3d_scene(
 	/* Verify the GHCI driver capabilities and create a VM. */
 	snprintf(current_stage, sizeof(current_stage), "querying GHCI device");
 	query_ghci_device(&caps_info);
+
+	use_depth = resolve_use_depth(opts, &caps_info);
+	copy_variant = select_copy_variant(use_depth, use_object_region);
+
+	/* Prepare cached CPU vertices once when per-frame object bounds are active. */
+	if (use_object_region != 0) {
+		snprintf(current_stage, sizeof(current_stage), "building %s bounds vertices", short_name);
+		mesh_verts = alloc_scene_mesh_vertices(opts->scene, &mesh_vcount);
+	}
 
 	snprintf(current_stage, sizeof(current_stage), "creating GHCI VM");
 	ghci_vm_setup();
@@ -2349,17 +2501,17 @@ run_gpu_3d_scene(
 			fail_errno(EINVAL, "failed to populate textured cube resources");
 	}
 
-	/* Pre-render the background once into color buffer 0, copy to bg_buf, and switch color LoadOp to LOAD. */
+	/* Pre-render the background once into color buffer 0, copy to bg_buf, and apply resource edits. */
 	if (use_bg_copy != 0) {
 		snprintf(current_stage, sizeof(current_stage), "capturing %s background buffer", name);
 		capture_background_buffer(opts->scene, &layout, &color_bufs[0], &res_buf, &depth_buf, &bg_buf);
 
 		res_ret = gpu_scene_apply_variant_resources(res_buf.pixels,
 							    (size_t)res_buf.size,
-							    GPU_SCENE_VARIANT_COPY_BACKGROUND,
+							    copy_variant,
 							    &res_saved);
 		if (res_ret != 0)
-			fail_errno(EINVAL, "failed patching render-pass color LoadOp for background copy");
+			fail_errno(EINVAL, "failed patching render-pass and PSO state for copy mode");
 	}
 
 	/* Clear scanout buffer 0 and perform the initial CRTC modeset. */
@@ -2378,6 +2530,18 @@ run_gpu_3d_scene(
 	crtc.mode_valid = 1;
 	must_drm_ioctl("DRM_IOCTL_MODE_SETCRTC", DRM_IOCTL_MODE_SETCRTC, &crtc);
 	active_kms.crtc_modified = 1;
+
+	/* Announce whether depth testing and depth clears are enabled for this scene. */
+	printf("gpu-scene: %s depth %s\n", short_name, use_depth != 0 ? "on" : "off");
+	fflush(stdout);
+
+	/* Mark both color buffers as needing a full-screen background copy on first use. */
+	for (i = 0U; i < BUFFER_COUNT; i++) {
+		prev_rect[i].x = 0U;
+		prev_rect[i].y = 0U;
+		prev_rect[i].width = width;
+		prev_rect[i].height = height;
+	}
 
 	front = 0;
 	frames_done = 0;
@@ -2408,13 +2572,7 @@ run_gpu_3d_scene(
 		snprintf(current_stage, sizeof(current_stage), "%s frame %lu build", name, frames_done);
 
 		/* Compute rotation angles and build commands for the requested 3D scene. */
-		if (opts->scene == SCENE_TORUS) {
-			angle_x = TORUS_START_AX + (float)frames_done * TORUS_STEP_AX;
-			angle_y = TORUS_START_AY + (float)frames_done * TORUS_STEP_AY;
-		} else {
-			angle_x = CUBE_START_AX + (float)frames_done * CUBE_STEP_AX;
-			angle_y = CUBE_START_AY + (float)frames_done * CUBE_STEP_AY;
-		}
+		scene_frame_angles(opts->scene, frames_done, &angle_x, &angle_y);
 
 		cmd_dwords = build_scene_frame_cmds(opts->scene,
 						    cmds,
@@ -2426,21 +2584,35 @@ run_gpu_3d_scene(
 		if (cmd_dwords == 0U)
 			fail_errno(ENOMEM, "command buffer overflow building frame");
 
-		/* Rewrite packets for copy-background, or keep the original packets verbatim for draw. */
+		/* Rewrite packets for the active copy variant, or keep draw packets verbatim. */
 		if (use_bg_copy != 0) {
 			memset(&edit_params, 0, sizeof(edit_params));
-			edit_params.variant = GPU_SCENE_VARIANT_COPY_BACKGROUND;
+			edit_params.variant = copy_variant;
 			edit_params.bg_src_va = bg_buf.gpu_addr;
 			edit_params.color_dst_va = color_bufs[back].gpu_addr;
-			edit_params.copy_bytes = (uint32_t)bg_bytes;
 			edit_params.write_timestamps = 0;
+			if (use_object_region != 0) {
+				gpu_scene_compute_object_rect(mesh_verts,
+							      mesh_vcount,
+							      width,
+							      height,
+							      angle_x,
+							      angle_y,
+							      &cur_rect);
+				gpu_scene_rect_union(&copy_rect, &prev_rect[back], &cur_rect);
+				edit_params.color_pitch = color_bufs[back].pitch;
+				edit_params.copy_rect = copy_rect;
+				edit_params.render_rect = cur_rect;
+			} else {
+				edit_params.copy_bytes = (uint32_t)bg_bytes;
+			}
 			submit_dwords = gpu_scene_edit_frame_cmds(edit_cmds,
 								  GPU_SCENE_MAX_CMD_DWORDS,
 								  cmds,
 								  cmd_dwords,
 								  &edit_params);
 			if (submit_dwords == 0U)
-				fail_errno(ENOMEM, "command buffer overflow editing copy-background frame");
+				fail_errno(ENOMEM, "command buffer overflow editing copy frame");
 			submit_cmds = edit_cmds;
 		} else {
 			submit_cmds = cmds;
@@ -2472,6 +2644,10 @@ run_gpu_3d_scene(
 		snprintf(current_stage, sizeof(current_stage), "%s frame %lu gpu", name, frames_done);
 		gpu_ms = submit_and_wait_ghci(submit_cmds, submit_dwords, submit_bos, bo_count);
 		report_gpu_ms += gpu_ms;
+
+		/* Record the region dirtied in this back buffer for its next reuse. */
+		if (use_object_region != 0)
+			prev_rect[back] = cur_rect;
 
 		/* Confirm non-background pixels appeared on the first rendered frame. */
 		if (frames_done == 0) {
@@ -2583,6 +2759,7 @@ run_gpu_3d_scene(
 			fflush(stdout);
 
 			restore_crtc();
+			free(mesh_verts);
 			for (i = 0U; i < BUFFER_COUNT; i++)
 				scanout_buffer_destroy(&color_bufs[i]);
 			ghci_buffer_destroy(&bg_buf);
@@ -2605,6 +2782,7 @@ run_gpu_3d_scene(
 
 	/* Restore the console CRTC before freeing scanout FBs and GPU buffers. */
 	restore_crtc();
+	free(mesh_verts);
 	for (i = 0; i < BUFFER_COUNT; i++)
 		scanout_buffer_destroy(&color_bufs[i]);
 	ghci_buffer_destroy(&bg_buf);
@@ -2773,7 +2951,7 @@ static void
 usage_exit(void)
 {
 	fprintf(stderr,
-		"usage: gpu-scene [-d DEVICE] [-n FRAMES] [-t SECONDS] [--profile] [--gpu-mhz N] [--background=copy|draw] [--save FILE] [--hold] <pattern|cube|torus|texcube|texcube-smooth>\n"
+		"usage: gpu-scene [-d DEVICE] [-n FRAMES] [-t SECONDS] [--profile] [--gpu-mhz N] [--background=copy|draw] [--depth=auto|on|off] [--region=object|full] [--save FILE] [--hold] <pattern|cube|torus|texcube|texcube-smooth>\n"
 		"  texcube-smooth: interpolation of four texels in the shader\n");
 	exit(1);
 }
@@ -2787,6 +2965,8 @@ parse_arguments(
 {
 	const char *arg;
 	const char *bg_val;
+	const char *depth_val;
+	const char *region_val;
 	unsigned long count;
 	double secs;
 	double mhz;
@@ -2798,6 +2978,8 @@ parse_arguments(
 	opts->device_path = DEVICE_DEFAULT;
 	opts->scene = SCENE_NONE;
 	opts->bg_mode = BG_MODE_COPY;
+	opts->depth_mode = DEPTH_MODE_AUTO;
+	opts->region_mode = REGION_MODE_OBJECT;
 
 	/* Walk argv supporting short options, long options, and the scene name. */
 	for (i = 1; i < argc; i++) {
@@ -2854,6 +3036,40 @@ parse_arguments(
 			} else {
 				usage_exit();
 			}
+		} else if (strcmp(arg, "--depth") == 0 || strncmp(arg, "--depth=", 8) == 0) {
+			if (strcmp(arg, "--depth") == 0) {
+				if (i + 1 >= argc)
+					usage_exit();
+				depth_val = argv[++i];
+			} else {
+				depth_val = arg + 8;
+			}
+			if (strcmp(depth_val, "auto") == 0) {
+				opts->depth_mode = DEPTH_MODE_AUTO;
+			} else if (strcmp(depth_val, "on") == 0) {
+				opts->depth_mode = DEPTH_MODE_ON;
+			} else if (strcmp(depth_val, "off") == 0) {
+				opts->depth_mode = DEPTH_MODE_OFF;
+			} else {
+				usage_exit();
+			}
+			opts->depth_opt_set = 1;
+		} else if (strcmp(arg, "--region") == 0 || strncmp(arg, "--region=", 9) == 0) {
+			if (strcmp(arg, "--region") == 0) {
+				if (i + 1 >= argc)
+					usage_exit();
+				region_val = argv[++i];
+			} else {
+				region_val = arg + 9;
+			}
+			if (strcmp(region_val, "object") == 0) {
+				opts->region_mode = REGION_MODE_OBJECT;
+			} else if (strcmp(region_val, "full") == 0) {
+				opts->region_mode = REGION_MODE_FULL;
+			} else {
+				usage_exit();
+			}
+			opts->region_opt_set = 1;
 		} else if (strcmp(arg, "--save") == 0) {
 			if (i + 1 >= argc)
 				usage_exit();
@@ -2881,10 +3097,16 @@ parse_arguments(
 		}
 	}
 
-	/* Require exactly one scene name and reject incompatible profile arguments. */
+	/* Require exactly one scene name and reject incompatible option combinations. */
 	if (opts->scene == SCENE_NONE)
 		usage_exit();
-	if (opts->profile != 0 && opts->scene == SCENE_PATTERN)
+	if (opts->bg_mode == BG_MODE_DRAW && (opts->depth_opt_set != 0 || opts->region_opt_set != 0))
+		usage_exit();
+	if (opts->scene == SCENE_TORUS && opts->depth_mode == DEPTH_MODE_OFF)
+		usage_exit();
+	if (opts->scene == SCENE_PATTERN && (opts->depth_opt_set != 0 || opts->region_opt_set != 0))
+		usage_exit();
+	if (opts->profile != 0 && (opts->scene == SCENE_PATTERN || opts->depth_opt_set != 0 || opts->region_opt_set != 0))
 		usage_exit();
 	if (opts->profile != 0 && opts->frames_set != 0 && opts->max_frames == 0UL)
 		usage_exit();
