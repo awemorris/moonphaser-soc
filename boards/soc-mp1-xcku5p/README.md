@@ -83,6 +83,10 @@ sudo ifconfig en0 inet 192.168.0.50/24
 ping -c 4 192.168.0.1
 ```
 
+**Target frequency: 400 MHz** for both the CPU (`CPU_DIVIDE = 3`) and the GPU
+(`GPU_DIVIDE = 3`).  The defaults given below are the present values of the
+build, not the target.
+
 ## 1. Architecture Overview
 
 - **CPU**: `sukuna_top` (Sukuna RV64G + Sv39, `RESET_PC = 0x0000_0000_0001_0000`, internal CLINT + PLIC, `cpu_clk = 200 MHz` default [`CPU_DIVIDE = 6`])

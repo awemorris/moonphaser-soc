@@ -13,6 +13,12 @@ It is being developed by co-design with zedBSD: the hardware, the firmware
 and the operating system change together.  Everything here is under
 development.
 
+## Target frequency
+
+On the XCKU5P (`-2` speed grade) the target is **400 MHz** for both the CPU and
+the GPU.  The clocks in the sections below are those of revisions that have run
+on the board so far.
+
 ## Releases for the board
 
 Each tag below is a revision that has run on a board, with the CPU, the GPU and
